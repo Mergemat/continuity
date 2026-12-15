@@ -301,6 +301,7 @@ func (c *Client) upload(ctx context.Context, ep Endpoint, abort context.CancelCa
 	}
 	var pending []chan feedback
 	var budget *uploadBudget
+	initialCharge := true
 	capacity := uploadFloor
 	if c.History != nil {
 		budget = &c.History.uploads
@@ -350,7 +351,8 @@ func (c *Client) upload(ctx context.Context, ep Endpoint, abort context.CancelCa
 				if c.TraceDownload {
 					clock.begin(&c.timings.uploadQueue)
 				}
-				e := budget.acquire(ctx, size)
+				e := budget.acquire(ctx, size, initialCharge)
+				initialCharge = false
 				clock.finish()
 				if e != nil {
 					return e

@@ -49,8 +49,11 @@ type admission struct {
 	ready chan struct{}
 }
 
-func (q *uploadBudget) refresh() {
-	if q.limit == 0 || q.used == 0 && time.Since(q.last) >= 30*time.Second {
+// A new flow on a quiet pool must earn its own allowance. Also expire
+// estimates after a gap within an existing flow. A busy uplink keeps
+// using confirmed receipts even when those receipts take several seconds.
+func (q *uploadBudget) refresh(first bool) {
+	if q.limit == 0 || q.used == 0 && (first || time.Since(q.last) >= 500*time.Millisecond) {
 		q.limit = initialUpload
 		clear(q.recent[:])
 	}
@@ -61,7 +64,7 @@ func (q *uploadBudget) refresh() {
 func (q *uploadBudget) part(capacity int) int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.refresh()
+	q.refresh(false)
 	return min(capacity, q.limit/window)
 }
 
@@ -98,12 +101,12 @@ func (q *uploadBudget) busy() bool {
 	return q.used > uploadFloor || q.waiting.Len() > 0
 }
 
-func (q *uploadBudget) acquire(ctx context.Context, n int) error {
+func (q *uploadBudget) acquire(ctx context.Context, n int, first bool) error {
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
 	q.mu.Lock()
-	q.refresh()
+	q.refresh(first)
 	if q.waiting.Len() == 0 && (q.used == 0 || q.used+n <= q.limit) {
 		q.used += n
 		q.mu.Unlock()
@@ -135,7 +138,10 @@ func (q *uploadBudget) release(n, capacity, target int) {
 	q.used -= n
 	q.last = time.Now()
 	if target < capacity {
-		q.limit = min(q.limit, window*target)
+		if q.limit > window*target {
+			q.limit = window * target
+			clear(q.recent[:])
+		}
 	} else if target > capacity && capacity <= q.limit/window {
 		q.limit = max(q.limit, window*target)
 	}

@@ -77,7 +77,9 @@ upload receipts. It adds their bytes and measures from the earliest
 dispatch, including network wait. This permits growth even when
 round trips routinely take over 500 ms. The estimate can admit up to
 four seconds of measured throughput. The hard pool ceiling is 1 MiB.
-After 30 seconds without active uploads, the next upload starts over.
+An idle pool starts at 64 KiB when a new flow arrives. A gap of
+500 ms with no data in flight also resets the estimate on an existing
+flow. Outstanding data can still take the full request deadline.
 
 Admissions happen in request order before a request timer starts.
 Canceling a waiter releases its place. A read already larger than

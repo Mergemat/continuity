@@ -12,7 +12,7 @@ import (
 
 func queueUploadBytes(q *uploadBudget, ctx context.Context, n int) <-chan error {
 	done := make(chan error, 1)
-	go func() { done <- q.acquire(ctx, n) }()
+	go func() { done <- q.acquire(ctx, n, false) }()
 	synctest.Wait()
 	return done
 }
@@ -31,7 +31,7 @@ func TestUploadBudgetFIFO(t *testing.T) {
 		ctx := t.Context()
 		const u = uploadFloor
 		const held = initialUpload - 2*u
-		if q.acquire(ctx, held) != nil || q.acquire(ctx, u) != nil {
+		if q.acquire(ctx, held, false) != nil || q.acquire(ctx, u, false) != nil {
 			t.Fatal("initial admission")
 		}
 		// A smaller newcomer fits, but must not pass the earlier large part.
@@ -60,7 +60,7 @@ func TestUploadBudgetCancel(t *testing.T) {
 		cause := errors.New("session stopped")
 		ctx, cancel := context.WithCancelCause(t.Context())
 		const held = initialUpload - uploadFloor
-		if q.acquire(t.Context(), held) != nil {
+		if q.acquire(t.Context(), held, false) != nil {
 			t.Fatal("initial admission")
 		}
 		head := queueUploadBytes(&q, ctx, initialUpload)
@@ -73,14 +73,14 @@ func TestUploadBudgetCancel(t *testing.T) {
 		}
 		q.release(held, held, held)
 		q.release(uploadFloor, uploadFloor, uploadFloor)
-		if q.acquire(ctx, uploadFloor) != cause {
+		if q.acquire(ctx, uploadFloor, false) != cause {
 			t.Fatal("admitted canceled upload")
 		}
 		checkUploadBudget(t, &q, 0, 0)
 
 		// Either side can win. The grant must be released exactly once.
 		for i := range 32 {
-			if q.acquire(t.Context(), initialUpload) != nil {
+			if q.acquire(t.Context(), initialUpload, false) != nil {
 				t.Fatal("initial admission")
 			}
 			ctx, cancel := context.WithCancelCause(t.Context())
@@ -116,13 +116,13 @@ func TestUploadBudgetBackoff(t *testing.T) {
 		const u = uploadFloor
 		const wide = u * uploadGrowth * uploadGrowth
 		for _, n := range []int{u, u * uploadGrowth} {
-			if q.acquire(ctx, n) != nil {
+			if q.acquire(ctx, n, false) != nil {
 				t.Fatal("initial admission")
 			}
 			q.release(n, n, n*uploadGrowth)
 		}
-		time.Sleep(29 * time.Second)
-		if q.part(chunk) != wide || q.acquire(ctx, u) != nil || q.acquire(ctx, wide) != nil {
+		time.Sleep(499 * time.Millisecond)
+		if q.part(chunk) != wide || q.acquire(ctx, u, false) != nil || q.acquire(ctx, wide, false) != nil {
 			t.Fatal("recent capacity lost")
 		}
 		time.Sleep(2 * time.Second)
@@ -149,7 +149,7 @@ func TestUploadBudgetBackoff(t *testing.T) {
 		if q.part(chunk) != u*uploadGrowth {
 			t.Fatal("did not regrow")
 		}
-		time.Sleep(30 * time.Second)
+		time.Sleep(500 * time.Millisecond)
 		if q.part(chunk) != u {
 			t.Fatal("idle budget did not reset")
 		}
@@ -203,7 +203,7 @@ func TestUploadQueueTiming(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := new(PathHistory)
 		q := &h.uploads
-		if err := q.acquire(t.Context(), initialUpload); err != nil {
+		if err := q.acquire(t.Context(), initialUpload, false); err != nil {
 			t.Fatal(err)
 		}
 		p := Path{Address: "localhost", Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
@@ -247,7 +247,7 @@ func TestUploadBudgetRate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var q uploadBudget
 		for range 2 {
-			if err := q.acquire(t.Context(), uploadStart); err != nil {
+			if err := q.acquire(t.Context(), uploadStart, false); err != nil {
 				t.Fatal(err)
 			}
 		}
