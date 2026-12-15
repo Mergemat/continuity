@@ -216,6 +216,10 @@ func testPacketProcess(t *testing.T, extended, failover bool) {
 			proto = ipv6.ProtocolNumber
 		}
 		dst := tcpip.FullAddress{Addr: netip.MustParseAddr(tc.host), Port: tc.tcp, NIC: 1}
+		// A warm stream waits only 40 ms for initial data. Prepare it
+		// before dialing so random generation cannot consume that window.
+		payload := make([]byte, 1048811)
+		rand.Read(payload)
 		c, err := gonet.DialContextTCP(ctx, apps, dst, proto)
 		if err != nil {
 			t.Fatal(err)
@@ -225,11 +229,15 @@ func testPacketProcess(t *testing.T, extended, failover bool) {
 			limit = 12 * time.Second
 		}
 		c.SetDeadline(time.Now().Add(limit))
-		payload := make([]byte, 1048811)
-		rand.Read(payload)
+		// Send the prefix inline before scheduling the bulk writer.
+		n, err := c.Write(payload[:1024])
+		if err != nil || n != 1024 {
+			c.Close()
+			t.Fatalf("TCP prefix wrote %d bytes: %v", n, err)
+		}
 		wrote := make(chan error, 1)
 		go func() {
-			_, err := io.Copy(c, bytes.NewReader(payload))
+			_, err := io.Copy(c, bytes.NewReader(payload[n:]))
 			if err == nil {
 				err = c.CloseWrite()
 			}

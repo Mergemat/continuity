@@ -259,7 +259,15 @@ func TestUDPShortInterruption(t *testing.T) {
 	t.Parallel()
 	target := localUDP(t)
 	l := setupUDP(t, target.LocalAddr().(*net.UDPAddr), "v4")
+	// Pin only the opening to IPv4. A slow primary handshake can otherwise
+	// race IPv6 before this test has even injected the interruption.
+	l.v6.mute.Store(true)
 	_, relay := l.associate(t, 0)
+	initial := l.session()
+	if initial == nil {
+		t.Fatal("missing initial session")
+	}
+	l.v6.mute.Store(false)
 	c := localUDP(t)
 	packet := append(udpHeader(nil, testTarget), 1)
 	l.v4.mute.Store(true)
@@ -275,8 +283,9 @@ func TestUDPShortInterruption(t *testing.T) {
 	}
 	// The destination did not send any reply. A healthy outer connection
 	// must not be abandoned just because the application is one-way.
-	if l.epoch() != 0 || l.calls.Load() != 1 || l.v6.writes.Load() != 0 {
-		t.Fatal("false failover")
+	// A late handshake on the alternate socket is not a session handover.
+	if same, epoch, dials := l.session() == initial, l.epoch(), l.calls.Load(); !same || epoch != 0 || dials != 1 {
+		t.Fatalf("false failover: same session=%t epoch=%d upstream dials=%d", same, epoch, dials)
 	}
 }
 
