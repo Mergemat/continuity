@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +21,18 @@ import (
 	"continuity.local/continuity/internal/identity"
 	"continuity.local/continuity/internal/link"
 )
+
+type countingGateway struct {
+	*Gateway
+	starts atomic.Int32
+}
+
+func (g *countingGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if exchange.IsStart(r) && r.Header.Get("Exchange-Target") == "1.1.1.1:443" {
+		g.starts.Add(1)
+	}
+	g.Gateway.ServeHTTP(w, r)
+}
 
 func TestLocalBridge(t *testing.T) {
 	dir := t.TempDir()
@@ -50,7 +63,7 @@ func TestLocalBridge(t *testing.T) {
 	}()
 	// Both literal targets are synthetic. No DNS lookup or Internet dialing.
 	policy := Policy{Limit: 8, Dial: func(ctx context.Context, target string) (exchange.Endpoint, error) {
-		if target != "1.1.1.1:80" {
+		if target != "1.1.1.1:80" && target != "1.1.1.1:443" {
 			return nil, ErrDenied
 		}
 		return dialTCP(ctx, svc.Listener.Addr().String())
@@ -72,7 +85,7 @@ func TestLocalBridge(t *testing.T) {
 	defer pc.Close()
 	b := link.Bindings{{TCP: remote, UDP: pc}}
 	l := listener(t)
-	c := ClientConfig{Interface: "lo0", Listen: l.Addr().String(), Remote: remote.Addr().String(), LocalIdentity: local, Identity: device, ServerCertificate: server + ".pem", SOCKS: true, UDP: true}
+	c := ClientConfig{QueueStart: true, Interface: "lo0", Listen: l.Addr().String(), Remote: remote.Addr().String(), LocalIdentity: local, Identity: device, ServerCertificate: server + ".pem", SOCKS: true, UDP: true}
 	bad := c
 	bad.LocalIdentity = device
 	if _, err := LocalLink(bad); err == nil {
@@ -88,7 +101,8 @@ func TestLocalBridge(t *testing.T) {
 		t.Fatal("bad link", err)
 	}
 	exits := make(chan error, 2)
-	go func() { exits <- b.Serve(ctx, cfg, g, nil) }()
+	handler := &countingGateway{Gateway: g}
+	go func() { exits <- b.Serve(ctx, cfg, handler, nil) }()
 	go func() { exits <- connect(ctx, c, l) }()
 	defer func() {
 		cancel()
@@ -131,6 +145,9 @@ func TestLocalBridge(t *testing.T) {
 		t.Logf("driver output %s", out)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if handler.starts.Load() != 1 {
+			t.Fatalf("wanted one prefix open, got %d", handler.starts.Load())
 		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 
 	"continuity.local/continuity/internal/identity"
 	"continuity.local/continuity/internal/link"
@@ -42,7 +43,21 @@ func localServer(c ClientConfig, addr netip.AddrPort, remote *tls.Config) (*tls.
 	if _, err := leaf.Verify(x509.VerifyOptions{DNSName: addr.Addr().String(), Roots: roots}); err != nil {
 		return nil, err
 	}
-	return &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, SessionTicketsDisabled: true}, nil
+	cfg := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, SessionTicketsDisabled: true}
+	if c.QueueStart {
+		if c.BlocksOnly {
+			return nil, errors.New("queue_start requires cursor mode")
+		}
+		queued := cfg.Clone()
+		queued.NextProtos = []string{queueALPN}
+		cfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			if slices.Contains(hello.SupportedProtos, queueALPN) {
+				return queued, nil
+			}
+			return nil, nil
+		}
+	}
+	return cfg, nil
 }
 
 // LocalLink contains only the local endpoint and its public certificate pin.
@@ -65,7 +80,11 @@ func LocalLink(c ClientConfig) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("localsocks://%s?pcs=%x", addr, sha256.Sum256(local.Certificates[0].Certificate[0])), nil
+	uri := fmt.Sprintf("localsocks://%s?pcs=%x", addr, sha256.Sum256(local.Certificates[0].Certificate[0]))
+	if c.QueueStart {
+		uri += "&queue=1"
+	}
+	return uri, nil
 }
 
 func dialUDPLink(ctx context.Context, addr netip.AddrPort, cfg *tls.Config, device string) (*quic.Conn, error) {

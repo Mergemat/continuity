@@ -95,7 +95,8 @@ async def run(binary, options, payload):
                 'serve': dict(listen=f'{HOST}:{upstream}', identity='server',
                               devices=[dict(certificate='client.pem', upstream=f'{HOST}:{port(src)}')]),
                 'connect': dict(listen=f'{HOST}:{local}', remote=f'{HOST}:{port(bridge)}',
-                                identity='client', server_certificate='server.pem', stats=True)
+                                identity='client', server_certificate='server.pem', stats=True,
+                                **({"queue_start": True} if options.queue else {}))
             }
             children = []
             try:
@@ -145,6 +146,7 @@ async def run(binary, options, payload):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', nargs='+', type=Path)
+    parser.add_argument('--queue', action='store_true', help='enable combined opening on repeated sessions')
     parser.add_argument('--rounds', type=int, default=3)
     parser.add_argument('--size', type=int, default=524288)
     parser.add_argument('--rtt', type=float, default=60)

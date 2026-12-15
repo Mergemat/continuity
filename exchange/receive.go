@@ -19,7 +19,11 @@ func (c *Client) Streaming() bool {
 
 // A response may outlive the ordinary request timeout. Bound the time
 // without progress, pausing the network watchdog during local writes.
-func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates chan<- uint64, buf []byte, fast bool) error {
+func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates chan<- uint64, buf []byte, fast bool, first *firstStream) error {
+	if first != nil {
+		defer first.response.Body.Close()
+		defer first.cancel()
+	}
 	if c.lost[path].Load() {
 		return io.ErrClosedPipe
 	}
@@ -40,12 +44,19 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 	req.Header.Set("Cache-Control", "no-store")
 	timer := c.watch(path, fast, cancel)
 	defer timer.pause()
-	c.attempts.Add(1)
-	res, err := p.Transport.RoundTrip(req)
-	if err != nil {
-		return err
+	var res *http.Response
+	if first != nil {
+		res = first.response
+		stop := context.AfterFunc(ctx, first.cancel)
+		defer stop()
+	} else {
+		c.attempts.Add(1)
+		res, err = p.Transport.RoundTrip(req)
+		if err != nil {
+			return err
+		}
+		defer res.Body.Close()
 	}
-	defer res.Body.Close()
 	if res.TLS == nil || len(res.TLS.VerifiedChains) == 0 || (res.ProtoMajor != 2 && res.ProtoMajor != 3) || res.StatusCode != 200 || res.Header.Get(flowHeader) != flowVersion {
 		return errRejected
 	}
@@ -117,9 +128,14 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 	var failures error
 	var tried attempts
 	path := c.Active()
+	first := c.first
+	if first != nil {
+		path = first.path
+	}
 	for {
 		before := c.received.Load()
-		err := c.receive(ctx, path, ep, updates, buf, tried == 0)
+		err := c.receive(ctx, path, ep, updates, buf, tried == 0, first)
+		first = nil
 		if err == nil {
 			return nil
 		}

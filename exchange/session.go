@@ -204,7 +204,7 @@ func (s *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	fingerprint := sha256.Sum256(r.TLS.PeerCertificates[0].Raw)
 	s.mu.Lock()
-	if s.id == "" && r.Method == "HEAD" && key == "" {
+	if s.id == "" && (r.Method == "HEAD" || IsStart(r)) && key == "" {
 		s.id = id
 		s.peer = fingerprint
 		if r.Header.Get(flowHeader) == flowVersion {
@@ -224,8 +224,25 @@ func (s *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "HEAD":
 			if s.flow != nil {
 				w.Header().Set(flowHeader, flowVersion)
+				w.Header().Set(startHeader, startVersion)
 			}
 			w.WriteHeader(200)
+		case "POST":
+			if !IsStart(r) || s.flow == nil {
+				w.WriteHeader(400)
+				return
+			}
+			b, err := io.ReadAll(io.LimitReader(r.Body, MaxPrefix+1))
+			if err != nil || int64(len(b)) != r.ContentLength {
+				w.WriteHeader(400)
+				return
+			}
+			if status := s.put(r.Context(), 0, b); status != 204 {
+				w.WriteHeader(status)
+				return
+			}
+			w.Header().Set(startHeader, startVersion)
+			s.serveFlow(w, r, "flow/0", true)
 		case "DELETE":
 			if !complete {
 				w.WriteHeader(409)
@@ -239,7 +256,7 @@ func (s *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.HasPrefix(key, "flow/") {
-		s.serveFlow(w, r, key)
+		s.serveFlow(w, r, key, false)
 		return
 	}
 	if s.flow != nil && r.Method == "GET" {

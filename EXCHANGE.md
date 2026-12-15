@@ -173,3 +173,23 @@ and offers application access over TCP or SOCKS5. Its optional
 without Exchange replay or stream recovery. There is no TUN,
 general UDP forwarding or system routing. Network filtering resistance
 has not been measured. Use the component only in a controlled test.
+
+## Combined opening
+
+A gateway that supports a combined opening advertises `Exchange-Start: prefix-1`
+in the response to a cursor-mode HEAD. The client keeps each capability
+for one minute in the pinned device pool. On a later connection it can
+send a POST to `/{id}` with the same target and cursor headers as a HEAD,
+the start header, and 1 to 16384 bytes with a known content length.
+There is one POST on the selected path. Other paths still open with HEAD.
+The server checks the same peer, destination and session quota as for HEAD.
+
+The gateway commits the body as upload part 0 using the existing digest
+window, flushes status 200 and both negotiated headers, then streams
+cursor frames from offset 0. A web target also requires the normal
+connection acknowledgement. The client starts subsequent uploads at
+part 1. A lost opening response permits HEAD and PUT of the identical
+part 0 under the same ID. A truncated body resumes with the usual cursor.
+A rejection or missing confirmation terminates the operation. This uses
+authenticated TLS with normal handshake verification. The usual replay
+window and process lifetime limits apply.

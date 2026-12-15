@@ -350,3 +350,22 @@ The operator can observe destinations, timing and traffic volume. The
 network can see peer addresses, ports and traffic patterns. A single
 server IP is a common point of failure. No independent review has
 established security or resistance to traffic classification.
+
+### Optional combined opening
+
+Set `"queue_start": true` on a fixed-service client or pinned local
+SOCKS client to enable [combined opening](EXCHANGE.md#combined-opening).
+Leave it off for applications needing an immediate remote refusal code.
+It requires cursor downloads. Generate a new local link with `local-link`
+after changing the setting. A queued link adds `&queue=1`.
+
+For a pinned local listener both ends must negotiate `socks-queue/1`
+over loopback TLS. On TCP port 443 this allows the companion to acknowledge
+local acceptance before the destination is confirmed. Later failures close
+the stream. Other SOCKS clients retain the ordinary connection reply.
+After a previous gateway capability advertisement, the client waits up to
+40 ms for initial data, then falls back to the normal opening if empty.
+The stats field `prefixStart` indicates a confirmed combined response.
+Run `python3 tools/latency.py dist/continuity --queue --rtt 180` for the
+isolated fixed-service test. This option can increase latency on a
+degraded path, since the first payload is sent over just one transport.

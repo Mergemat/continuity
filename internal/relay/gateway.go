@@ -137,7 +137,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(400)
 		return
 	}
-	opening := !part && r.Method == "HEAD"
+	opening := !part && (r.Method == "HEAD" || exchange.IsStart(r))
 	target := r.Header.Get("Exchange-Target")
 	if len(target) > 300 || (!opening && target != "") {
 		w.WriteHeader(400)

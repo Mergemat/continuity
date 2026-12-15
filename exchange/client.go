@@ -49,6 +49,8 @@ type Client struct {
 	retries  atomic.Uint64
 	redials  atomic.Uint64
 	once     atomic.Bool
+	first    *firstStream
+	started  atomic.Bool
 }
 
 func NewClient(paths [2]Path, timeout time.Duration) *Client {
@@ -155,6 +157,9 @@ func (c *Client) request(parent context.Context, i int, method, key string, b []
 			return nil, status, errRejected
 		}
 		c.negotiated[i].Store(res.Header.Get(flowHeader) == flowVersion)
+		if c.negotiated[i].Load() && res.Header.Get(startHeader) == startVersion {
+			c.rememberStart(i)
+		}
 		c.ready[i].Store(true)
 		return nil, status, nil
 	}
@@ -179,13 +184,18 @@ func (c *Client) request(parent context.Context, i int, method, key string, b []
 	return nil, status, fmt.Errorf("%w: %s status %d", errRejected, method, status)
 }
 
-func (c *Client) open(ctx context.Context) error {
+func (c *Client) open(ctx context.Context, prefix []byte) error {
 	type trial struct {
 		i   int
 		err error
 	}
 	done := make(chan trial, len(c.paths))
+	primary, early := c.StartPath()
+	early = early && len(prefix) > 0
 	for i := range c.paths {
+		if early && i == primary {
+			continue
+		}
 		go func() {
 			c.headStart(ctx, i)
 			_, _, err := c.request(ctx, i, "HEAD", "", nil, false)
@@ -193,6 +203,18 @@ func (c *Client) open(ctx context.Context) error {
 		}()
 	}
 	var failures error
+	if early {
+		err := c.start(ctx, primary, prefix)
+		if err == nil {
+			c.started.Store(true)
+			return nil
+		}
+		if errors.Is(err, errRejected) || ctx.Err() != nil {
+			return err
+		}
+		c.retries.Add(1)
+		go func() { _, _, err := c.request(ctx, primary, "HEAD", "", nil, false); done <- trial{primary, err} }()
+	}
 	for range c.paths {
 		r := <-done
 		if r.err == nil {
@@ -238,7 +260,7 @@ func partKey(n uint64) string { return "/" + strconv.FormatUint(n, 10) }
 // Start with at most 256 KiB in flight. A full part with a fast
 // acknowledgement permits larger reads. Slow acknowledgements back off
 // without forcing small interactive writes to wait for a batch.
-func (c *Client) upload(ctx context.Context, ep Endpoint, abort context.CancelCauseFunc) error {
+func (c *Client) upload(ctx context.Context, ep Endpoint, abort context.CancelCauseFunc, first uint64) error {
 	type feedback struct {
 		elapsed time.Duration
 		size    int
@@ -256,7 +278,7 @@ func (c *Client) upload(ctx context.Context, ep Endpoint, abort context.CancelCa
 		}
 		return sample.err
 	}
-	for n := uint64(0); ; n++ {
+	for n := first; ; n++ {
 		if len(pending) == window {
 			if err := wait(); err != nil {
 				return err
@@ -360,6 +382,10 @@ func (c *Client) Run(parent context.Context, ep Endpoint) error {
 // The callback runs before relaying bytes, after the destination has opened.
 // It receives the opening error, if any, so an adapter can reply locally.
 func (c *Client) Connect(parent context.Context, ep Endpoint, target string, ready func(error) error) error {
+	return c.connect(parent, ep, target, ready, nil)
+}
+
+func (c *Client) connect(parent context.Context, ep Endpoint, target string, ready func(error) error, prefix []byte) error {
 	if !c.once.CompareAndSwap(false, true) {
 		return errors.New("client already used")
 	}
@@ -368,7 +394,10 @@ func (c *Client) Connect(parent context.Context, ep Endpoint, target string, rea
 	stop := context.AfterFunc(ctx, closeEP)
 	defer func() { cancel(nil); stop(); closeEP() }()
 	c.target = target
-	err := c.open(ctx)
+	err := c.open(ctx, prefix)
+	if err == nil && c.History != nil {
+		defer func() { c.History.mu.Lock(); c.History.last = c.Active(); c.History.mu.Unlock() }()
+	}
 	if ready != nil {
 		err = errors.Join(err, ready(err))
 	}
@@ -377,7 +406,19 @@ func (c *Client) Connect(parent context.Context, ep Endpoint, target string, rea
 	}
 	done := make(chan error, 2)
 	streaming := c.Streaming()
-	go func() { done <- c.upload(ctx, ep, cancel) }()
+	go func() {
+		var first uint64
+		if len(prefix) > 0 {
+			if c.first == nil {
+				if _, _, err := c.do(ctx, "PUT", "/0", prefix); err != nil {
+					done <- err
+					return
+				}
+			}
+			first = 1
+		}
+		done <- c.upload(ctx, ep, cancel, first)
+	}()
 	if streaming {
 		go func() { done <- c.downloadFlow(ctx, ep) }()
 	} else {

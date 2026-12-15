@@ -49,8 +49,10 @@ func (c *Client) SlowSwitches() uint64 { return c.slowSwitches.Load() }
 // destinations and has no background activity. A recent slow transfer
 // gives other transports a brief head start on subsequent connections.
 type PathHistory struct {
-	mu    sync.Mutex
-	until [4]time.Time
+	mu         sync.Mutex
+	until      [4]time.Time
+	startUntil [4]time.Time
+	last       int
 }
 
 func (c *Client) noteSlow(i int) {

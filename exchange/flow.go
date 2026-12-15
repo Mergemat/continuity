@@ -86,7 +86,7 @@ func (s *Session) produceFlow() {
 	}
 }
 
-func (s *Session) serveFlow(w http.ResponseWriter, r *http.Request, key string) {
+func (s *Session) serveFlow(w http.ResponseWriter, r *http.Request, key string, starting bool) {
 	// A fresh GET also acknowledges the delivered prefix. An old POST can
 	// arrive afterwards, so cumulative acknowledgements never move backwards.
 	raw, _ := strings.CutPrefix(key, "flow/")
@@ -107,7 +107,7 @@ func (s *Session) serveFlow(w http.ResponseWriter, r *http.Request, key string) 
 		s.signal()
 	}
 	s.mu.Unlock()
-	if r.Method == "POST" {
+	if r.Method == "POST" && !starting {
 		w.WriteHeader(204)
 		return
 	}
@@ -115,6 +115,9 @@ func (s *Session) serveFlow(w http.ResponseWriter, r *http.Request, key string) 
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.WriteHeader(200)
 	ctl := http.NewResponseController(w)
+	if starting && ctl.Flush() != nil {
+		return
+	}
 	buf := make([]byte, 4+pageSize)
 	rotate := time.Now().Add(30 * time.Second)
 	idle := time.NewTimer(2 * time.Second)

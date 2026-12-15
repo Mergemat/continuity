@@ -134,7 +134,7 @@ func (p *Pool) Stats(c *exchange.Client) map[string]any {
 	opened := c.Opened()
 	m := map[string]any{
 		"h3Opened": opened[0], "h2Opened": opened[1], "requests": count,
-		"streaming": c.Streaming(), "retries": retries, "samePathRetries": c.SamePathRetries(),
+		"streaming": c.Streaming(), "prefixStart": c.StartedWithPrefix(), "retries": retries, "samePathRetries": c.SamePathRetries(),
 		"stalls": c.Stalls(), "slowSwitches": c.SlowSwitches(),
 	}
 	if opened[0] || opened[1] {

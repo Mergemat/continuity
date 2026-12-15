@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 )
 
 type ClientConfig struct {
+	QueueStart        bool   `json:"queue_start,omitempty"`
 	SlowDownloadKbps  int    `json:"slow_download_kbps,omitempty"`
 	Interface         string `json:"interface,omitempty"`
 	LocalIdentity     string `json:"local_identity,omitempty"`
@@ -47,6 +49,9 @@ func Connect(ctx context.Context, config ClientConfig) error {
 func connect(ctx context.Context, config ClientConfig, l *net.TCPListener) error {
 	if config.SlowDownloadKbps < 0 || config.SlowDownloadKbps > 1000000 {
 		return errors.New("invalid slow download threshold")
+	}
+	if config.QueueStart && (config.BlocksOnly || config.SOCKS && config.LocalIdentity == "") {
+		return errors.New("queue_start needs cursor mode and a pinned SOCKS listener or fixed service")
 	}
 	if config.UDP && !config.SOCKS {
 		return errors.New("udp requires socks")
@@ -122,6 +127,7 @@ func acceptClients(parent context.Context, l *net.TCPListener, pool *link.Pool, 
 			closeOnStop := context.AfterFunc(ctx, func() { raw.Close() })
 			defer closeOnStop()
 			defer raw.Close()
+			queued := config.QueueStart && !config.SOCKS
 			var local localConn = raw
 			if localTLS != nil {
 				raw.SetDeadline(time.Now().Add(5 * time.Second))
@@ -131,6 +137,7 @@ func acceptClients(parent context.Context, l *net.TCPListener, pool *link.Pool, 
 				}
 				defer secured.Close()
 				local = secured
+				queued = config.QueueStart && secured.ConnectionState().NegotiatedProtocol == queueALPN
 			}
 			var target string
 			var reply func(error) error
@@ -144,6 +151,7 @@ func acceptClients(parent context.Context, l *net.TCPListener, pool *link.Pool, 
 					return
 				}
 				target = name
+				queued = queued && strings.HasSuffix(target, ":443")
 				reply = func(err error) error {
 					if err != nil {
 						return socksReply(local, 5)
@@ -156,7 +164,25 @@ func acceptClients(parent context.Context, l *net.TCPListener, pool *link.Pool, 
 			client.BlocksOnly = config.BlocksOnly
 			client.Stall = 4 * time.Second
 			begin := time.Now()
-			err := client.Connect(ctx, idleTCP{local}, target, reply)
+			var initial []byte
+			var err error
+			if _, ok := client.StartPath(); queued && ok {
+				if reply != nil {
+					if reply(nil) != nil {
+						return
+					}
+					reply = nil
+				}
+				initial, err = prefix(local)
+				if err != nil {
+					return
+				}
+			}
+			if len(initial) > 0 {
+				err = client.ConnectPrefix(ctx, idleTCP{local}, target, initial)
+			} else {
+				err = client.Connect(ctx, idleTCP{local}, target, reply)
+			}
 			if config.Stats {
 				stats := pool.Stats(client)
 				stats["durationMs"] = time.Since(begin).Milliseconds()
