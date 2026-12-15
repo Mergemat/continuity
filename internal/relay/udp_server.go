@@ -2,10 +2,10 @@ package relay
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
-	"sync"
 	"time"
 
 	"continuity.local/continuity/internal/identity"
@@ -27,24 +27,19 @@ func (g *Gateway) serveUDP(w http.ResponseWriter, r *http.Request, device identi
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	g.mu.Lock()
-	if g.ctx.Err() != nil || g.counts[device] >= policy.Limit || len(g.active)+g.udpActive >= 128 {
-		g.mu.Unlock()
-		w.WriteHeader(http.StatusTooManyRequests)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	a := &udpAttachment{stop: cancel}
+	u, id, status := g.bindUDP(device, policy, r.Header, a)
+	if status != http.StatusOK {
+		w.WriteHeader(status)
 		return
 	}
-	g.counts[device]++
-	g.udpActive++
-	g.workers.Add(1)
-	g.mu.Unlock()
-	defer func() {
-		g.mu.Lock()
-		g.counts[device]--
-		g.udpActive--
-		g.mu.Unlock()
-		g.workers.Done()
-	}()
-
+	keep := id != ""
+	defer func() { u.detach(a, keep) }()
+	if keep {
+		w.Header().Set(sessionHeader, id)
+	}
 	s := h3.HTTPStream()
 	defer s.Close()
 	w.WriteHeader(http.StatusOK)
@@ -52,64 +47,39 @@ func (g *Gateway) serveUDP(w http.ResponseWriter, r *http.Request, device identi
 		s.CancelRead(0)
 		return
 	}
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	stop := context.AfterFunc(g.ctx, cancel)
-	defer stop()
-	idle := time.AfterFunc(udpIdle, cancel)
-	defer idle.Stop()
-	var workers sync.WaitGroup
-	workers.Go(func() {
-		var b [1]byte
-		s.Read(b[:]) // FIN or unexpected control data ends the association.
+	a.sender.stream = s
+	a.ready.Store(true)
+	closed := make(chan bool, 1)
+	go func() {
+		closed <- readControl(s, id != "")
 		cancel()
-	})
-	sender := packetSender{stream: s}
-	var mu sync.Mutex
-	peers := make(map[netip.AddrPort]*net.UDPConn)
+	}()
 	receivePackets(ctx, s, func(dst netip.AddrPort, _, payload []byte) {
-		idle.Reset(udpIdle)
-		mu.Lock()
-		c := peers[dst]
-		if c == nil && len(peers) < 8 {
-			var err error
-			c, err = policy.DialUDP(dst)
-			if err != nil {
-				mu.Unlock()
-				return
-			}
-			peers[dst] = c
-			c.SetReadDeadline(time.Now().Add(30 * time.Second))
-			workers.Go(func() {
-				defer func() {
-					c.Close()
-					mu.Lock()
-					delete(peers, dst)
-					mu.Unlock()
-				}()
-				if err := sendReplies(ctx, c, dst, &sender); err != nil {
-					cancel()
-				}
-			})
-		}
-		mu.Unlock()
-		if c == nil {
-			return
-		}
-		c.SetReadDeadline(time.Now().Add(30 * time.Second))
-		c.SetWriteDeadline(time.Now().Add(time.Second))
-		if _, err := c.Write(payload); err != nil {
-			c.Close()
-		}
+		u.forward(a, dst, payload)
 	})
-	cancel()
 	s.CancelRead(0)
-	mu.Lock()
-	for _, c := range peers {
-		c.Close()
+	if <-closed {
+		keep = false
 	}
-	mu.Unlock()
-	workers.Wait()
+}
+
+// A zero explicitly releases a resumable session. Only a one-byte
+// reachability check is echoed. Neither control resets the idle timer.
+func readControl(s *http3.Stream, resumable bool) bool {
+	var b [1]byte
+	for {
+		if _, err := io.ReadFull(s, b[:]); err != nil {
+			return false
+		}
+		if !resumable || b[0] != 1 {
+			return true
+		}
+		s.SetWriteDeadline(time.Now().Add(time.Second))
+		if _, err := s.Write(b[:]); err != nil {
+			return false
+		}
+		s.SetWriteDeadline(time.Time{})
+	}
 }
 
 // Only advertise the HTTP/3 setting if at least one device opted in.
@@ -121,23 +91,4 @@ func (g *Gateway) SupportsDatagrams() bool {
 		}
 	}
 	return false
-}
-
-// Socket errors retire one destination. Transport errors end the association.
-func sendReplies(ctx context.Context, c *net.UDPConn, dst netip.AddrPort, sender *packetSender) error {
-	var b [maxPacket + 1]byte
-	header := udpHeader(b[:0], dst)
-	for ctx.Err() == nil {
-		n, err := c.Read(b[len(header):])
-		if err != nil {
-			return nil
-		}
-		if n == 0 || n > maxPayload {
-			continue
-		}
-		if err := sender.send(b[:len(header)+n]); err != nil {
-			return err
-		}
-	}
-	return nil
 }

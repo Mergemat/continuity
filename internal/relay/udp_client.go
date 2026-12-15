@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,21 +17,33 @@ import (
 	"github.com/quic-go/quic-go/http3"
 )
 
-// A separate connection per association keeps its lifetime tied to SOCKS
-// control, independent of the resumable TCP session pool.
-func openUDP(parent context.Context, cfg *tls.Config, remote string) (*quic.Conn, *http3.RequestStream, error) {
+type udpLink struct {
+	conn   *quic.Conn
+	stream *http3.RequestStream
+	handle string
+	sender packetSender
+	failed chan struct{}
+}
+
+func (l *udpLink) fail() {
+	select {
+	case l.failed <- struct{}{}:
+	default:
+	}
+}
+func openUDP(parent context.Context, cfg *tls.Config, remote, handle string, epoch uint64) (*udpLink, error) {
 	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
 	addr, err := netip.ParseAddrPort(remote)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	tlsConfig := cfg.Clone()
 	tlsConfig.ServerName = addr.Addr().Unmap().String()
 	tlsConfig.NextProtos = []string{http3.NextProtoH3}
 	conn, err := quic.DialAddr(ctx, remote, tlsConfig, &quic.Config{EnableDatagrams: true, MaxIdleTimeout: udpIdle})
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	ok := false
 	defer func() {
@@ -42,38 +55,57 @@ func openUDP(parent context.Context, cfg *tls.Config, remote string) (*quic.Conn
 	h := tr.NewClientConn(conn)
 	select {
 	case <-ctx.Done():
-		return nil, nil, ctx.Err()
+		return nil, ctx.Err()
 	case <-h.Context().Done():
-		return nil, nil, h.Context().Err()
+		return nil, h.Context().Err()
 	case <-h.ReceivedSettings():
 	}
 	if !h.Settings().EnableExtendedConnect || !h.Settings().EnableDatagrams {
-		return nil, nil, ErrDenied
+		return nil, ErrDenied
 	}
 	s, err := h.OpenRequestStream(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
+	stop := context.AfterFunc(parent, func() { conn.CloseWithError(0, "") })
+	defer stop()
 	deadline, _ := ctx.Deadline()
 	s.SetDeadline(deadline)
 	req, err := http.NewRequest(http.MethodConnect, "https://"+remote+udpPath, nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	req.Proto = udpProtocol
+	if handle != "" {
+		req.Header.Set(sessionHeader, handle)
+	}
+	if epoch != 0 {
+		req.Header.Set(epochHeader, strconv.FormatUint(epoch, 10))
+	}
 	if err = s.SendRequestHeader(req); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	res, err := s.ReadResponse()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if res.StatusCode != http.StatusOK {
-		return nil, nil, ErrDenied
+		return nil, ErrDenied
+	}
+	got := res.Header.Get(sessionHeader)
+	if len(res.Header.Values(sessionHeader)) > 1 || (got != "" && !validHandle(got)) || (epoch != 0 && got != handle) || (handle == "" && got != "") {
+		return nil, ErrDenied
 	}
 	s.SetDeadline(time.Time{})
 	ok = true
-	return conn, s, nil
+	return &udpLink{conn: conn, stream: s, handle: got, sender: packetSender{stream: s}, failed: make(chan struct{}, 1)}, nil
+}
+
+type udpClient struct {
+	local                   *net.UDPConn
+	peer                    atomic.Pointer[netip.AddrPort]
+	current                 atomic.Pointer[udpLink]
+	sent, received, dropped atomic.Uint64
 }
 
 func associate(parent context.Context, control *net.TCPConn, expected netip.AddrPort, cfg *tls.Config, config ClientConfig) {
@@ -86,85 +118,209 @@ func associate(parent context.Context, control *net.TCPConn, expected netip.Addr
 	}
 	defer local.Close()
 	started := time.Now()
-	var sent, received, dropped atomic.Uint64
+	c := udpClient{local: local}
+	var resumes, stalls int
+	var handle string
+	if config.AlternateRemote != "" {
+		handle = "new"
+	}
 	established := false
 	alternate := false
 	if config.Stats {
 		defer func() {
 			json.NewEncoder(os.Stderr).Encode(map[string]any{
 				"udp": true, "established": established, "alternate": alternate,
-				"durationMs": time.Since(started).Milliseconds(), "sent": sent.Load(), "received": received.Load(), "localDrops": dropped.Load(),
+				"durationMs": time.Since(started).Milliseconds(), "sent": c.sent.Load(), "received": c.received.Load(), "localDrops": c.dropped.Load(),
+				"resumes": resumes, "stalls": stalls, "resumable": validHandle(handle),
 			})
 		}()
 	}
-	conn, s, err := openUDP(ctx, cfg, config.Remote)
+	link, err := openUDP(ctx, cfg, config.Remote, handle, 0)
 	if err != nil && err != ErrDenied && config.AlternateRemote != "" && ctx.Err() == nil {
 		alternate = true
-		conn, s, err = openUDP(ctx, cfg, config.AlternateRemote)
+		link, err = openUDP(ctx, cfg, config.AlternateRemote, handle, 0)
 	}
 	if err != nil {
 		socksReply(control, 5)
 		return
 	}
+	handle = link.handle
 	response := udpHeader(nil, local.LocalAddr().(*net.UDPAddr).AddrPort())
 	response[0] = 5
 	if _, err = control.Write(response); err != nil {
-		conn.CloseWithError(0, "")
+		link.conn.CloseWithError(0, "")
 		return
 	}
 	established = true
-	var peer atomic.Pointer[netip.AddrPort]
 	var workers sync.WaitGroup
 	workers.Go(func() {
 		var b [1]byte
 		control.Read(b[:])
 		cancel()
 	})
-	workers.Go(func() {
-		var b [1]byte
-		s.Read(b[:])
-		cancel()
-	})
-	workers.Go(func() {
-		defer cancel()
-		receivePackets(ctx, s, func(_ netip.AddrPort, packet, _ []byte) {
-			if p := peer.Load(); p != nil {
-				if _, err := local.WriteToUDPAddrPort(packet, *p); err == nil {
-					received.Add(1)
-				} else {
-					dropped.Add(1)
-				}
+	var epoch uint64
+	var recent []time.Time
+	for {
+		baseline := c.sent.Load()
+		c.current.Store(link)
+		if epoch == 0 {
+			workers.Go(func() { c.readLocal(ctx, expected); cancel() })
+		}
+		stalled := c.run(ctx, link, baseline)
+		if stalled {
+			stalls++
+		}
+		if handle == "" || ctx.Err() != nil {
+			break
+		}
+		now := time.Now()
+		for len(recent) > 0 && now.Sub(recent[0]) > time.Minute {
+			recent = recent[1:]
+		}
+		if len(recent) >= 6 {
+			break
+		}
+		recent = append(recent, now)
+		// Prefer the other family, then the original if the backup is down.
+		// Every attempt gets a higher epoch even if the prior response was lost.
+		for range 2 {
+			epoch++
+			alternate = !alternate
+			remote := config.Remote
+			if alternate {
+				remote = config.AlternateRemote
 			}
-		})
-	})
-	stop := context.AfterFunc(ctx, func() { local.Close(); conn.CloseWithError(0, "") })
-	defer stop()
-	sender := packetSender{stream: s}
-	var buf [maxPacket + 1]byte
-	for ctx.Err() == nil {
-		n, from, err := local.ReadFromUDPAddrPort(buf[:])
+			link, err = openUDP(ctx, cfg, remote, handle, epoch)
+			if err == nil || err == ErrDenied || ctx.Err() != nil {
+				break
+			}
+		}
 		if err != nil {
 			break
 		}
+		resumes++
+	}
+	cancel()
+	local.Close()
+	control.Close()
+	workers.Wait()
+}
+
+func (c *udpClient) readLocal(ctx context.Context, expected netip.AddrPort) {
+	var buf [maxPacket + 1]byte
+	for ctx.Err() == nil {
+		n, from, err := c.local.ReadFromUDPAddrPort(buf[:])
+		if err != nil {
+			return
+		}
 		if from.Addr().Unmap() != expected.Addr() || (expected.Port() != 0 && from.Port() != expected.Port()) {
-			dropped.Add(1)
+			c.dropped.Add(1)
 			continue
 		}
 		if _, _, ok := parseUDP(buf[:n]); !ok {
-			dropped.Add(1)
+			c.dropped.Add(1)
 			continue
 		}
-		if peer.Load() == nil {
+		if c.peer.Load() == nil {
 			expected = from
-			peer.Store(&expected)
+			c.peer.Store(&expected)
 		}
-		if sender.send(buf[:n]) != nil {
-			break
+		link := c.current.Load()
+		if link == nil {
+			c.dropped.Add(1)
+			continue
 		}
-		sent.Add(1)
+		if link.sender.send(buf[:n]) != nil {
+			c.dropped.Add(1)
+			link.fail()
+			continue
+		}
+		c.sent.Add(1)
 	}
-	cancel()
-	control.Close()
-	conn.CloseWithError(0, "")
-	workers.Wait()
+}
+
+func (c *udpClient) deliver(_ netip.AddrPort, packet, _ []byte) {
+	if p := c.peer.Load(); p != nil {
+		if _, err := c.local.WriteToUDPAddrPort(packet, *p); err == nil {
+			c.received.Add(1)
+		} else {
+			c.dropped.Add(1)
+		}
+	}
+}
+
+// Only test reachability when the application has submitted packets but
+// the outer connection went quiet. A silent destination alone is normal.
+func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled bool) {
+	var workers sync.WaitGroup
+	workers.Go(func() { receivePackets(ctx, l.stream, c.deliver); l.fail() })
+	pong := make(chan struct{}, 1)
+	ended := make(chan struct{})
+	workers.Go(func() {
+		defer close(ended)
+		var b [1]byte
+		for {
+			n, err := l.stream.Read(b[:])
+			if err != nil || n != 1 || b[0] != 1 || l.handle == "" {
+				return
+			}
+			select {
+			case pong <- struct{}{}:
+			default:
+				return
+			}
+		}
+	})
+	defer func() {
+		c.current.Store(nil)
+		if ctx.Err() != nil && l.handle != "" {
+			// Give the gateway a short opportunity to release the slot immediately.
+			l.stream.SetWriteDeadline(time.Now().Add(150 * time.Millisecond))
+			if _, err := l.stream.Write([]byte{0}); err == nil {
+				select {
+				case <-ended:
+				case <-time.After(150 * time.Millisecond):
+				}
+			}
+		}
+		l.conn.CloseWithError(0, "")
+		workers.Wait()
+	}()
+	var tick <-chan time.Time
+	if l.handle != "" {
+		t := time.NewTicker(150 * time.Millisecond)
+		defer t.Stop()
+		tick = t.C
+	}
+	rx := l.conn.ConnectionStats().PacketsReceived
+	var timeout <-chan time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ended:
+			return false
+		case <-l.failed:
+			return false
+		case <-timeout:
+			return true
+		case <-pong:
+			if timeout == nil {
+				return false
+			}
+			timeout = nil
+		case <-tick:
+			stats := l.conn.ConnectionStats()
+			now := c.sent.Load()
+			if timeout == nil && now != sent && stats.PacketsReceived == rx {
+				wait := min(4*time.Second, max(550*time.Millisecond, 4*stats.SmoothedRTT+8*stats.MeanDeviation))
+				l.stream.SetWriteDeadline(time.Now().Add(wait))
+				if _, err := l.stream.Write([]byte{1}); err != nil {
+					return true
+				}
+				timeout = time.After(wait)
+			}
+			sent, rx = now, stats.PacketsReceived
+		}
+	}
 }

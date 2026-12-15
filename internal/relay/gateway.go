@@ -36,22 +36,22 @@ type entry struct {
 }
 
 type Gateway struct {
-	ctx       context.Context
-	cancel    context.CancelFunc
-	mu        sync.Mutex
-	active    map[key]*entry
-	udpActive int
-	counts    map[identity.Pin]int
-	policies  map[identity.Pin]Policy
-	closed    map[key]time.Time
-	workers   sync.WaitGroup
+	ctx      context.Context
+	cancel   context.CancelFunc
+	mu       sync.Mutex
+	active   map[key]*entry
+	udp      map[key]*udpSession
+	counts   map[identity.Pin]int
+	policies map[identity.Pin]Policy
+	closed   map[key]time.Time
+	workers  sync.WaitGroup
 }
 
 var ErrDenied = errors.New("destination denied")
 
 func NewGateway(parent context.Context, policies map[identity.Pin]Policy) *Gateway {
 	ctx, cancel := context.WithCancel(parent)
-	g := &Gateway{ctx: ctx, cancel: cancel, policies: policies, active: make(map[key]*entry), counts: make(map[identity.Pin]int), closed: make(map[key]time.Time)}
+	g := &Gateway{ctx: ctx, cancel: cancel, policies: policies, udp: make(map[key]*udpSession), active: make(map[key]*entry), counts: make(map[identity.Pin]int), closed: make(map[key]time.Time)}
 	g.workers.Go(func() {
 		tick := time.NewTicker(10 * time.Second)
 		defer tick.Stop()
@@ -158,7 +158,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case v == nil && !opening:
 		code = 404
 	case v == nil:
-		if g.counts[device] >= policy.Limit || len(g.active)+g.udpActive >= 128 || len(g.closed) >= 16384 {
+		if g.counts[device] >= policy.Limit || len(g.active)+len(g.udp) >= 128 || len(g.closed) >= 16384 {
 			code = 429
 			break
 		}

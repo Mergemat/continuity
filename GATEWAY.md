@@ -114,7 +114,7 @@ binds the complete set before accepting traffic. If one bind fails,
 startup fails and any earlier listeners are released. Use specific
 addresses of different families, without wildcard or zone identifiers.
 
-At session start the client races four authenticated requests. This
+For TCP sessions the client races four authenticated requests. This
 adds two opening requests and may maintain additional connections.
 Whichever succeeds first starts the session. A subsequent network error
 can move the data stream onto the second family using the original
@@ -157,12 +157,53 @@ local program could win that race. Closing TCP releases the association.
 * Each association opens its own HTTP/3 connection. On a transport
   failure during setup the client can try `alternate_remote` once,
   allowing three seconds per address. An explicit rejection stops setup.
-  Active UDP associations cannot switch families or fall back to HTTP/2.
-  Applications must open a new association after failure.
+  Compatible peers can recover active sessions as described below.
+  UDP requires HTTP/3 throughout.
 * With `"stats": true`, UDP summaries include `established`, `alternate`,
-  `durationMs`, `sent`, `received` and `localDrops`. Counts describe
+  `durationMs`, `sent`, `received`, `localDrops`, `resumable`, `resumes`
+  and `stalls`. The last three track negotiation, completed reattachments
+  and failed reachability checks. `alternate` describes the last address
+  attempted. Summaries omit session handles and addresses. Counts describe
   application packets handed off locally. They cannot measure end-to-end
   loss or prove that the destination replied.
+
+### UDP recovery
+
+Configure both IP families on one gateway and client. The SOCKS listener,
+TCP control connection and local UDP port stay in place while the client
+replaces the outer HTTP/3 connection. The gateway retains live destination
+sockets, so their source ports stay the same. No second session slot is
+needed. Packets in flight or submitted during the gap may be lost. The
+relay does not duplicate or replay them. A destination socket can still
+expire or fail independently.
+
+With `alternate_remote` set, the first CONNECT requests
+`Continuity-UDP-Session: new`. A supporting gateway returns a random
+128-bit hexadecimal handle in the same header. If the header is absent
+the client uses the original single-connection behavior. Reattachment
+requires the same mutually authenticated device certificate, that handle
+and a strictly increasing decimal `Continuity-UDP-Epoch` starting at 1.
+The gateway rejects missing sessions and stale epochs. Successful
+reattachment retires the previous request. Neither an expired handle
+nor a delayed resume can create new destination sockets.
+
+The client samples outer QUIC receive counters every 150 ms. When it
+sends application packets but sees no incoming QUIC packets in a sample,
+it sends a single byte `01` on the reliable control stream. The gateway
+echoes it. The reply timeout scales with measured round-trip time and
+variation, bounded between 550 ms and four seconds. Idle applications
+generate no periodic probes. A brief interruption may be absorbed by
+QUIC. A silent upstream alone does not require a path change.
+
+On link failure or probe timeout the client tries the other family,
+then the prior family if the first attempt fails at transport level.
+There are at most six recovery cycles per minute. A rejection, exhausted
+retries or failure of both attempts closes the local association.
+Closing SOCKS normally sends `00` to release the session immediately.
+After an unexpected disconnect the gateway keeps the session for up to
+ten seconds from detection, subject to existing inactivity deadlines.
+Restarting either process loses state. A new SOCKS association is then
+required.
 
 ### Datagram format
 
@@ -185,7 +226,11 @@ to exercise local permissions, source binding, packet loss, reordered
 fragments, IPv6 setup failure and a real inner QUIC transfer. All
 test egress is redirected to loopback. The loss case discards every
 37th inner client packet and checks a random 256 KiB echo byte for
-byte. Recovery belongs to the inner QUIC endpoints.
+byte. Other cases drop all traffic on the original IP family starting
+with the 40th inner client packet. They check that both directions
+finish on one destination socket. `TestUDPSwitch` verifies the same
+source address and port across two family changes and a stream closure.
+These are loopback fault tests. They do not measure Internet performance.
 
 ## TCP operational behavior
 

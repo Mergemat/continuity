@@ -8,9 +8,10 @@ paired TLS connections and a replay window.
 The library has no dependency on a particular VPN client, server operator,
 account or network. The HTTP/3 adapter uses quic-go. The
 [gateway and client](GATEWAY.md) carry concurrent TCP sessions for
-individually authorized devices and can opt into [UDP on port 443](GATEWAY.md#optional-udp).
-The separate
-`continuity-check` command provides a single-use echo server for measurements.
+individually authorized devices. Optional [UDP on port 443](GATEWAY.md#optional-udp)
+can [switch between IPv4 and IPv6](GATEWAY.md#udp-recovery) while
+retaining the gateway's destination sockets. The separate
+`continuity-check` command provides a single-use echo test for measurements.
 Neither program installs a service or changes system routes.
 
 This is a lab prototype. It does not provide system-wide VPN routing,

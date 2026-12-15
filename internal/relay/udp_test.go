@@ -118,18 +118,24 @@ type udpLab struct {
 	client  ClientConfig
 	addr    string
 	calls   atomic.Int32
+	v4, v6  *udpSwitch
 }
 
 func newUDPLab(t *testing.T, upstream *net.UDPAddr, options ...func(*ClientConfig)) *udpLab {
 	t.Helper()
+	return setupUDP(t, upstream, "", options...)
+}
+
+func setupUDP(t *testing.T, upstream *net.UDPAddr, primary string, options ...func(*ClientConfig)) *udpLab {
+	t.Helper()
 	dir := t.TempDir()
 	server, device, other := filepath.Join(dir, "server"), filepath.Join(dir, "device"), filepath.Join(dir, "other")
-	for _, id := range []string{server, device, other, filepath.Join(dir, "unknown")} {
-		if err := identity.Generate(id, "127.0.0.1"); err != nil {
+	for _, id := range []string{server, device, other, filepath.Join(dir, "unknown"), filepath.Join(dir, "allowed")} {
+		if err := identity.Generate(id, "127.0.0.1,::1"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	cfg, pins, err := identity.Load(server, []string{device + ".pem", other + ".pem"}, true)
+	cfg, pins, err := identity.Load(server, []string{device + ".pem", other + ".pem", filepath.Join(dir, "allowed.pem")}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,12 +151,26 @@ func newUDPLab(t *testing.T, upstream *net.UDPAddr, options ...func(*ClientConfi
 		l.calls.Add(1)
 		return net.DialUDP("udp4", nil, upstream)
 	}
-	l.gateway = NewGateway(ctx, map[identity.Pin]Policy{pins[0]: p, pins[1]: disabled})
+	l.gateway = NewGateway(ctx, map[identity.Pin]Policy{pins[0]: p, pins[1]: disabled, pins[2]: p})
 	remote := localUDP(t)
 	b := link.Bindings{{TCP: listener(t), UDP: remote}}
 	local := listener(t)
 	l.addr = local.Addr().String()
 	l.client = ClientConfig{Identity: device, ServerCertificate: server + ".pem", Remote: remote.LocalAddr().String(), SOCKS: true, UDP: true}
+	if primary != "" {
+		v6, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { v6.Close() })
+		l.v4, l.v6 = &udpSwitch{PacketConn: remote}, &udpSwitch{PacketConn: v6}
+		b[0].UDP = l.v4
+		b = append(b, link.Binding{TCP: listener(t), UDP: l.v6})
+		l.client.AlternateRemote = v6.LocalAddr().String()
+		if primary == "v6" {
+			l.client.Remote, l.client.AlternateRemote = l.client.AlternateRemote, l.client.Remote
+		}
+	}
 	for _, option := range options {
 		option(&l.client)
 	}
@@ -210,8 +230,8 @@ func TestUDPAssociation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if conn, _, err := openUDP(t.Context(), cfg, l.client.Remote); err == nil {
-			conn.CloseWithError(0, "")
+		if link, err := openUDP(t.Context(), cfg, l.client.Remote, "", 0); err == nil {
+			link.conn.CloseWithError(0, "")
 			t.Fatal("policy bypass", name)
 		}
 	}
@@ -244,7 +264,7 @@ func TestUDPAssociation(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		l.gateway.mu.Lock()
-		active := l.gateway.udpActive
+		active := len(l.gateway.udp)
 		l.gateway.mu.Unlock()
 		if active == 0 {
 			break
@@ -259,6 +279,7 @@ func TestUDPAssociation(t *testing.T) {
 // Wrap only the inner QUIC client's socket. Every packet goes through
 // the real SOCKS listener, outer HTTP/3 connection and gateway.
 type socksPacketConn struct {
+	cut func()
 	net.PacketConn
 	relay, upstream net.Addr
 	every           uint64
@@ -267,6 +288,9 @@ type socksPacketConn struct {
 
 func (c *socksPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 	n := c.writes.Add(1)
+	if n == 40 && c.cut != nil {
+		c.cut()
+	}
 	if c.every > 0 && n%c.every == 0 {
 		c.lost.Add(1)
 		return len(p), nil
@@ -293,14 +317,22 @@ func (c *socksPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 
 func TestInnerQUIC(t *testing.T) {
 	for _, e := range []struct {
-		name  string
-		every uint64
-	}{{"clean", 0}, {"loss", 37}} {
+		name    string
+		every   uint64
+		primary string
+	}{{"clean", 0, ""}, {"loss", 37, ""}, {"dropIPv4", 0, "v4"}, {"dropIPv6", 0, "v6"}} {
 		t.Run(e.name, func(t *testing.T) {
 			upstream := localUDP(t)
-			l := newUDPLab(t, upstream.LocalAddr().(*net.UDPAddr))
+			l := setupUDP(t, upstream.LocalAddr().(*net.UDPAddr), e.primary)
 			_, relay := l.associate(t, 0)
 			pc := &socksPacketConn{PacketConn: localUDP(t), relay: relay, upstream: upstream.LocalAddr(), every: e.every}
+			if e.primary != "" {
+				path := l.v4
+				if e.primary == "v6" {
+					path = l.v6
+				}
+				pc.cut = func() { path.mute.Store(true) }
+			}
 			// Use a separate pinned pair for the application inside the tunnel.
 			dir := t.TempDir()
 			client, server := filepath.Join(dir, "c"), filepath.Join(dir, "s")
@@ -380,6 +412,11 @@ func TestInnerQUIC(t *testing.T) {
 			}
 			if e.every != 0 && pc.lost.Load() == 0 {
 				t.Fatal("loss not exercised")
+			}
+			if e.primary != "" {
+				if pc.writes.Load() < 40 || l.calls.Load() != 1 || l.epoch() != 1 || l.v4.writes.Load() == 0 || l.v6.writes.Load() == 0 {
+					t.Fatal("did not resume on one upstream socket")
+				}
 			}
 			t.Logf("verified %d bytes each way in %s, intentionally dropped %d inner client packets of %d", len(data), time.Since(start), pc.lost.Load(), pc.writes.Load())
 		})
