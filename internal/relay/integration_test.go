@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"continuity.local/continuity/internal/identity"
+	"continuity.local/continuity/internal/link"
 )
 
 func listener(t *testing.T) *net.TCPListener {
@@ -62,7 +63,7 @@ func TestMultiDevice(t *testing.T) {
 		config.Devices = append(config.Devices, Device{Certificate: ids[i+1] + ".pem", Upstream: h.Listener.Addr().String(), Limit: 8})
 	}
 	exits := make(chan error, 4)
-	go func() { exits <- serve(ctx, config, s, pc) }()
+	go func() { exits <- serve(ctx, config, link.Bindings{{TCP: s, UDP: pc}}) }()
 	var addresses [3]string
 	for i := range 3 {
 		l := listener(t)

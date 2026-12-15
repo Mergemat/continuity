@@ -9,9 +9,11 @@ import (
 )
 
 type dialOptions struct {
-	blocks   bool
-	device   string
-	fallback netip.Addr
+	alternate  string
+	cutAddress bool
+	blocks     bool
+	device     string
+	fallback   netip.Addr
 }
 
 // A retry only covers TCP establishment. Authentication errors must

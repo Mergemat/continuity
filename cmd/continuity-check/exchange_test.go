@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"continuity.local/continuity/internal/link"
 )
 
 // Start both real HTTP stacks on loopback and exercise a transport loss.
@@ -43,7 +45,7 @@ func TestExchangeTransports(t *testing.T) {
 		go func() {
 			defer pc.Close()
 			defer l.Close()
-			done <- serveListeners(ctx, serverCfg, pc, l)
+			done <- serveListeners(ctx, serverCfg, link.Bindings{{TCP: l, UDP: pc}})
 		}()
 		if err := checkExchange(ctx, clientCfg, udp, tcp, dialOptions{}, 4*time.Second, 2<<20, cut); err != nil {
 			t.Fatal(err)

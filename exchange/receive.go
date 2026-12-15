@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"time"
 )
 
 var errRotate = errors.New("renew download")
@@ -37,17 +36,8 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 		return err
 	}
 	req.Header.Set("Cache-Control", "no-store")
-	timeout := c.timeout
-	if fast && c.Stall > 0 && c.Stall < timeout && c.ready[path^1].Load() && !c.lost[path^1].Load() {
-		timeout = c.Stall
-	}
-	timer := time.AfterFunc(timeout, func() {
-		if timeout < c.timeout {
-			c.stalls.Add(1)
-		}
-		cancel()
-	})
-	defer timer.Stop()
+	timer := c.watch(path, fast, cancel)
+	defer timer.pause()
 	c.attempts.Add(1)
 	res, err := p.Transport.RoundTrip(req)
 	if err != nil {
@@ -60,7 +50,8 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 	if !fast {
 		c.active.Store(int32(path))
 	}
-	body := &progressReader{res.Body, timer, timeout}
+	timer.progress()
+	body := &progressReader{res.Body, timer}
 	var header [4]byte
 	for {
 		if _, err := io.ReadFull(body, header[:]); err != nil {
@@ -84,7 +75,7 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 		if _, err := io.ReadFull(body, buf[:size]); err != nil {
 			return err
 		}
-		timer.Stop()
+		timer.pause()
 		if err := writePart(ep, buf[:size]); err != nil {
 			// A failed local write may have partially succeeded. Never replay it.
 			return errors.Join(errRejected, err)
@@ -97,7 +88,7 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 				return context.Cause(ctx)
 			}
 		}
-		timer.Reset(timeout)
+		timer.progress()
 	}
 }
 
@@ -110,11 +101,12 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 		go c.acknowledge(ctx, updates, cancel)
 	}
 	buf := make([]byte, pageSize)
-	var firstErr error
+	var failures error
+	var tried attempts
 	path := c.Active()
 	for {
 		before := c.received.Load()
-		err := c.receive(ctx, path, ep, updates, buf, firstErr == nil)
+		err := c.receive(ctx, path, ep, updates, buf, tried == 0)
 		if err == nil {
 			return nil
 		}
@@ -126,16 +118,21 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 		}
 		if err == errRotate {
 			path = c.Active()
-			firstErr = nil
+			failures = nil
+			tried = 0
 			continue
 		}
 		// Each newly delivered prefix establishes a new recovery point.
-		if firstErr != nil && c.received.Load() == before {
-			return errors.Join(firstErr, err)
+		if c.received.Load() != before {
+			failures = nil
+			tried = 0
 		}
-		c.retries.Add(1)
-		firstErr = err
-		path = c.retryPath(path)
+		failures = errors.Join(failures, err)
+		next, ok := c.retry(path, &tried)
+		if !ok {
+			return failures
+		}
+		path = next
 	}
 }
 

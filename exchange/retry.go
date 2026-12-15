@@ -1,0 +1,57 @@
+package exchange
+
+// A retry budget belongs to an individual request or a stream cursor.
+// Prevent looping when two stale, previously verified paths both fail.
+type attempts uint8
+
+const repeated attempts = 1 << 4
+
+func (c *Client) usable(i int) bool {
+	return i < len(c.paths) && !c.lost[i].Load()
+}
+
+func (c *Client) hasReserve(i int) bool {
+	for j := range c.paths {
+		if j != i && c.usable(j) && c.ready[j].Load() {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Client) retry(i int, tried *attempts) (int, bool) {
+	first := *tried == 0
+	if !first && (len(c.paths) == 2 || *tried&repeated != 0) {
+		return 0, false
+	}
+	*tried |= 1 << i
+	// Follow a concurrent successful switch, then prefer a new address
+	// on the same transport, the other transport there, and the other
+	// transport at the original address.
+	order := [4]int{c.Active(), i ^ 2, i ^ 3, i ^ 1}
+	for _, j := range order {
+		if *tried&(1<<j) == 0 && c.usable(j) && c.ready[j].Load() {
+			c.retries.Add(1)
+			return j, true
+		}
+	}
+	if first && c.usable(i) && c.ready[i].Load() {
+		// A single available protocol can still recover a socket failure.
+		*tried |= repeated
+		c.redials.Add(1)
+		c.retries.Add(1)
+		return i, true
+	}
+	// The remaining handshakes may still be pending at the first failure.
+	// One final attempt is allowed. Each underlying dial still requires TLS.
+	if first {
+		for _, j := range order {
+			if j != i && c.usable(j) {
+				*tried |= repeated
+				c.retries.Add(1)
+				return j, true
+			}
+		}
+	}
+	return 0, false
+}

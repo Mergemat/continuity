@@ -8,12 +8,14 @@ carry application bytes directly. There is no embedded v1 connection.
 
 ## Components and trust
 
-* `exchange.Client` accepts two HTTPS round trippers. The caller supplies
-  the addresses and TLS configuration. Both must verify the same pinned
-  server and use the same client identity. Never share either connection
-  pool with untrusted callers.
+* `exchange.NewClient` accepts a pair of HTTPS round trippers.
+  `exchange.NewDualClient` takes a pair per address in matching order.
+  All paths must reach one server process, verify the same pinned
+  certificate and present the same device identity. Each TLS connection
+  also checks the selected IP against the server certificate. Keep
+  connection pools private to one authenticated device.
 * `exchange.Session` is an HTTP handler shared between the listeners.
-  It accepts one session on one server process. Both listeners require
+  It accepts one session on one server process. All listeners require
   mutually authenticated TLS 1.3 with the same pinned client. The handler
   additionally checks the verified client certificate on every request.
 * Both sides own one `exchange.Endpoint`. It supports independent shutdown
@@ -26,8 +28,8 @@ carry application bytes directly. There is no embedded v1 connection.
 ## Request and recovery rules
 
 1. Generate 16 random bytes as a lower-case hexadecimal session ID.
-   Race a HEAD request to `/{id}` on each transport. The server reserves
-   the session for that ID and peer. Either successful response permits
+   Race a HEAD request to `/{id}` on every configured path. The server reserves
+   the session for that ID and peer. The first successful response permits
    the client to start. The ID alone grants no access.
 2. The client sends PUT requests to `/{id}/{index}`, starting at zero.
    The server delivers bodies in index order. It returns 204 after each
@@ -47,12 +49,16 @@ carry application bytes directly. There is no embedded v1 connection.
    be outstanding in either direction. Client reads start at 32 KiB,
    double on a full read acknowledged in under 500 ms and halve after
    two seconds, down to 16 KiB. These thresholds are experimental.
-5. On a network error the client retries the affected request once.
-   It prefers a confirmed alternate path. If only the current transport
-   authenticated, it can reconnect on that transport unless the test
-   explicitly disabled it. A successful switch updates the preferred path.
-   Rejected HTTP requests fail the transfer. Both transports require
-   certificate verification on every new connection.
+5. A network error permits one retry on a single-address configuration.
+   With two addresses the client follows a concurrent successful switch
+   first, then prefers the same transport on the other address, the
+   remaining transport there and finally the other local transport.
+   Each confirmed alternative can be tried once for that request or
+   cursor. A delivered prefix resets the stream budget. When only the
+   current path authenticated, the client can retry it once. A disabled
+   path stays disabled. If the winning path is removed before a reserve
+   opens, one pending candidate may still be tried. TLS verification
+   remains mandatory. HTTP rejections terminate the transfer.
 6. After both directions finish, DELETE at `/{id}` completes the trial.
    Server shutdown or loss of the final response can leave completion
    uncertain. Restarting a process discards the replay window. This is
@@ -60,7 +66,7 @@ carry application bytes directly. There is no embedded v1 connection.
 
 ## Continuous downloads
 
-The client offers `Exchange-Download: cursor-1` on both opening HEADs.
+The client offers `Exchange-Download: cursor-1` on every opening HEAD.
 The first authorized HEAD fixes the mode for that session. The server
 echoes the selected value. A missing response header selects the original
 block mode, including with older peers. Uploads and DELETE are unchanged.
@@ -119,16 +125,38 @@ attempts passed to the transports. `retries` counts retry decisions, including
 simulated failures. `samePathRetries` counts the subset that reused a
 transport. Neither counts TCP retransmissions or QUIC recovery.
 `h3Opened` and `h2Opened` record successful opening requests. With
-`-cut`, `standbyOpenedAtCut` records whether the other transport had
-opened when the test disabled the active one. These historical flags do
+`-cut`, `standbyOpenedAtCut` records whether another path had opened
+when the test disabled the active one. With `-cut-address`, it counts
+only paths on the other IP family. These historical flags do
 not establish ongoing availability. If the exercise fails the checker
 also emits a JSON summary on stderr before the ordinary diagnostic.
 
 `-cut` disables whichever path is active after the first echo and cancels
 its pending requests. A black hole without an explicit error will take
 longer to detect. The first response does not predict sustained bandwidth.
-Two paths to one IP can fail together. If one path is unavailable, the
-other can still start a trial, but there is no remaining redundancy.
+Two transports to one IP can fail together. The dual-address test removes
+both transports at that address without altering OS routes.
+
+## Dual-address test
+
+Generate the server identity with both IPs using `-ips 127.0.0.1,::1`
+(the local default). With the sample keys from the README, start the
+server in one terminal and run the check in a second terminal.
+
+```sh
+./dist/continuity-check -v2 -mode serve -id .local/server -peer .local/client.pem -alternate '[::1]:18443'
+./dist/continuity-check -v2 -mode check -id .local/client -peer .local/server.pem -alternate '[::1]:18443' -cut-address -mib 3
+```
+
+The default primary pair uses IPv4. The alternate endpoint shares a
+port number across TCP and UDP. The first verified response can come
+from either family. After the initial echo, `-cut-address` cancels the
+winning address's pending requests and disables both paths there.
+A successful migration must report the expected `verifiedBytes` and a
+`lastFamily` different from `droppedFamily`. `ipv4_h2`, `ipv4_h3`,
+`ipv6_h2` and `ipv6_h3` report which opening requests succeeded. Repeat
+with only `-cut` to test a single disabled path. Restart the checker
+server for each run. Fault injection affects only the test session.
 
 ## Exposure and limits
 

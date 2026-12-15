@@ -30,6 +30,8 @@ func main() {
 }
 
 func run() error {
+	alternate := flag.String("alternate", "", "v2 second IP:port of the same server, other IP family, TCP and UDP")
+	cutAddress := flag.Bool("cut-address", false, "v2 check only, disable both transports at the winning address")
 	fallback := flag.String("fallback-ip", "", "check only, retry TCP on this IP of the other family")
 	device := flag.String("interface", "", "check only, bind test sockets to this macOS interface")
 	ips := flag.String("ips", "127.0.0.1,::1", "comma-separated server IPs for keygen")
@@ -67,7 +69,13 @@ func run() error {
 	if *blocks && (!*v2 || serve) {
 		return errors.New("-blocks requires -v2 -mode check")
 	}
-	opts := dialOptions{device: *device, blocks: *blocks}
+	if *alternate != "" && !*v2 {
+		return errors.New("-alternate requires -v2")
+	}
+	if *cutAddress && (serve || *alternate == "" || *cut) {
+		return errors.New("-cut-address requires -v2 -alternate in check mode without -cut")
+	}
+	opts := dialOptions{device: *device, blocks: *blocks, alternate: *alternate, cutAddress: *cutAddress}
 	if serve && (*device != "" || *fallback != "") {
 		return errors.New("dial options apply to check mode only")
 	}
@@ -89,7 +97,7 @@ func run() error {
 			return errors.New("v2 selects its own transports and requires timeout > 2s")
 		}
 		if serve {
-			return serveExchange(ctx, creds, *primary, *standby)
+			return serveExchange(ctx, creds, *primary, *standby, *alternate)
 		}
 		return checkExchange(ctx, creds, *primary, *standby, opts, *wait, *size<<20, *cut)
 	}

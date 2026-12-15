@@ -16,7 +16,7 @@ import (
 )
 
 // Path must use HTTPS, verify the same pinned peer, and disable redirects.
-// Both transports should reach the same Session.
+// All transports must reach the same Session.
 type Path struct {
 	Address   string
 	Transport http.RoundTripper
@@ -25,21 +25,21 @@ type Path struct {
 type Client struct {
 	// BlocksOnly selects the original v2 download mode for comparisons.
 	BlocksOnly bool
-	negotiated [2]atomic.Bool
+	negotiated [4]atomic.Bool
 	streaming  atomic.Bool
 	received   atomic.Uint64
 	// Stall is an optional first-attempt progress timeout. Set it before
 	// Connect. It only applies when the alternate has already authenticated.
 	Stall    time.Duration
-	ready    [2]atomic.Bool
+	ready    [4]atomic.Bool
 	stalls   atomic.Uint64
-	paths    [2]Path
+	paths    []Path
 	timeout  time.Duration
 	id       string
 	target   string
 	active   atomic.Int32
-	lost     [2]atomic.Bool
-	drops    [2]chan struct{}
+	lost     [4]atomic.Bool
+	drops    [4]chan struct{}
 	attempts atomic.Uint64
 	retries  atomic.Uint64
 	redials  atomic.Uint64
@@ -47,14 +47,35 @@ type Client struct {
 }
 
 func NewClient(paths [2]Path, timeout time.Duration) *Client {
-	var token [16]byte
-	rand.Read(token[:])
-	return &Client{paths: paths, timeout: timeout, id: hex.EncodeToString(token[:]), drops: [2]chan struct{}{make(chan struct{}), make(chan struct{})}}
+	return newClient(paths[:], timeout)
 }
 
-// Opened returns which path handshakes completed successfully. It does
-// not guarantee that a previously working transport is still reachable.
-func (c *Client) Opened() [2]bool { return [2]bool{c.ready[0].Load(), c.ready[1].Load()} }
+// NewDualClient adds another address of the same pinned server. Each
+// pair must have the same transport ordering. The active path index is
+// 0 or 1 on the first address and 2 or 3 on the second.
+func NewDualClient(primary, alternate [2]Path, timeout time.Duration) *Client {
+	return newClient([]Path{primary[0], primary[1], alternate[0], alternate[1]}, timeout)
+}
+
+func newClient(paths []Path, timeout time.Duration) *Client {
+	var token [16]byte
+	rand.Read(token[:])
+	c := &Client{paths: paths, timeout: timeout, id: hex.EncodeToString(token[:])}
+	for i := range paths {
+		c.drops[i] = make(chan struct{})
+	}
+	return c
+}
+
+// Opened reports successful HEADs by transport across configured addresses.
+func (c *Client) Opened() [2]bool {
+	return [2]bool{c.ready[0].Load() || c.ready[2].Load(), c.ready[1].Load() || c.ready[3].Load()}
+}
+
+// OpenedPaths returns historical authentication results, not a liveness check.
+func (c *Client) OpenedPaths() [4]bool {
+	return [4]bool{c.ready[0].Load(), c.ready[1].Load(), c.ready[2].Load(), c.ready[3].Load()}
+}
 
 func (c *Client) Stalls() uint64           { return c.stalls.Load() }
 func (c *Client) Active() int              { return int(c.active.Load()) }
@@ -62,7 +83,18 @@ func (c *Client) Counts() (uint64, uint64) { return c.attempts.Load(), c.retries
 
 // DropActive simulates permanent path loss, including outstanding requests.
 func (c *Client) DropActive() {
+	c.disable(c.Active())
+}
+
+// DropAddress disables both transports on the selected address in a
+// dual-address fault injection test. Outstanding requests are canceled.
+func (c *Client) DropAddress() {
 	i := c.Active()
+	c.disable(i ^ 1)
+	c.disable(i)
+}
+
+func (c *Client) disable(i int) {
 	if c.lost[i].CompareAndSwap(false, true) {
 		close(c.drops[i])
 	}
@@ -99,10 +131,10 @@ func (c *Client) request(parent context.Context, i int, method, key string, b []
 	c.attempts.Add(1)
 	// A slow upload can legitimately take the full deadline. Short writes
 	// and reads can move sooner when a second authenticated path is ready.
-	var stall *time.Timer
-	if fast && c.Stall > 0 && c.Stall < c.timeout && c.ready[i^1].Load() && !c.lost[i^1].Load() && (method == "GET" || method == "POST" || method == "PUT" && len(b) <= 8192) {
-		stall = time.AfterFunc(c.Stall, func() { c.stalls.Add(1); cancel() })
-		defer stall.Stop()
+	var stall *watchdog
+	if fast && c.Stall > 0 && c.Stall < c.timeout && (method == "GET" || method == "POST" || method == "PUT" && len(b) <= 8192) {
+		stall = c.watch(i, true, cancel)
+		defer stall.pause()
 	}
 	res, err := path.Transport.RoundTrip(req)
 	if err != nil {
@@ -124,8 +156,8 @@ func (c *Client) request(parent context.Context, i int, method, key string, b []
 	if method == "GET" && status == 200 {
 		var body io.Reader = res.Body
 		if stall != nil {
-			stall.Reset(c.Stall)
-			body = &progressReader{res.Body, stall, c.Stall}
+			stall.progress()
+			body = &progressReader{res.Body, stall}
 		}
 		d, err := io.ReadAll(io.LimitReader(body, chunk+1))
 		if err != nil {
@@ -142,26 +174,12 @@ func (c *Client) request(parent context.Context, i int, method, key string, b []
 	return nil, status, fmt.Errorf("%w: %s status %d", errRejected, method, status)
 }
 
-type progressReader struct {
-	io.Reader
-	timer    *time.Timer
-	duration time.Duration
-}
-
-func (p *progressReader) Read(b []byte) (int, error) {
-	n, err := p.Reader.Read(b)
-	if n > 0 {
-		p.timer.Reset(p.duration)
-	}
-	return n, err
-}
-
 func (c *Client) open(ctx context.Context) error {
 	type trial struct {
 		i   int
 		err error
 	}
-	done := make(chan trial, 2)
+	done := make(chan trial, len(c.paths))
 	for i := range c.paths {
 		go func() { _, _, err := c.request(ctx, i, "HEAD", "", nil, false); done <- trial{i, err} }()
 	}
@@ -178,17 +196,6 @@ func (c *Client) open(ctx context.Context) error {
 	return failures
 }
 
-// A socket failure need not mean the protocol has failed. When the
-// alternate never authenticated, give the working transport a chance to
-// reconnect. An explicitly disabled path must never be reused.
-func (c *Client) retryPath(i int) int {
-	if !c.lost[i].Load() && c.ready[i].Load() && (!c.ready[i^1].Load() || c.lost[i^1].Load()) {
-		c.redials.Add(1)
-		return i
-	}
-	return i ^ 1
-}
-
 // SamePathRetries counts attempts on the previously working transport.
 // The transport decides whether a fresh socket is required.
 func (c *Client) SamePathRetries() uint64 { return c.redials.Load() }
@@ -196,14 +203,11 @@ func (c *Client) SamePathRetries() uint64 { return c.redials.Load() }
 func (c *Client) do(ctx context.Context, method, key string, b []byte) ([]byte, int, error) {
 	first := c.Active()
 	var failures error
-	for attempt := range 2 {
-		i := first
-		if attempt == 1 {
-			i = c.retryPath(first)
-		}
-		d, status, err := c.request(ctx, i, method, key, b, attempt == 0)
+	var tried attempts
+	for i := first; ; {
+		d, status, err := c.request(ctx, i, method, key, b, tried == 0)
 		if err == nil {
-			if attempt == 1 {
+			if tried != 0 {
 				c.active.CompareAndSwap(int32(first), int32(i))
 			}
 			return d, status, nil
@@ -212,11 +216,12 @@ func (c *Client) do(ctx context.Context, method, key string, b []byte) ([]byte, 
 			return nil, status, err
 		}
 		failures = errors.Join(failures, fmt.Errorf("path %d %s %s: %w", i, method, key, err))
-		if attempt == 0 {
-			c.retries.Add(1)
+		next, ok := c.retry(i, &tried)
+		if !ok {
+			return nil, 0, failures
 		}
+		i = next
 	}
-	return nil, 0, failures
 }
 
 func partKey(n uint64) string { return "/" + strconv.FormatUint(n, 10) }

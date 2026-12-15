@@ -98,6 +98,32 @@ curl -q --noproxy '*' --fail http://127.0.0.1:18081/test.txt
    Configuration paths are relative to the process working directory.
    The program never stores credentials in URLs.
 
+## Use both IP families
+
+For a server with IPv4 and IPv6, generate one server certificate with
+both IP addresses. Use the same server process and session table.
+Configure the second address explicitly on both sides. For the local
+demo, add `"alternate_listen": "[::1]:18443"` to the server JSON and
+`"alternate_remote": "[::1]:18443"` to the client JSON. Keep the
+original `listen` and `remote` entries. The client still exposes just
+one local application socket.
+
+Each address uses its own HTTP/2 and HTTP/3 connection pools. Both
+ports must be available on the server for both protocols. The server
+binds the complete set before accepting traffic. If one bind fails,
+startup fails and any earlier listeners are released. Use specific
+addresses of different families, without wildcard or zone identifiers.
+
+At session start the client races four authenticated requests. This
+adds two opening requests and may maintain additional connections.
+Whichever succeeds first starts the session. A subsequent network error
+can move the data stream onto the second family using the original
+destination socket. A certificate missing a configured address cannot
+authenticate that path. Two families still share a physical server and
+may share upstream routing. This does not protect against server restart
+or simultaneous loss of all paths. See the
+[dual-address test](EXCHANGE.md#dual-address-test) for verification.
+
 ## Operational behavior
 
 The client shares its HTTP pools across streams using the same identity.
@@ -113,9 +139,9 @@ The server allows up to 128 active streams in total. Unattended sessions
 expire after 90 seconds without requests, checked every ten seconds.
 Local connections have a four-minute inactivity deadline. The gateway
 uses a 12-second request deadline for discrete requests and a progress
-deadline for continuous downloads. If both paths have authenticated,
+deadline for continuous downloads. If another path has authenticated,
 reads and small writes that stop progressing for four seconds can retry
-early. The alternate attempt gets the regular deadline.
+early. Subsequent attempts get the regular deadline.
 
 A compatible client and server automatically negotiate continuous
 downloads with byte-level resume. Use `"blocks_only": true` in the client
@@ -125,7 +151,8 @@ JSON to force legacy downloads during a comparison. See
 With `"stats": true`, the client writes one JSON summary per attempted
 Exchange session to standard error. It records elapsed time including
 shutdown, final transport, negotiated download mode, request count,
-retries, detected stalls and success.
+retries, detected stalls and success. The last family and negotiated
+paths are recorded without the actual IPs.
 It omits names, destinations, session IDs, payloads and keys. Outside
 these summaries the OS and server TLS stack can still report errors
 that include addresses. Keep diagnostic files private.

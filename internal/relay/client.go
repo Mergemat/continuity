@@ -5,18 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
-	"net/http"
 	"net/netip"
 	"os"
 	"sync"
 	"time"
 
-	"continuity.local/continuity/exchange"
 	"continuity.local/continuity/internal/identity"
-	"github.com/quic-go/quic-go/http3"
+	"continuity.local/continuity/internal/link"
 )
 
 type ClientConfig struct {
+	AlternateRemote   string `json:"alternate_remote,omitempty"`
 	BlocksOnly        bool   `json:"blocks_only,omitempty"`
 	Identity          string `json:"identity"`
 	ServerCertificate string `json:"server_certificate"`
@@ -41,14 +40,6 @@ func Connect(ctx context.Context, config ClientConfig) error {
 }
 
 func connect(ctx context.Context, config ClientConfig, l *net.TCPListener) error {
-	remote, err := netip.ParseAddrPort(config.Remote)
-	if err != nil || remote.Port() == 0 {
-		return errors.New("invalid server address")
-	}
-	ip, err := identity.LiteralIP(remote.Addr().String())
-	if err != nil {
-		return err
-	}
 	if config.Limit == 0 {
 		config.Limit = 12
 	}
@@ -59,15 +50,12 @@ func connect(ctx context.Context, config ClientConfig, l *net.TCPListener) error
 	if err != nil {
 		return err
 	}
-	cfg.ServerName = ip.String()
-	// Keep separate pools for each identity. Connections multiplex application
-	// sessions, including the standby, so opening a tab needs no new keypair.
-	h2 := &http.Transport{TLSClientConfig: cfg.Clone(), Protocols: http2Only(), DisableCompression: true, IdleConnTimeout: 90 * time.Second}
-	h3 := &http3.Transport{TLSClientConfig: cfg.Clone(), DisableCompression: true}
-	defer h2.CloseIdleConnections()
-	defer h3.Close()
-	paths := [2]exchange.Path{{Address: config.Remote, Transport: h3}, {Address: config.Remote, Transport: h2}}
-	return acceptClients(ctx, l, paths, config)
+	pool, err := link.NewPool(ctx, cfg, new(net.Dialer), config.Remote, config.Remote, config.AlternateRemote)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	return acceptClients(ctx, l, pool, config)
 }
 
 type idleTCP struct{ *net.TCPConn }
@@ -81,7 +69,7 @@ func (c idleTCP) Write(b []byte) (int, error) {
 	return c.TCPConn.Write(b)
 }
 
-func acceptClients(parent context.Context, l *net.TCPListener, paths [2]exchange.Path, config ClientConfig) error {
+func acceptClients(parent context.Context, l *net.TCPListener, pool *link.Pool, config ClientConfig) error {
 	ctx, cancel := context.WithCancel(parent)
 	var clients sync.WaitGroup
 	stop := context.AfterFunc(ctx, func() { l.Close() })
@@ -121,25 +109,16 @@ func acceptClients(parent context.Context, l *net.TCPListener, paths [2]exchange
 					return socksReply(local, 0)
 				}
 			}
-			client := exchange.NewClient(paths, 12*time.Second)
+			client := pool.Client(12 * time.Second)
 			client.BlocksOnly = config.BlocksOnly
 			client.Stall = 4 * time.Second
 			begin := time.Now()
 			err := client.Connect(ctx, idleTCP{local}, target, reply)
 			if config.Stats {
-				count, retries := client.Counts()
-				// Never emit destinations, addresses, session IDs, raw errors or keys.
-				opened := client.Opened()
-				last := ""
-				if opened[0] || opened[1] {
-					last = [2]string{"h3", "h2"}[client.Active()]
-				}
-				json.NewEncoder(os.Stderr).Encode(map[string]any{
-					"ok": err == nil, "durationMs": time.Since(begin).Milliseconds(),
-					"h3Opened": opened[0], "h2Opened": opened[1], "lastPath": last,
-					"samePathRetries": client.SamePathRetries(), "streaming": client.Streaming(),
-					"requests": count, "retries": retries, "stalls": client.Stalls(),
-				})
+				stats := pool.Stats(client)
+				stats["durationMs"] = time.Since(begin).Milliseconds()
+				stats["ok"] = err == nil
+				json.NewEncoder(os.Stderr).Encode(stats)
 			}
 		})
 	}

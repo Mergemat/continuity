@@ -69,6 +69,11 @@ without `-cut` for an uninterrupted trial. The v2 client accepts
 `-interface` on macOS and requires a request timeout above two seconds.
 The flags `-h2`, `-pad` and `-fallback-ip` apply only to v1.
 
+To exercise IPv4 and IPv6 together, add `-alternate '[::1]:18443'` to
+both commands and replace `-cut` with `-cut-address`. The
+[dual-address test](EXCHANGE.md#dual-address-test) checks migration to
+another IP of the same server.
+
 Compatible peers use a continuous response by default. The output field
 `streaming` confirms negotiation. Repeat with `-blocks` on the checking
 side to compare with the original v2 block mode. The
