@@ -94,9 +94,36 @@ The client advances the cursor only after writing a whole frame to the
 local endpoint. A truncated frame can be discarded and fetched again on
 the selected retry path. A failed local write terminates the stream because a
 partial write cannot be replayed safely. A resumed download must deliver
-progress before another recovery attempt is possible. The idle watchdog
-pauses during local writes. The stream survives transport failure only
-while the original server session remains available.
+progress before another recovery attempt is possible. The stream survives
+transport failure only while the original server session remains available.
+
+### Detecting incomplete frames
+
+The receiver tracks silence and frame assembly separately. Each network
+read advances the silence timer. The first byte of a frame header starts
+a fixed assembly timer. Receiving more fragments of that frame leaves
+its start time unchanged. A complete heartbeat clears both timers. The
+watchdog pauses during local writes and while enqueueing credit updates.
+
+On a first attempt with a shorter stall deadline, an unfinished frame
+can trigger early recovery only when another authenticated path has
+negotiated cursor downloads. The gateway client uses four seconds. The
+receiver discards the uncommitted frame, resumes from the delivered
+cursor and gives the retry its normal silence deadline. A lone path can
+continue making slow progress. A blocks-only transport cannot serve as a
+cursor reserve. This change requires no wire-format update.
+
+Reproduce the partial-frame, heartbeat and backpressure cases with
+
+```sh
+go test -race -count=20 -run '^Test(TrickleResume|DownloadWaits|CursorRetrySkipsLegacy|LivePartialFrame)$' ./exchange ./internal/link
+```
+
+The synthetic clock test drips one byte per second into a header or
+payload. The loopback test uses mutually authenticated HTTP/3 and
+HTTP/2 in both directions and a 350 ms test deadline. It interrupts
+one frame after 256 KiB of committed data and checks over 2 MiB of
+download data plus a separate upload for exact delivery.
 
 ## Repeatable loopback comparison
 

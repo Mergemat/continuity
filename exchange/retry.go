@@ -10,9 +10,14 @@ func (c *Client) usable(i int) bool {
 	return i < len(c.paths) && !c.lost[i].Load()
 }
 
+// A blocks-only peer cannot resume a streaming session's byte cursor.
+func (c *Client) compatible(i int) bool {
+	return !c.Streaming() || c.negotiated[i].Load()
+}
+
 func (c *Client) hasReserve(i int) bool {
 	for j := range c.paths {
-		if j != i && c.usable(j) && c.ready[j].Load() {
+		if j != i && c.usable(j) && c.ready[j].Load() && c.compatible(j) {
 			return true
 		}
 	}
@@ -30,7 +35,7 @@ func (c *Client) retry(i int, tried *attempts) (int, bool) {
 	// transport at the original address.
 	order := [4]int{c.Active(), i ^ 2, i ^ 3, i ^ 1}
 	for _, j := range order {
-		if *tried&(1<<j) == 0 && c.usable(j) && c.ready[j].Load() {
+		if *tried&(1<<j) == 0 && c.usable(j) && c.ready[j].Load() && c.compatible(j) {
 			c.retries.Add(1)
 			return j, true
 		}
@@ -46,7 +51,7 @@ func (c *Client) retry(i int, tried *attempts) (int, bool) {
 	// One final attempt is allowed. Each underlying dial still requires TLS.
 	if first {
 		for _, j := range order {
-			if j != i && c.usable(j) {
+			if j != i && c.usable(j) && (!c.ready[j].Load() || c.compatible(j)) {
 				*tried |= repeated
 				c.retries.Add(1)
 				return j, true

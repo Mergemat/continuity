@@ -43,6 +43,7 @@ func checkExchange(ctx context.Context, creds *tls.Config, udp, tcp string, opts
 	defer pool.Close()
 	c := pool.Client(timeout)
 	c.BlocksOnly = opts.blocks
+	c.TraceDownload = true
 	first, family := "", ""
 	var standbyAtCut bool
 	stats := func() map[string]any {

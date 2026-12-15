@@ -14,6 +14,8 @@ type watchdog struct {
 	mu       sync.Mutex
 	timer    *time.Timer
 	last     time.Time
+	partial  time.Time
+	fired    bool
 	interval time.Duration
 	client   *Client
 	path     int
@@ -33,12 +35,36 @@ func (c *Client) watch(i int, fast bool, cancel context.CancelFunc) *watchdog {
 func (w *watchdog) progress() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.fired {
+		return
+	}
+	w.partial = time.Time{}
 	w.last = time.Now()
 	if w.timer == nil {
 		w.timer = time.AfterFunc(w.interval, w.tick)
 	} else {
 		w.timer.Reset(w.interval)
 	}
+}
+
+// One frame may require many socket reads. Update the silence clock,
+// but keep a fixed start for the first byte of an uncommitted frame.
+// The existing timer is already scheduled no later than either deadline.
+func (w *watchdog) fragment() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.fired {
+		return
+	}
+	now := time.Now()
+	if w.partial.IsZero() {
+		w.partial = now
+	} else if w.interval < w.client.timeout && !now.Before(w.partial.Add(w.interval)) && w.client.hasReserve(w.path) {
+		// A standby may have authenticated since the timer last ran.
+		w.expire(true)
+		return
+	}
+	w.last = now
 }
 
 func (w *watchdog) pause() {
@@ -54,18 +80,36 @@ func (w *watchdog) tick() {
 	if w.last.IsZero() {
 		return
 	}
-	elapsed := time.Since(w.last)
+	now := time.Now()
 	limit := w.interval
 	if limit < w.client.timeout && !w.client.hasReserve(w.path) {
 		limit = w.client.timeout
 	}
+	left := limit - now.Sub(w.last)
+	if !w.partial.IsZero() && limit < w.client.timeout {
+		frameLeft := w.interval - now.Sub(w.partial)
+		if frameLeft <= 0 {
+			w.expire(true)
+			return
+		}
+		left = min(left, frameLeft)
+	}
 	// A callback that raced a reset must respect the newer timestamp.
-	if elapsed < limit {
-		w.timer.Reset(limit - elapsed)
+	if left > 0 {
+		w.timer.Reset(min(left, w.interval))
 		return
 	}
+	w.expire(false)
+}
+
+// Called under mu. A canceled request can still return buffered bytes.
+func (w *watchdog) expire(frame bool) {
+	w.fired = true
 	w.last = time.Time{}
-	if limit < w.client.timeout {
+	if frame {
+		w.client.frameTimeouts.Add(1)
+	}
+	if w.interval < w.client.timeout && (frame || w.client.hasReserve(w.path)) {
 		w.client.stalls.Add(1)
 	}
 	w.cancel()
@@ -73,13 +117,18 @@ func (w *watchdog) tick() {
 
 type progressReader struct {
 	io.Reader
-	timer *watchdog
+	timer  *watchdog
+	framed bool
 }
 
 func (p *progressReader) Read(b []byte) (int, error) {
 	n, err := p.Reader.Read(b)
 	if n > 0 {
-		p.timer.progress()
+		if p.framed {
+			p.timer.fragment()
+		} else {
+			p.timer.progress()
+		}
 	}
 	return n, err
 }

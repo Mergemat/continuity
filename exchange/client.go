@@ -35,9 +35,14 @@ type Client struct {
 	received         atomic.Uint64
 	// Stall is an optional first-attempt progress timeout. Set it before
 	// Connect. It only applies when the alternate has already authenticated.
-	Stall    time.Duration
-	ready    [4]atomic.Bool
-	stalls   atomic.Uint64
+	Stall         time.Duration
+	ready         [4]atomic.Bool
+	stalls        atomic.Uint64
+	frameTimeouts atomic.Uint64
+	// TraceDownload enables duration and heartbeat counters for cursor downloads.
+	TraceDownload bool
+	timings       flowTimings
+
 	paths    []Path
 	timeout  time.Duration
 	id       string
@@ -84,6 +89,8 @@ func (c *Client) OpenedPaths() [4]bool {
 	return [4]bool{c.ready[0].Load(), c.ready[1].Load(), c.ready[2].Load(), c.ready[3].Load()}
 }
 
+// FrameTimeouts counts partial frames abandoned with a negotiated reserve.
+func (c *Client) FrameTimeouts() uint64    { return c.frameTimeouts.Load() }
 func (c *Client) Stalls() uint64           { return c.stalls.Load() }
 func (c *Client) Active() int              { return int(c.active.Load()) }
 func (c *Client) Counts() (uint64, uint64) { return c.attempts.Load(), c.retries.Load() }
@@ -167,7 +174,7 @@ func (c *Client) request(parent context.Context, i int, method, key string, b []
 		var body io.Reader = res.Body
 		if stall != nil {
 			stall.progress()
-			body = &progressReader{res.Body, stall}
+			body = &progressReader{Reader: res.Body, timer: stall}
 		}
 		d, err := io.ReadAll(io.LimitReader(body, chunk+1))
 		if err != nil {

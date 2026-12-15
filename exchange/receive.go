@@ -64,21 +64,35 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 		c.active.Store(int32(path))
 	}
 	timer.progress()
-	body := &progressReader{res.Body, timer}
+	body := &progressReader{Reader: res.Body, timer: timer, framed: true}
 	var header [4]byte
 	var rate pace
 	measure := fast && c.SlowDownloadKbps > 0 && c.SlowSwitches() == 0
 	var start time.Time
+	var clock flowClock
+	if c.TraceDownload {
+		defer clock.finish()
+	}
 	for {
+		if c.TraceDownload {
+			clock.begin(&c.timings.frame)
+		}
 		if measure {
 			start = time.Now()
 		}
 		if _, err := io.ReadFull(body, header[:]); err != nil {
 			return err
 		}
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 		size := binary.BigEndian.Uint32(header[:])
+		if c.TraceDownload && (size == 0 || size > pageSize) {
+			clock.finish()
+		}
 		switch size {
 		case endFrame:
+			timer.pause()
 			if err := ep.CloseWrite(); err != nil {
 				return errors.Join(errRejected, err)
 			}
@@ -86,6 +100,10 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 		case rotateFrame:
 			return errRotate
 		case 0:
+			if c.TraceDownload {
+				c.timings.heartbeats.Add(1)
+			}
+			timer.progress()
 			rate = pace{}
 			continue
 		}
@@ -95,16 +113,32 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 		if _, err := io.ReadFull(body, buf[:size]); err != nil {
 			return err
 		}
-		slow := measure && rate.observe(int(size), time.Since(start), c.SlowDownloadKbps)
 		timer.pause()
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		slow := measure && rate.observe(int(size), time.Since(start), c.SlowDownloadKbps)
+		if c.TraceDownload {
+			clock.finish()
+			clock.begin(&c.timings.write)
+		}
 		if err := writePart(ep, buf[:size]); err != nil {
 			// A failed local write may have partially succeeded. Never replay it.
 			return errors.Join(errRejected, err)
 		}
+		if c.TraceDownload {
+			clock.finish()
+		}
 		pos := c.received.Add(uint64(size))
 		if pos/ackStep != (pos-uint64(size))/ackStep {
+			if c.TraceDownload {
+				clock.begin(&c.timings.credit)
+			}
 			select {
 			case updates <- pos:
+				if c.TraceDownload {
+					clock.finish()
+				}
 			case <-ctx.Done():
 				return context.Cause(ctx)
 			}

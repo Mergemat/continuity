@@ -363,7 +363,10 @@ Local connections have a four-minute inactivity deadline. The gateway
 uses a 12-second request deadline for discrete requests and a progress
 deadline for continuous downloads. If another path has authenticated,
 reads and small writes that stop progressing for four seconds can retry
-early. Subsequent attempts get the regular deadline.
+early. A partially received streaming frame has the same four-second
+budget from its first byte when a compatible reserve has authenticated.
+This bounds the wait for a frame arriving in small pieces. Subsequent
+attempts get the regular silence deadline. See [frame recovery](EXCHANGE.md#detecting-incomplete-frames).
 
 A compatible client and server automatically negotiate continuous
 downloads with byte-level resume. Use `"blocks_only": true` in the client
@@ -401,7 +404,20 @@ retries, detected stalls, attempted speed-based moves (`slowSwitches`)
 and success. Session shutdown may fail after the application has received
 its entire response. Verify the byte count at the application as well. The last family and negotiated
 paths are recorded without the actual IPs.
-It omits names, destinations, session IDs, payloads and keys. Outside
+
+For streaming sessions, use these fields to distinguish where time went.
+
+| Field | Meaning |
+|---|---|
+| `frameTimeouts` | Early stalls with part of a frame buffered. Included in `stalls`. |
+| `maxFrameReadMs` | Longest wait for a frame, including header, body and any wait for the sender. Includes interrupted reads and heartbeats. |
+| `maxLocalWriteMs` | Longest time writing a complete data frame to the local endpoint. |
+| `maxCreditQueueMs` | Longest wait for room in the local queue of credit updates. This excludes the remote response. |
+| `heartbeats` | Complete idle frames received during this session. |
+
+A large frame read time alone cannot distinguish a slow origin from
+network delay. Durations are in whole milliseconds. The summary
+omits names, destinations, session IDs, payloads and keys. Outside
 these summaries the OS and server TLS stack can still report errors
 that include addresses. Keep diagnostic files private.
 

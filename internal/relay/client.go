@@ -160,6 +160,7 @@ func acceptClients(parent context.Context, l *net.TCPListener, pool *link.Pool, 
 				}
 			}
 			client := pool.Client(12 * time.Second)
+			client.TraceDownload = config.Stats
 			client.SlowDownloadKbps = config.SlowDownloadKbps
 			client.BlocksOnly = config.BlocksOnly
 			client.Stall = 4 * time.Second

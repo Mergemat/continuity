@@ -97,6 +97,7 @@ func (n *Native) TCP(ctx context.Context, conn net.Conn, dst netip.AddrPort) {
 		return
 	}
 	c := n.pool.Client(12 * time.Second)
+	c.TraceDownload = n.config.Stats
 	c.Stall = 4 * time.Second
 	c.SlowDownloadKbps = n.config.SlowDownloadKbps
 	start := time.Now()

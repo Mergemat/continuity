@@ -73,3 +73,33 @@ digest check. Only the final row waited for all three successful TCP
 summaries before exit. In that run the first UDP echo took 736 ms, all
 45 echoes arrived, download goodput was 4.598 Mbit/s and upload goodput
 was 0.635 Mbit/s. The lab was stopped and its temporary files removed.
+
+## Follow-up on incomplete frames, local only
+
+The earlier failed VPS download had no per-frame timing. The following
+experiment establishes one way a transfer could hit an application
+deadline while reporting zero stalls. It cannot identify the cause of
+that particular failure.
+
+* With a simulated clock and one byte arriving every second, the
+  baseline completed in 36 s for a partial payload and 39 s for a
+  partial header. Neither triggered recovery. With a negotiated reserve,
+  both completed in 4 s after the change, resuming from byte 32768.
+  Without a compatible reserve the original transfer continued.
+* On loopback, 20 repetitions per direction passed between authenticated
+  HTTP/3 and HTTP/2 with a forced partial frame and a 350 ms test limit.
+  Two further runs used a 4 s limit, 12 s regular timeout and 250 ms
+  between fragments. They resumed at 262144 bytes and finished in
+  4.015 s toward HTTP/2 and 4.018 s toward HTTP/3. Each recorded one
+  frame timeout, one retry and an exact match in both directions.
+* The delayed TCP fixture used the baseline, changed build, changed
+  build and baseline in that order. Each launch used two rounds with
+  `--queue --size 2097152 --fragment 16384 --rtt 260 --gap-ms 0`.
+  Median download time was 789.53 ms before and 788.83 ms after.
+  Median upload time was 1578.78 ms before and 1579.28 ms after.
+  No stalls or retries occurred on the unimpaired transfers. Four
+  samples per direction per build cannot establish a speed improvement.
+
+See [frame recovery](../../EXCHANGE.md#detecting-incomplete-frames)
+for the test command and [diagnostics](../../GATEWAY.md#diagnostics)
+for the additional opt-in fields.

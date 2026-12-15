@@ -135,7 +135,10 @@ func (p *Pool) Stats(c *exchange.Client) map[string]any {
 	m := map[string]any{
 		"h3Opened": opened[0], "h2Opened": opened[1], "requests": count,
 		"streaming": c.Streaming(), "prefixStart": c.StartedWithPrefix(), "retries": retries, "samePathRetries": c.SamePathRetries(),
-		"stalls": c.Stalls(), "slowSwitches": c.SlowSwitches(),
+		"stalls": c.Stalls(), "frameTimeouts": c.FrameTimeouts(), "slowSwitches": c.SlowSwitches(),
+	}
+	if c.TraceDownload && c.Streaming() {
+		m["maxFrameReadMs"], m["maxLocalWriteMs"], m["maxCreditQueueMs"], m["heartbeats"] = c.DownloadTimings()
 	}
 	if opened[0] || opened[1] {
 		idx := c.Active()
