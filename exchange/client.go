@@ -304,6 +304,8 @@ func (c *Client) upload(ctx context.Context, ep Endpoint, abort context.CancelCa
 		err     error
 	}
 	var pending []chan feedback
+	var tail []byte
+	var tailErr error
 	var budget *uploadBudget
 	initialCharge := true
 	capacity := uploadFloor
@@ -334,8 +336,12 @@ func (c *Client) upload(ctx context.Context, ep Endpoint, abort context.CancelCa
 		if budget != nil {
 			capacity = min(capacity, readLimit(budget.part(chunk)))
 		}
-		b := make([]byte, capacity)
-		size, err := ep.Read(b)
+		b, size, err := tail, len(tail), tailErr
+		tail, tailErr = nil, nil
+		if size == 0 {
+			b = make([]byte, capacity)
+			size, err = ep.Read(b)
+		}
 		if err != nil && err != io.EOF {
 			return err
 		}
@@ -358,11 +364,17 @@ func (c *Client) upload(ctx context.Context, ep Endpoint, abort context.CancelCa
 				if c.TraceDownload {
 					clock.begin(&c.timings.uploadQueue)
 				}
-				e := budget.acquire(ctx, size, initialCharge)
+				accepted, e := budget.admit(ctx, size, initialCharge)
 				initialCharge = false
 				clock.finish()
 				if e != nil {
 					return e
+				}
+				if accepted < size {
+					// A blocked read may return a full old buffer and
+					// EOF together. Preserve the suffix, order, and EOF.
+					tail, tailErr = b[accepted:size:size], err
+					b, size, err = b[:accepted:accepted], accepted, nil
 				}
 			}
 			done := make(chan feedback, 1)

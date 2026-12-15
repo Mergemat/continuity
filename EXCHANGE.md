@@ -87,8 +87,9 @@ An idle pool starts at 64 KiB when a new flow arrives. A gap of
 flow. Outstanding data can still take the full request deadline.
 
 Admissions happen in request order before a request timer starts.
-Canceling a waiter releases its place. A read already larger than
-a reduced allowance can proceed alone. An isolated message of at
+Canceling a waiter releases its place. If the allowance falls during
+a read or the wait for admission, a larger body is split into ordered
+parts. The last part retains any end-of-input indication. An isolated message of at
 most 1 KiB, the opening prefix and EOF do not consume this budget.
 A burst of short writes can fill the allowance. In that case the
 short request timer yields to the full deadline. When tracing,

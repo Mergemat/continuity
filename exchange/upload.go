@@ -110,34 +110,37 @@ func (q *uploadBudget) busy() bool {
 	return q.used > uploadFloor || q.waiting.Len() > 0
 }
 
-func (q *uploadBudget) acquire(ctx context.Context, n int, first bool) error {
+// Admission may shorten a stale read. Both Read and the FIFO wait
+// can outlive the capacity estimate that sized the source buffer.
+func (q *uploadBudget) admit(ctx context.Context, n int, first bool) (int, error) {
 	if err := context.Cause(ctx); err != nil {
-		return err
+		return 0, err
 	}
 	q.mu.Lock()
 	q.refresh(first)
-	if q.waiting.Len() == 0 && (q.used == 0 || q.used+n <= q.limit) {
+	n = min(n, q.limit)
+	if q.waiting.Len() == 0 && q.used+n <= q.limit {
 		q.used += n
 		q.mu.Unlock()
-		return nil
+		return n, nil
 	}
 	w := &admission{n, make(chan struct{})}
 	elem := q.waiting.PushBack(w)
 	q.mu.Unlock()
 	select {
 	case <-w.ready:
-		return nil
+		return w.bytes, nil
 	case <-ctx.Done():
 		q.mu.Lock()
 		select {
 		case <-w.ready:
-			q.used -= n
+			q.used -= w.bytes
 		default:
 			q.waiting.Remove(elem)
 		}
 		q.wake()
 		q.mu.Unlock()
-		return context.Cause(ctx)
+		return 0, context.Cause(ctx)
 	}
 }
 
@@ -157,13 +160,13 @@ func (q *uploadBudget) release(n, capacity, target int) {
 	q.wake()
 }
 
-// Old reads can be larger than a newly reduced budget. Admit one alone
-// in that case. Never pass a waiting large part with a stream of small ones.
+// Never pass a waiting large part with a stream of small ones.
 func (q *uploadBudget) wake() {
 	for q.waiting.Len() > 0 {
 		head := q.waiting.Front()
 		w := head.Value.(*admission)
-		if q.used > 0 && q.used+w.bytes > q.limit {
+		w.bytes = min(w.bytes, q.limit)
+		if q.used+w.bytes > q.limit {
 			return
 		}
 		q.used += w.bytes

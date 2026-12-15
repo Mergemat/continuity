@@ -10,6 +10,15 @@ import (
 	"time"
 )
 
+// The ordinary FIFO fixtures request amounts that fit the budget.
+func (q *uploadBudget) acquire(ctx context.Context, n int, first bool) error {
+	got, err := q.admit(ctx, n, first)
+	if err == nil && got != n {
+		return errors.New("unexpected partial admission")
+	}
+	return err
+}
+
 func queueUploadBytes(q *uploadBudget, ctx context.Context, n int) <-chan error {
 	done := make(chan error, 1)
 	go func() { done <- q.acquire(ctx, n, false) }()
@@ -132,15 +141,23 @@ func TestUploadBudgetBackoff(t *testing.T) {
 		// A slow acknowledgment reduces the limit after another client
 		// has already read a part larger than the new limit.
 		q.release(wide, wide, u)
-		stale := queueUploadBytes(&q, ctx, wide)
+		stale := make(chan int, 1)
+		go func() {
+			got, err := q.admit(ctx, wide, false)
+			if err != nil {
+				got = 0
+			}
+			stale <- got
+		}()
+		synctest.Wait()
 		next := queueUploadBytes(&q, ctx, u)
 		checkUploadBudget(t, &q, u, 2)
 		q.release(u, u, u)
-		checkUploadBudget(t, &q, wide, 1)
-		if <-stale != nil || len(next) != 0 {
-			t.Fatal("oversized read must run alone")
+		checkUploadBudget(t, &q, initialUpload, 1)
+		if <-stale != initialUpload || len(next) != 0 {
+			t.Fatal("stale read did not respect backoff")
 		}
-		q.release(wide, wide, chunk)
+		q.release(initialUpload, wide, chunk)
 		checkUploadBudget(t, &q, u, 0)
 		if <-next != nil || q.part(chunk) != u {
 			t.Fatal("stale completion undid backoff")
@@ -263,6 +280,41 @@ func TestUploadBudgetRate(t *testing.T) {
 		time.Sleep(31 * time.Second)
 		if q.part(chunk) != uploadFloor {
 			t.Fatal("stale rate survived idle period")
+		}
+	})
+}
+
+// A queued read was legal on arrival. Another flow can cut its
+// allowance before it reaches the front of the queue.
+func TestUploadBudgetShrinkInQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, cancelEarly := range []bool{true, false} {
+			q := uploadBudget{limit: chunk, last: time.Now()}
+			if err := q.acquire(t.Context(), chunk, false); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			got := make(chan int, 1)
+			go func() {
+				n, err := q.admit(ctx, chunk, false)
+				if err != nil && !errors.Is(err, context.Canceled) {
+					t.Error(err)
+				}
+				got <- n
+			}()
+			checkUploadBudget(t, &q, chunk, 1)
+			if cancelEarly {
+				cancel()
+			}
+			q.release(chunk, chunk, uploadFloor)
+			n := <-got
+			cancel()
+			if n == initialUpload {
+				q.release(n, uploadFloor, uploadFloor)
+			} else if n != 0 || !cancelEarly {
+				t.Fatalf("unexpected grant %d", n)
+			}
+			checkUploadBudget(t, &q, 0, 0)
 		}
 	})
 }
