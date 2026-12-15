@@ -31,6 +31,11 @@ func (g *Gateway) serveUDP(w http.ResponseWriter, r *http.Request, device identi
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
+	ordered, valid := requestedDelivery(r.Header)
+	if !valid {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	a := &udpAttachment{stop: cancel}
@@ -48,6 +53,9 @@ func (g *Gateway) serveUDP(w http.ResponseWriter, r *http.Request, device identi
 		a.sender.repair = new(repairEncoder)
 		w.Header().Set(repairHeader, repairVersion)
 	}
+	if ordered {
+		w.Header().Set(deliveryHeader, deliveryVersion)
+	}
 	s := h3.HTTPStream()
 	defer s.Close()
 	w.WriteHeader(http.StatusOK)
@@ -56,6 +64,12 @@ func (g *Gateway) serveUDP(w http.ResponseWriter, r *http.Request, device identi
 		return
 	}
 	a.sender.stream = s
+	if ordered {
+		a.sender.records = &recordWriter{stream: s}
+		a.ready.Store(true)
+		keep = u.readRecords(ctx, s, a, policy.Extra.UDP, keep)
+		return
+	}
 	a.ready.Store(true)
 	closed := make(chan bool, 1)
 	go func() {

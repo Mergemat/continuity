@@ -32,6 +32,17 @@ type udpLink struct {
 	failed chan struct{}
 }
 
+func (l *udpLink) control(kind byte, wait time.Duration) error {
+	if w := l.sender.records; w != nil {
+		return w.control(kind, wait)
+	}
+	if err := l.stream.SetWriteDeadline(time.Now().Add(wait)); err != nil {
+		return err
+	}
+	_, err := l.stream.Write([]byte{kind})
+	return err
+}
+
 func (l *udpLink) fail() {
 	select {
 	case l.failed <- struct{}{}:
@@ -88,6 +99,10 @@ func (p *udpPool) attach(ctx context.Context, path *udpTransport, remote, handle
 		return nil, err
 	}
 	req.Proto = udpProtocol
+	ordered := p != nil && p.ordered
+	if ordered {
+		req.Header.Set(deliveryHeader, deliveryVersion)
+	}
 	if p != nil && p.repair {
 		req.Header.Set(repairHeader, repairVersion)
 	}
@@ -109,6 +124,12 @@ func (p *udpPool) attach(ctx context.Context, path *udpTransport, remote, handle
 	}
 	if res.StatusCode != http.StatusOK {
 		return nil, ErrDenied
+	}
+	if stream, valid := requestedDelivery(res.Header); !valid || stream != ordered {
+		return nil, ErrDenied
+	}
+	if ordered {
+		link.sender.records = &recordWriter{stream: s}
 	}
 	if v := res.Header.Values(repairHeader); len(v) > 0 {
 		if p == nil || !p.repair || len(v) != 1 || v[0] != repairVersion {
@@ -138,7 +159,7 @@ func (p *udpPool) attach(ctx context.Context, path *udpTransport, remote, handle
 }
 
 type udpClient struct {
-	protected                     bool
+	ordered, protected            bool
 	parity, recovered, extraBytes uint64
 	pool                          *udpPool
 	extra                         ports.Set
@@ -254,30 +275,52 @@ func (c *udpClient) deliver(src netip.AddrPort, packet, payload []byte) {
 func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled bool) {
 	var workers sync.WaitGroup
 	rxCtx, cancelRX := context.WithCancel(ctx)
-	workers.Go(func() {
-		var a assembler
-		if l.repair {
-			a.repair = new(repairDecoder)
-			c.protected = true
-		}
-		a.receivePackets(rxCtx, l.stream, c.extra, c.deliver)
-		if d := a.repair; d != nil {
-			c.parity += d.parity
-			c.recovered += d.recovered
-			c.extraBytes += d.extraBytes
-		}
-		c.joined += a.joined
-		c.unpaired += a.halves - 2*a.joined
-		l.fail()
-	})
+	if l.sender.records == nil {
+		workers.Go(func() {
+			var a assembler
+			if l.repair {
+				a.repair = new(repairDecoder)
+				c.protected = true
+			}
+			a.receivePackets(rxCtx, l.stream, c.extra, c.deliver)
+			if d := a.repair; d != nil {
+				c.parity += d.parity
+				c.recovered += d.recovered
+				c.extraBytes += d.extraBytes
+			}
+			c.joined += a.joined
+			c.unpaired += a.halves - 2*a.joined
+			l.fail()
+		})
+	} else {
+		c.ordered = true
+	}
 	pong := make(chan struct{}, 1)
 	ended := make(chan struct{})
 	workers.Go(func() {
 		defer close(ended)
-		var b [1]byte
+		var b [maxPacket]byte
 		for {
-			n, err := l.stream.Read(b[:])
-			if err != nil || n != 1 || b[0] != 1 || l.handle == "" {
+			if l.sender.records != nil {
+				kind, packet, err := readRecord(l.stream, b[:])
+				if err != nil {
+					return
+				}
+				if kind == recordData {
+					src, payload, ok := parseGrantedUDP(packet, c.extra)
+					if !ok {
+						return
+					}
+					c.deliver(src, packet, payload)
+					continue
+				}
+				if kind != recordProbe {
+					return
+				}
+			} else if n, err := l.stream.Read(b[:1]); err != nil || n != 1 || b[0] != recordProbe {
+				return
+			}
+			if l.handle == "" {
 				return
 			}
 			select {
@@ -291,8 +334,7 @@ func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled b
 		c.current.Store(nil)
 		if ctx.Err() != nil && l.handle != "" {
 			// Give the gateway a short opportunity to release the slot immediately.
-			l.stream.SetWriteDeadline(time.Now().Add(150 * time.Millisecond))
-			if _, err := l.stream.Write([]byte{0}); err == nil {
+			if l.control(recordRelease, 150*time.Millisecond) == nil {
 				select {
 				case <-ended:
 				case <-time.After(150 * time.Millisecond):
@@ -331,8 +373,7 @@ func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled b
 			now := c.sent.Load()
 			if timeout == nil && now != sent && stats.PacketsReceived == rx {
 				wait := udpProbeTimeout(l.path)
-				l.stream.SetWriteDeadline(time.Now().Add(wait))
-				if _, err := l.stream.Write([]byte{1}); err != nil {
+				if l.control(recordProbe, wait) != nil {
 					return true
 				}
 				timeout = time.After(wait)
@@ -413,7 +454,7 @@ func (s *udpStats) log(c *udpClient) {
 		"setupMs": s.setup.Milliseconds(), "initialAlternate": s.initialAlternate, "openRetry": s.openRetry,
 		"durationMs": time.Since(s.started).Milliseconds(), "sent": c.sent.Load(),
 		"received": c.received.Load(), "localDrops": c.dropped.Load(),
-		"udpRepair": c.protected, "parityReceived": c.parity, "recovered": c.recovered, "repairBytesReceived": c.extraBytes,
+		"udpStream": c.ordered, "udpRepair": c.protected, "parityReceived": c.parity, "recovered": c.recovered, "repairBytesReceived": c.extraBytes,
 		"splitSent": c.split.Load(), "reassembled": c.joined, "unpairedFragments": c.unpaired,
 		"resumes": s.resumes, "stalls": s.stalls, "resumable": s.resumable,
 	})

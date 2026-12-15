@@ -21,6 +21,7 @@ import (
 // listener, user-supplied executable or direct-dial fallback.
 type NativeConfig struct {
 	ClientConfig
+	UDPStream    bool   `json:"udp_stream,omitempty"`
 	UDPRepair    bool   `json:"udp_repair,omitempty"`
 	Extended     bool   `json:"extended_ports,omitempty"`
 	DNSLinkLocal bool   `json:"dns_link_local,omitempty"`
@@ -40,6 +41,9 @@ type Native struct {
 
 func NewNative(ctx context.Context, config NativeConfig) (*Native, error) {
 	c := config.ClientConfig
+	if config.UDPStream && (!c.UDP || config.UDPRepair) {
+		return nil, errors.New("UDP stream requires UDP without repair")
+	}
 	if config.UDPRepair && !c.UDP {
 		return nil, errors.New("UDP repair requires UDP")
 	}
@@ -66,6 +70,7 @@ func NewNative(ctx context.Context, config NativeConfig) (*Native, error) {
 	if c.UDP {
 		n.udp = newUDPPool(ctx, cfg, c.Interface)
 		n.udp.repair = config.UDPRepair
+		n.udp.ordered = config.UDPStream
 	}
 	return n, nil
 }
@@ -198,7 +203,13 @@ func (n *Native) ports() ports.Grant {
 	return ports.Grant{}
 }
 func (n *Native) Check(ctx context.Context) error {
-	g, err := n.pool.CheckPacket(ctx, n.config.UDP, n.extended, n.udp)
+	var g ports.Grant
+	var err error
+	if n.udp != nil && n.udp.ordered {
+		g, err = n.pool.CheckStreamPacket(ctx, n.extended, n.udp)
+	} else {
+		g, err = n.pool.CheckPacket(ctx, n.config.UDP, n.extended, n.udp)
+	}
 	if err != nil {
 		return err
 	}

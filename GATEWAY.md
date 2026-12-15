@@ -351,7 +351,7 @@ An absent response selects ordinary datagrams. The client rejects an
 unsolicited, conflicting or repeated response. The uplink is unchanged.
 
 With this extension the gateway prefixes each original SOCKS packet
-with a type byte (3 through 8 in send order) and a big-endian 32-bit
+with a type byte (3 through 8 in each group's send order) and a big-endian 32-bit
 group number. It sends each immediately. Type 9 carries the same
 group number, the XOR of the six big-endian 16-bit lengths, then the
 bytewise XOR of the packets zero-extended to the longest length.
@@ -359,6 +359,15 @@ The gateway skips parity if the group takes more than 500 ms or the
 parity including its header exceeds one third of the original packet
 bytes. Original headers add five bytes per reply even without parity.
 The ordinary 1050-byte split applies after encoding.
+
+Every attachment starts with one group of six. If the average spacing
+within a completed batch is at most 12 ms, the next 18 replies rotate
+through three groups. Three adjacent losses can then fall in different
+groups. Original packets are never held back. At a steady 5 ms interval
+the first packet of a group waits 75 ms for parity instead of 25 ms.
+A slower batch selects consecutive groups again. A gap or unfinished
+batch beyond 500 ms discards its parity and starts over. Receivers
+using the original group format need no change.
 
 Each attachment starts fresh. The receiver retains 16 groups, handles
 reordering and suppresses duplicates. Within one second of the first
@@ -385,6 +394,41 @@ with the 40th inner client packet. They check that both directions
 finish on one destination socket. `TestUDPSwitch` verifies the same
 source address and port across two family changes and a stream closure.
 These are loopback fault tests. They do not measure Internet performance.
+
+### Ordered UDP delivery
+
+A native packet client can opt in with `"udp_stream": true` and
+`"udp": true`. This feature is incompatible with reply repair.
+The authenticated HTTP/3 packet check requests `Continuity-UDP: 1`
+and `Continuity-UDP-Delivery: stream-1`. Both the check and every
+subsequent CONNECT, including a resume, require an exact delivery
+echo. A missing, repeated or conflicting confirmation is fatal.
+There is no automatic switch to unreliable datagrams.
+
+Each direction uses one record sequence on the association's
+bidirectional HTTP/3 stream. Record types are single bytes.
+
+| Type | Body | Purpose |
+|---|---|---|
+| 0 | Empty | Client releases the session |
+| 1 | Empty | Resumable client probe or matching gateway response |
+| 2 | Big-endian uint16 length, then the entire numeric SOCKS UDP packet | Application data |
+
+Data records contain 11 to 2,070 bytes after the length. The address
+family fixes the header size and payloads must be 1 to 2,048 bytes.
+The original destination policy and source checks still apply.
+There are no fragment or parity records. A malformed record ends
+the affected association. Writers serialize records and abandon
+the attachment after a partial write. A resumed attachment can
+reuse upstream sockets but never replays an interrupted packet.
+
+QUIC can recover missing bytes while the stream is alive. A lost
+packet can therefore delay later data and probes for the same flow.
+Other flows have their own streams and share congestion control.
+Loss outside this connection, session expiry and local overload
+can still lose UDP packets. The `udpStream` statistic records actual
+negotiation. The [packet lab](tools/packet-lab/README.md) measures
+the difference between late and missing echo replies.
 
 ## TCP operational behavior
 

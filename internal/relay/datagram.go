@@ -66,10 +66,11 @@ type datagrams interface {
 	ReceiveDatagram(context.Context) ([]byte, error)
 }
 type packetSender struct {
-	stream datagrams
-	seq    atomic.Uint32
-	split  *atomic.Uint64
-	repair *repairEncoder
+	stream  datagrams
+	seq     atomic.Uint32
+	split   *atomic.Uint64
+	repair  *repairEncoder
+	records *recordWriter
 }
 
 // SendDatagram copies the frame before returning. Concurrent sends
@@ -81,6 +82,9 @@ var splitBuffers = sync.Pool{New: func() any { return new([splitAt + 5]byte) }}
 func (s *packetSender) send(p []byte) error {
 	if len(p) > maxPacket {
 		return io.ErrShortBuffer
+	}
+	if s.records != nil {
+		return s.records.send(p)
 	}
 	if s.repair != nil {
 		return s.repair.send(s, p)

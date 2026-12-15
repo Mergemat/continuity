@@ -64,6 +64,18 @@ With UDP enabled, `"udp_repair": true` opts into
 when the gateway supports it. This costs additional bandwidth and
 defaults to off.
 
+With UDP enabled, `"udp_stream": true` selects
+[ordered delivery](GATEWAY.md#ordered-udp-delivery) in both directions.
+This requires a matching HTTP/3 gateway and an authenticated packet
+check, even in standalone mode. A lost record can hold up later
+traffic on that flow. The destination leg is still ordinary UDP.
+This option defaults to off and cannot be combined with repair.
+
+Multiple TCP sessions share an [upload allowance](EXCHANGE.md#upload-pacing).
+With statistics enabled, `maxUploadQueueMs` separates waiting for
+that allowance from time spent on network requests. UDP summaries
+report `udpRepair` and `udpStream` for the negotiated delivery mode.
+
 ## Additional ports
 
 Set `"extended_ports": true` to request the gateway's

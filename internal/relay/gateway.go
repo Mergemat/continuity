@@ -132,6 +132,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
+		stream, valid := requestedDelivery(r.Header)
+		if !valid || stream && (r.ProtoMajor != 3 || len(r.Header.Values("Continuity-UDP")) != 1 || r.Header.Get("Continuity-UDP") != "1") {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if stream {
+			w.Header().Set(deliveryHeader, deliveryVersion)
+		}
 		if r.Header.Get("Continuity-Ports") == "1" {
 			w.Header().Set("Continuity-Ports", "1")
 			if t := policy.Extra.TCP.String(); t != "" {
