@@ -191,7 +191,7 @@ func (n *Native) ports() ports.Grant {
 	return ports.Grant{}
 }
 func (n *Native) Check(ctx context.Context) error {
-	g, err := n.pool.CheckPacket(ctx, n.config.UDP, n.extended)
+	g, err := n.pool.CheckPacket(ctx, n.config.UDP, n.extended, n.udp)
 	if err != nil {
 		return err
 	}

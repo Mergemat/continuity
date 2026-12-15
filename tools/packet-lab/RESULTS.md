@@ -1,0 +1,75 @@
+# Packet route trials, 2026-12-15
+
+One macOS arm64 machine on one uplink, one temporary Linux amd64
+gateway, two address families, one unprivileged test port. The isolated
+application used the real managed packet core and synthetic echo targets.
+No public web service, real tunnel device or device-wide route change
+participated. The trial covered about twelve minutes. Results include
+the application's stack and the gateway. They cannot isolate the ISP,
+predict long-term availability or measure traffic classification.
+
+There were 49 process launches. Five IPv4-only launches received no
+authenticated grant within the five-second check, across multiple builds.
+The remaining 44 reached the gateway with IPv6 available. One of those
+had a bulk download timeout. The failure of one address family here
+does not identify the cause.
+
+## Startup
+
+Each series had eight pairs of fresh processes, alternating build order
+by round. Four pairs used IPv6 alone and four used IPv4 first with IPv6
+as alternate. The latter used IPv6 for UDP. Each launch sent 45 datagrams
+and verified an 8192-byte TCP response. See the [method](README.md).
+The baseline was built from `2c498b8`. The first change reused the
+HTTP/3 transport used for permission checks. The second also supported
+resumable single-address sessions. The Darwin queue change came later.
+
+| Series | Build | Ready ms | UDP setup ms | First echo after ready ms | Ready + first echo ms | Median RTT ms | p95 RTT ms | Replies |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | Baseline | 705 | 713 | 1094 | 1844.5 | 384 | 943 | 354/360 |
+| 1 | Reuse | 742.5 | 359.5 | 768 | 1483.5 | 372.5 | 542.5 | 347/360 |
+| 2 | Baseline | 764 | 698.5 | 1030.5 | 1803 | 336.5 | 877.5 | 353/360 |
+| 2 | Reuse and recovery | 779.5 | 370.5 | 748.5 | 1534 | 364 | 585 | 349/360 |
+
+Each time is the median of eight run-level values. Ready covers process
+startup and gateway admission. First echo starts at the UDP test, after
+readiness. The sum excludes application fixture initialization. RTT
+includes startup buffering and uses received packets only. The first
+series counted the first setup attempt even in one run where it failed
+and the next flow succeeded. Missing replies increased in both series.
+The clearest improvement was startup. The measurements do not show
+better delivery or consistently lower steady-state latency.
+
+## Bulk transfers
+
+Times are in seconds through receipt of the digest. Each row used a new
+process, a small probe, a 2 MiB download, then a 512 KiB upload. These
+are sequential observations during changing network conditions. They
+include connection setup and cannot establish a throughput ranking.
+
+| Build | Primary / alternate | Download | Upload |
+|---|---|---:|---:|
+| Baseline | IPv4 / IPv6 | 9.855 | 7.301 |
+| Baseline | IPv6 / IPv4 | 2.710 | 3.247 |
+| Baseline | IPv6 only | 2.619 | 2.715 |
+| Baseline | IPv6 / IPv4 | 2.330 | 3.058 |
+| Reuse | IPv6 / IPv4 | 2.338 | 6.509 |
+| Baseline | IPv6 / IPv4 | 2.912 | 6.351 |
+| Reuse and recovery | IPv6 / IPv4 | Timeout at 20 s after 1,376,256 bytes | 3.205 |
+| With queue fix | IPv6 / IPv4 | 6.582 | 4.082 |
+| With queue fix, 1800 kbit/s threshold | IPv6 / IPv4 | 9.669 | 4.214 |
+| With queue fix, 1800 kbit/s threshold | IPv6 / IPv4 | 8.376 | 3.328 |
+| With queue fix | IPv6 / IPv4 | 5.706 | 5.120 |
+| With queue fix and final close check | IPv6 / IPv4 | 3.649 | 6.603 |
+
+One of two threshold runs recorded a slow-path switch. This small
+sample did not justify enabling a threshold by default. The timeout
+occurred on HTTP/3 with no recorded stall or retry. Its cause remains
+unresolved.
+
+Early trials stopped the core after checking application data. The last
+TCP summary could record failure during shutdown even after a successful
+digest check. Only the final row waited for all three successful TCP
+summaries before exit. In that run the first UDP echo took 736 ms, all
+45 echoes arrived, download goodput was 4.598 Mbit/s and upload goodput
+was 0.635 Mbit/s. The lab was stopped and its temporary files removed.

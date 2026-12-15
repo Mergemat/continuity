@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/netip"
@@ -338,7 +339,7 @@ func (c *udpClient) maintain(ctx context.Context, config ClientConfig, link *udp
 			break
 		}
 		recent = append(recent, now)
-		next, err := c.pool.openDual(ctx, config, link, nil)
+		next, err := c.pool.openSession(ctx, config, link, nil)
 		if err != nil {
 			break
 		}
@@ -348,7 +349,26 @@ func (c *udpClient) maintain(ctx context.Context, config ClientConfig, link *udp
 	return
 }
 
+// Only closed categories reach diagnostics. Transport errors can contain
+// remote addresses, stream details or certificate identities.
+func udpFailure(err error) string {
+	var n net.Error
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, ErrDenied):
+		return "denied"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &n) && n.Timeout():
+		return "timeout"
+	default:
+		return "transport"
+	}
+}
+
 type udpStats struct {
+	setupFailure, retryCause          string
 	started                           time.Time
 	setup                             time.Duration
 	initialAlternate, openRetry       bool
@@ -358,6 +378,7 @@ type udpStats struct {
 
 func (s *udpStats) log(c *udpClient) {
 	json.NewEncoder(os.Stderr).Encode(map[string]any{
+		"setupFailure": s.setupFailure, "retryCause": s.retryCause,
 		"udp": true, "established": s.established, "alternate": s.alternate,
 		"setupMs": s.setup.Milliseconds(), "initialAlternate": s.initialAlternate, "openRetry": s.openRetry,
 		"durationMs": time.Since(s.started).Milliseconds(), "sent": c.sent.Load(),
@@ -365,15 +386,15 @@ func (s *udpStats) log(c *udpClient) {
 		"resumes": s.resumes, "stalls": s.stalls, "resumable": s.resumable,
 	})
 }
-func (s *udpStats) open(ctx context.Context, cfg *tls.Config, config ClientConfig, pool *udpPool) (*udpLink, error) {
-	defer func() { s.setup = time.Since(s.started) }()
-	if config.AlternateRemote == "" {
+func (s *udpStats) open(ctx context.Context, cfg *tls.Config, config ClientConfig, pool *udpPool) (result *udpLink, err error) {
+	defer func() { s.setup = time.Since(s.started); s.setupFailure = udpFailure(err) }()
+	if pool == nil && config.AlternateRemote == "" {
 		return pool.open(ctx, cfg, config.Remote, "", 0, config.Interface)
 	}
 	if pool == nil || pool.cfg != cfg || pool.device != config.Interface {
 		return nil, ErrDenied
 	}
-	l, err := pool.openDual(ctx, config, nil, s)
+	l, err := pool.openSession(ctx, config, nil, s)
 	if err == nil {
 		s.alternate = l.remote == config.AlternateRemote
 		s.initialAlternate = s.alternate

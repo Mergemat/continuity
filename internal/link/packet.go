@@ -11,13 +11,19 @@ import (
 
 // CheckPacket asks the pinned gateway to confirm device permissions. A
 // response comes from the same bound pool that will carry application data.
-func (p *Pool) CheckPacket(parent context.Context, udp, extended bool) (ports.Grant, error) {
+func (p *Pool) CheckPacket(parent context.Context, udp, extended bool, datagrams http.RoundTripper) (ports.Grant, error) {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	count := 2 * len(p.paths)
 	answers := make(chan *ports.Grant, count)
 	for _, pair := range p.paths {
-		for _, path := range pair {
+		for index, path := range pair {
+			// The HTTP/3 check can share the native UDP transport. HTTP/2
+			// stays independent so a blocked QUIC path cannot delay startup.
+			transport := path.Transport
+			if udp && index == 0 && datagrams != nil {
+				transport = datagrams
+			}
 			go func() {
 				req, err := http.NewRequestWithContext(ctx, http.MethodHead, "https://"+path.Address+"/packet", nil)
 				if err != nil {
@@ -30,7 +36,7 @@ func (p *Pool) CheckPacket(parent context.Context, udp, extended bool) (ports.Gr
 				if extended {
 					req.Header.Set("Continuity-Ports", "1")
 				}
-				resp, err := path.Transport.RoundTrip(req)
+				resp, err := transport.RoundTrip(req)
 				if err != nil {
 					answers <- nil
 					return

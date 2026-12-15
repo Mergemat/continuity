@@ -41,8 +41,9 @@ core accepts TCP to public IPs on 80 and 443 by default. UDP to public IPs on 44
 requires permission at both ends. UDP flows on the same gateway
 address share one HTTP/3 connection within this instance. Each flow keeps
 a separate request stream, destination socket, quota slot and recovery
-state. A connection failure can affect all streams on it. With a working
-alternate address, each resumable flow can reattach independently.
+state. A connection failure can affect all streams on it. Each resumable
+flow can reattach independently, including when only one gateway address
+is configured. A single address cannot survive loss of that address.
 The core [selects a reachable address](GATEWAY.md#udp-startup) before
 opening a session and remembers successful attachments within this pool.
 Packets sent during an interruption can be lost.
@@ -69,6 +70,19 @@ return the same lists. A legacy client keeps the default ports.
 
 Port 53 remains reserved for the virtual DNS service. ICMP and other
 IP protocols are unsupported.
+
+## Testing a route
+
+[Packet lab](tools/packet-lab/README.md) exercises an isolated core and
+a temporary gateway with random data and a separate key pair. Its
+[route trials](tools/packet-lab/RESULTS.md) include unsuccessful runs.
+The opt-in remote test is separate from the local suite below.
+
+On Darwin a full datagram queue may return `ENOBUFS`. The device retries
+only zero-byte writes for up to 250 ms. Short writes and persistent
+errors propagate to the supervisor. Test both a 90 ms receiver pause
+and a permanently full queue with
+`go test -race -run TestDeviceBackpressure ./cmd/continuity-core`.
 
 ## UDP setup timing
 

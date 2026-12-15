@@ -240,6 +240,10 @@ local program could win that race. Closing TCP releases the association.
   Setup ends at CONNECT acceptance or failure. For successful sessions
   the two address flags describe the first and last attachments.
   `openRetry` records a second CONNECT attempt after a transport error.
+  `setupFailure` and `retryCause` are empty on an uneventful start.
+  Otherwise they classify a failed setup or the reason for an opening
+  retry as `canceled`, `timeout`, `denied` or `transport`. The categories
+  deliberately omit the underlying error text.
   Summaries omit opening IDs, handles and addresses. Packet counters
   measure local handoff. They cannot prove end-to-end delivery.
 
@@ -250,12 +254,16 @@ the QUIC handshake. Transport errors can start the other dial sooner.
 Only the first ready path sends CONNECT. A pending losing dial is
 canceled once no other flow needs it. An established connection may
 already carry other sessions and stays available. The packet core
-prefers the last address with a successful attachment.
+prefers the last address with a successful attachment. Before the first
+attachment it uses the alternate when only that handshake has completed.
+The HTTP/3 permission check and the first UDP flow can use the same
+authenticated transport. The check consumes no session slot.
 
 The first CONNECT response timeout scales with the measured round-trip
 time and variation, bounded between 550 ms and three seconds. One
-transport-level retry is allowed on the other address within a six-second
-overall budget. Explicit gateway rejections stop setup.
+transport-level retry is allowed within a six-second overall budget.
+It uses the other address when available. A native packet profile with
+one address can reconnect to the same gateway on a fresh transport. Explicit gateway rejections stop setup.
 
 For a new resumable session, the optional `Continuity-UDP-Open` header
 contains a random 128-bit lowercase hex value followed by `.0` on
@@ -271,7 +279,7 @@ when the first response is lost. Upgrade the gateway first.
 
 ### UDP recovery
 
-Configure both IP families on one gateway and client. The SOCKS listener,
+The SOCKS adapter requires two addresses for recovery. The SOCKS listener,
 TCP control connection and local UDP port stay in place while the client
 replaces the outer HTTP/3 connection. The gateway retains live destination
 sockets, so their source ports stay the same. No second session slot is
@@ -279,7 +287,7 @@ needed. Packets in flight or submitted during the gap may be lost. The
 relay does not duplicate or replay them. A destination socket can still
 expire or fail independently.
 
-With `alternate_remote` set, the first CONNECT requests
+The packet core and dual-address SOCKS clients request a handle on the first CONNECT with
 `Continuity-UDP-Session: new`. A supporting gateway returns a random
 128-bit hexadecimal handle in the same header. If the header is absent
 the client uses the original single-connection behavior. Reattachment
@@ -298,10 +306,11 @@ generate no periodic probes. A brief interruption may be absorbed by
 QUIC. A silent upstream alone does not require a path change.
 
 On link failure or probe timeout the client gives the other family
-the same head start as at setup. If both handshakes time out it can
+the same head start as at setup when configured. A single-address
+packet client redials its only address. If both handshakes time out it can
 try again within the six-second recovery budget. Only a CONNECT
 attempt advances the epoch. A lost response allows one new CONNECT
-on the other address with a higher epoch.
+with a higher epoch, switching addresses when possible.
 There are at most six recovery cycles per minute. A rejection, exhausted
 retries or failure of both attempts closes the local association.
 Closing SOCKS normally sends `00` to release the session immediately.

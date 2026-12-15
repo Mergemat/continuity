@@ -1,0 +1,93 @@
+# Temporary packet gateway
+
+This opt-in test runs the macOS packet core against a disposable gateway.
+The gateway accepts one pinned device and terminates two synthetic targets
+inside its process. Only the gateway link crosses the network. The
+application stack uses a private datagram socket pair. It does not change
+host routes, DNS, packet devices or an active VPN.
+
+## Local smoke test
+
+From the repository root on macOS, run
+
+```sh
+make build
+sh tools/packet-lab/loopback.sh
+```
+
+Set `LAB_PORT` to a free TCP and UDP port above 1023 if 48723 is busy.
+The script uses both loopback families, makes new credentials and removes
+its private working directory on exit.
+
+## Remote route test
+
+Use a gateway you administer. A bound uplink exposes the source address
+to that host. The access network can observe the destination, timing
+and traffic volume. This fixture cannot establish resistance to traffic
+classification or explain why a route is unavailable.
+
+1. Make a new private working directory on each machine with mode 0700.
+   Set `umask 077`. On macOS build with `make build`, then run
+   `dist/continuity keygen -id "$work/client"`. Transfer only
+   `client.pem` to the server over an authenticated channel.
+2. Build the test command from the same checkout with
+   `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o packet-lab ./tools/packet-lab`
+   for Linux amd64, adjusting the architecture as needed. Run the binary
+   as an unprivileged user with unused explicit IP and port pairs.
+   Omit `-alternate` for a single listener. Both TCP and UDP must be
+   available on each chosen address.
+
+   ```sh
+   ./packet-lab -id "$work/server" -peer "$work/client.pem" \
+     -listen "$primary" -alternate "$secondary"
+   ```
+
+3. Copy the newly generated public `server.pem` back over the authenticated
+   channel. Keep both private keys on the machines that created them.
+   In a private JSON file supply absolute paths, your actual interface
+   and the matching gateway endpoints. Example addresses are placeholders.
+
+   ```json
+   {
+     "identity": "/private/lab/client",
+     "server_certificate": "/private/lab/server.pem",
+     "remote": "[2001:db8::1]:48723",
+     "alternate_remote": "192.0.2.1:48723",
+     "interface": "en0",
+     "udp": true,
+     "extended_ports": true,
+     "stats": true
+   }
+   ```
+
+4. From the repository root, run
+
+   ```sh
+   CONTINUITY_CORE_BINARY="$PWD/dist/continuity-core" \
+   CONTINUITY_PACKET_LAB="$work/profile.json" \
+   CONTINUITY_LAB_TRANSFER=1 \
+   go test -v -count=1 -timeout=90s -run '^TestLabRoute$' ./cmd/continuity-core
+   ```
+
+5. Stop the lab and remove the disposable files on each host. The
+   gateway lifetime is limited to 15 minutes. A normal exit removes its
+   key and certificate. A crash may leave those files behind.
+
+## Reading a run
+
+Use only the temporary profile. The test sends no user data. The two
+public literals in the harness are intercepted by this gateway's custom
+dialers and map exclusively to local sockets. The TCP exchange returns
+a 32-byte random challenge, upload digest, random reply and reply digest.
+Both SHA-256 digests, exact sizes and EOF must match. A TCP summary with
+`ok=false` after a successful payload check fails the run separately.
+The 8192-byte probe always runs. Omit `CONTINUITY_LAB_TRANSFER` to skip
+the additional 2 MiB download and 512 KiB upload.
+
+Each run also sends 45 random UDP payloads at 75 ms intervals cycling
+through 32, 1200 and 1350 bytes. It counts each matching echo once over
+6.5 seconds. An invalid echo or zero replies fails the test. Partial
+delivery is recorded even on a passing run. Missing echoes may reflect
+either direction, startup, buffering or a missed deadline. The first
+arrival time and the RTT of the earliest sent packet with a reply can
+differ. See [route trials](RESULTS.md) for one measured example.

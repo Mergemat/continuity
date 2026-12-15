@@ -247,21 +247,30 @@ func TestUDPNoAlternateOnRejection(t *testing.T) {
 }
 
 func TestUDPSingleReachableRecovery(t *testing.T) {
+	t.Run("dual", func(t *testing.T) { testUDPRecovery(t, true) })
+	t.Run("single", func(t *testing.T) { testUDPRecovery(t, false) })
+}
+func testUDPRecovery(t *testing.T, dual bool) {
 	l, p, cfg, target := startLab(t, "v6", 1)
-	l.v6.mute.Store(true)
+	client := l.client
+	if dual {
+		l.v6.mute.Store(true)
+	} else {
+		client.AlternateRemote = ""
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 	defer cancel()
 	var c udpClient
 	c.pool = p
 	stats := udpStats{started: time.Now()}
-	link, err := stats.open(ctx, cfg, l.client, p)
+	link, err := stats.open(ctx, cfg, client, p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ready := make(chan struct{})
 	done := make(chan int, 1)
 	go func() {
-		n, _, _ := c.maintain(ctx, l.client, link, func() { close(ready) })
+		n, _, _ := c.maintain(ctx, client, link, func() { close(ready) })
 		done <- n
 	}()
 	<-ready
@@ -296,7 +305,7 @@ func TestUDPSingleReachableRecovery(t *testing.T) {
 		}
 	}
 	elapsed := time.Since(start)
-	t.Logf("only alternate reachable, restored after %v", elapsed)
+	t.Logf("one reachable address, restored after %v", elapsed)
 	if elapsed > time.Second {
 		t.Error("blocked address delayed recovery")
 	}
@@ -343,7 +352,7 @@ func TestUDPLostResumeResponse(t *testing.T) {
 	l.v4.dropReplies.Store(true)
 	done := make(chan struct{})
 	var resumed *udpLink
-	go func() { defer close(done); resumed, err = p.openDual(ctx, l.client, original, nil) }()
+	go func() { defer close(done); resumed, err = p.openSession(ctx, l.client, original, nil) }()
 	deadline := time.Now().Add(400 * time.Millisecond)
 	for l.epoch() == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)

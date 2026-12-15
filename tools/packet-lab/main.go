@@ -1,0 +1,161 @@
+// Command packet-lab is a short-lived, one-device Continuity gateway.
+// Synthetic targets terminate inside this process. It has no Internet dialer.
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"continuity.local/continuity/exchange"
+	"continuity.local/continuity/internal/identity"
+	"continuity.local/continuity/internal/link"
+	"continuity.local/continuity/internal/ports"
+	"continuity.local/continuity/internal/relay"
+)
+
+func main() {
+	listen := flag.String("listen", "", "IP:port")
+	alternate := flag.String("alternate", "", "second IP:port on the same host")
+	peer := flag.String("peer", "", "client public certificate")
+	id := flag.String("id", "", "new temporary server identity prefix")
+	flag.Parse()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := serve(ctx, *listen, *alternate, *peer, *id); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func serve(parent context.Context, listen, alternate, peer, id string) error {
+	ctx, cancel := context.WithTimeout(parent, 15*time.Minute)
+	defer cancel()
+	if id == "" || peer == "" {
+		return errors.New("missing identity or client certificate")
+	}
+	var ips string
+	for _, addr := range []string{listen, alternate} {
+		if addr == "" && ips != "" {
+			break
+		}
+		a, err := netip.ParseAddrPort(addr)
+		if err != nil || a.Port() < 1024 || a.Addr().IsUnspecified() {
+			return errors.New("expected explicit IP and unprivileged port")
+		}
+		if ips != "" {
+			ips += ","
+		}
+		ips += a.Addr().String()
+	}
+	if err := identity.Generate(id, ips); err != nil {
+		return err
+	}
+	defer os.Remove(id + ".key")
+	defer os.Remove(id + ".pem")
+	cfg, pins, err := identity.Load(id, []string{peer}, true)
+	if err != nil {
+		return err
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	echo, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		return err
+	}
+	defer echo.Close()
+	go func() {
+		for {
+			c, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go respond(c)
+		}
+	}()
+	go func() {
+		var data [2049]byte
+		for {
+			n, src, e := echo.ReadFromUDP(data[:])
+			if e != nil {
+				return
+			}
+			if n > 0 && n <= 2048 {
+				echo.WriteToUDP(data[:n], src)
+			}
+		}
+	}()
+	extra, err := ports.Parse("8443", "3478")
+	if err != nil {
+		return err
+	}
+	policy := relay.Policy{
+		Web: true, Extra: extra, Limit: 16,
+		Dial: func(ctx context.Context, dst string) (exchange.Endpoint, error) {
+			if dst != "1.1.1.1:8443" {
+				return nil, relay.ErrDenied
+			}
+			c, e := new(net.Dialer).DialContext(ctx, "tcp4", listener.Addr().String())
+			if e != nil {
+				return nil, e
+			}
+			return c.(*net.TCPConn), nil
+		},
+		DialUDP: func(dst netip.AddrPort) (*net.UDPConn, error) {
+			if dst != netip.MustParseAddrPort("1.1.1.1:3478") {
+				return nil, relay.ErrDenied
+			}
+			return net.DialUDP("udp4", nil, echo.LocalAddr().(*net.UDPAddr))
+		},
+	}
+	g := relay.NewGateway(ctx, map[identity.Pin]relay.Policy{pins[0]: policy})
+	defer g.Close()
+	b, err := link.Listen(listen, listen, alternate)
+	if err != nil {
+		return err
+	}
+	defer b.Close()
+	return b.Serve(ctx, cfg, g, nil)
+}
+
+// A fresh 32-byte challenge and two big-endian lengths precede a bounded
+// upload. Return the challenge, a checksum of the upload, then download
+// bytes plus their checksum. No external application data is accepted.
+func respond(c net.Conn) {
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(45 * time.Second))
+	var h [40]byte
+	if _, err := io.ReadFull(c, h[:]); err != nil {
+		return
+	}
+	up, down := binary.BigEndian.Uint32(h[32:]), binary.BigEndian.Uint32(h[36:])
+	if up > 4<<20 || down > 8<<20 {
+		return
+	}
+	hash := sha256.New()
+	if _, err := io.CopyN(hash, c, int64(up)); err != nil {
+		return
+	}
+	if _, err := c.Write(hash.Sum(h[:32])); err != nil {
+		return
+	}
+	hash.Reset()
+	if _, err := io.CopyN(io.MultiWriter(c, hash), rand.Reader, int64(down)); err != nil {
+		return
+	}
+	c.Write(hash.Sum(nil))
+}

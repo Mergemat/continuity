@@ -62,11 +62,19 @@ func (d *device) Write(b []byte) (int, error) {
 	copy(d.tx[4:], b)
 	// A full Darwin datagram queue can report ENOBUFS instead of
 	// EAGAIN. Retry only zero-byte writes within a bounded budget.
+	// Track elapsed time only on the slow path. A descheduled reader
+	// may take longer than a few dozen scheduler turns to drain a burst.
+	var until time.Time
 	var n int
 	var err error
 	for attempt := 0; ; attempt++ {
 		n, err = d.file.Write(d.tx[:len(b)+4])
-		if n != 0 || !errors.Is(err, unix.ENOBUFS) || attempt >= 48 {
+		if n != 0 || !errors.Is(err, unix.ENOBUFS) {
+			break
+		}
+		if attempt == 0 {
+			until = time.Now().Add(250 * time.Millisecond)
+		} else if !time.Now().Before(until) {
 			break
 		}
 		if attempt < 8 {

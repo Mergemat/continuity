@@ -16,6 +16,10 @@ func (p *udpPool) choose(ctx context.Context, primary, other string) (*udpTransp
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
+	if other == "" {
+		path, err := p.acquire(ctx, primary)
+		return path, primary, err
+	}
 	first, err := p.begin(primary)
 	if err != nil {
 		return nil, "", err
@@ -69,7 +73,7 @@ func (p *udpPool) race(ctx context.Context, first *udpTransport, primary, other 
 // Both opening and recovery send at most two serial CONNECT requests.
 // Opening retries share an ID. Resume retries advance the epoch even
 // when the preceding response is lost. Rejections are always final.
-func (p *udpPool) openDual(parent context.Context, c ClientConfig, previous *udpLink, stats *udpStats) (*udpLink, error) {
+func (p *udpPool) openSession(parent context.Context, c ClientConfig, previous *udpLink, stats *udpStats) (*udpLink, error) {
 	ctx, cancel := context.WithTimeout(parent, 6*time.Second)
 	defer cancel()
 	primary, other := c.Remote, c.AlternateRemote
@@ -78,7 +82,7 @@ func (p *udpPool) openDual(parent context.Context, c ClientConfig, previous *udp
 	var opening [2]string
 	if previous == nil {
 		p.mu.Lock()
-		if p.preferred == other {
+		if other != "" && (p.preferred == other || p.preferred == "" && !p.warm(primary) && p.warm(other)) {
 			primary, other = other, primary
 		}
 		p.mu.Unlock()
@@ -87,7 +91,7 @@ func (p *udpPool) openDual(parent context.Context, c ClientConfig, previous *udp
 		id := hex.EncodeToString(nonce[:])
 		opening = [2]string{id + ".0", id + ".1"}
 	} else {
-		if previous.remote == primary {
+		if other != "" && previous.remote == primary {
 			primary, other = other, primary
 		}
 		handle, epoch = previous.handle, previous.epoch+1
@@ -96,7 +100,10 @@ func (p *udpPool) openDual(parent context.Context, c ClientConfig, previous *udp
 	// Retain the recovery window for a short outage affecting both IP
 	// families. No CONNECT has been sent if both handshakes timed out.
 	if previous != nil && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-		path, remote, err = p.choose(ctx, other, primary)
+		if other != "" {
+			primary, other = other, primary
+		}
+		path, remote, err = p.choose(ctx, primary, other)
 	}
 	if err != nil {
 		return nil, err
@@ -110,10 +117,11 @@ func (p *udpPool) openDual(parent context.Context, c ClientConfig, previous *udp
 	p.retire(remote, path)
 	if previous == nil {
 		stats.openRetry = true
+		stats.retryCause = udpFailure(err)
 	} else {
 		epoch++
 	}
-	if remote == other {
+	if other == "" || remote == other {
 		other = primary
 	}
 	retry, end := context.WithTimeout(ctx, 3*time.Second)

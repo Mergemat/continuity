@@ -1,0 +1,272 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"net/netip"
+	"os"
+	"os/exec"
+	"slices"
+	"testing"
+	"time"
+
+	"continuity.local/continuity/internal/relay"
+	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+)
+
+// TestLabRoute only runs when explicitly pointed at a private packet-lab
+// fixture. The real packet core owns an isolated datagram socket pair.
+func TestLabRoute(t *testing.T) {
+	file := os.Getenv("CONTINUITY_PACKET_LAB")
+	if file == "" {
+		t.Skip("requires a dedicated packet-lab fixture")
+	}
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg relay.NativeConfig
+	if json.Unmarshal(raw, &cfg) != nil || !cfg.Extended || !cfg.UDP || cfg.Interface == "" {
+		t.Fatal("invalid packet lab profile")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 80*time.Second)
+	defer cancel()
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fd := range fds {
+		unix.CloseOnExec(fd)
+		if err = unix.SetNonblock(fd, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wire := &device{file: os.NewFile(uintptr(fds[0]), "fixture")}
+	defer wire.Close()
+	child := os.NewFile(uintptr(fds[1]), "lab-core")
+	defer child.Close()
+	binaryPath := os.Getenv("CONTINUITY_CORE_BINARY")
+	if binaryPath == "" {
+		t.Fatal("missing core executable")
+	}
+	cmd := exec.CommandContext(ctx, binaryPath, "--managed")
+	cmd.ExtraFiles = []*os.File{child}
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Wait for the final TCP summary before stopping the managed child.
+	// The application sees EOF before the protocol finishes cleanup.
+	cfg.Stats = true
+	logs := &routeLogs{finished: make(chan bool, 3)}
+	cmd.Stderr = logs
+	start := time.Now()
+	if err = cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	child.Close()
+	defer func() {
+		in.Close()
+		if err := cmd.Wait(); err != nil {
+			t.Error("core exit", err)
+		}
+		s := bufio.NewScanner(&logs.Buffer)
+		for s.Scan() {
+			if json.Valid(s.Bytes()) {
+				t.Logf("core %s", s.Text())
+			}
+		}
+	}()
+	if err = json.NewEncoder(in).Encode(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if ready, _ := bufio.NewReader(out).ReadString('\n'); ready != "continuity-ready-v1\n" {
+		t.Fatal("no authenticated packet grant")
+	}
+	t.Logf("ready_ms=%d", time.Since(start).Milliseconds())
+	apps := appStack(t, ctx, wire)
+	t.Run("datagrams", func(t *testing.T) { routeUDP(t, apps) })
+	want := 1
+	t.Run("probe", func(t *testing.T) { routeTCP(t, ctx, apps, 0, 8192) })
+	if os.Getenv("CONTINUITY_LAB_TRANSFER") == "1" {
+		t.Run("down", func(t *testing.T) { routeTCP(t, ctx, apps, 0, 2<<20) })
+		t.Run("up", func(t *testing.T) { routeTCP(t, ctx, apps, 512<<10, 0) })
+		want += 2
+	}
+	if t.Failed() {
+		return
+	}
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for range want {
+		select {
+		case ok := <-logs.finished:
+			if !ok {
+				t.Error("verified payload but TCP session did not close cleanly")
+			}
+		case <-deadline.C:
+			t.Fatal("missing final TCP session summary")
+		}
+	}
+}
+
+// os/exec serializes writes and joins the writer before Wait returns.
+type routeLogs struct {
+	Buffer   bytes.Buffer
+	pending  []byte
+	finished chan bool
+}
+
+func (l *routeLogs) Write(b []byte) (int, error) {
+	l.Buffer.Write(b)
+	l.pending = append(l.pending, b...)
+	for {
+		i := bytes.IndexByte(l.pending, '\n')
+		if i < 0 {
+			break
+		}
+		var v struct {
+			OK *bool `json:"ok"`
+		}
+		if json.Unmarshal(l.pending[:i], &v) == nil && v.OK != nil {
+			select {
+			case l.finished <- *v.OK:
+			default:
+			}
+		}
+		l.pending = l.pending[i+1:]
+	}
+	return len(b), nil
+}
+
+func routeTCP(t *testing.T, ctx context.Context, apps *stack.Stack, up, down int) {
+	t.Helper()
+	payload := make([]byte, 40+up)
+	rand.Read(payload)
+	binary.BigEndian.PutUint32(payload[32:], uint32(up))
+	binary.BigEndian.PutUint32(payload[36:], uint32(down))
+	sum := sha256.Sum256(payload[40:])
+	start := time.Now()
+	dst := tcpip.FullAddress{Addr: netip.MustParseAddr("1.1.1.1"), Port: 8443, NIC: 1}
+	conn, err := gonet.DialContextTCP(ctx, apps, dst, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(start.Add(20 * time.Second))
+	if _, err = io.Copy(conn, bytes.NewReader(payload)); err != nil {
+		t.Fatal(err)
+	}
+	if err = conn.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	var ack [64]byte
+	if _, err = io.ReadFull(conn, ack[:]); err != nil {
+		t.Fatal("challenge", err)
+	}
+	if !bytes.Equal(payload[:32], ack[:32]) || !bytes.Equal(ack[32:], sum[:]) {
+		t.Fatal("wrong challenge or upload digest")
+	}
+	first := time.Since(start)
+	h := sha256.New()
+	n, err := io.CopyN(h, conn, int64(down))
+	if err != nil {
+		t.Fatal("download", n, err)
+	}
+	if _, err = io.ReadFull(conn, ack[:32]); err != nil || !bytes.Equal(h.Sum(nil), ack[:32]) {
+		t.Fatal("download digest", err)
+	}
+	elapsed := time.Since(start)
+	if n, err := conn.Read(ack[:1]); err != io.EOF || n != 0 {
+		t.Fatal("missing EOF", err)
+	}
+	t.Logf("verified up=%d down=%d ack_ms=%d total_ms=%d goodput_mbps=%.3f", up, down, first.Milliseconds(), elapsed.Milliseconds(), float64(up+down)*8/elapsed.Seconds()/1e6)
+}
+
+func routeUDP(t *testing.T, apps *stack.Stack) {
+	t.Helper()
+	dst := tcpip.FullAddress{Addr: netip.MustParseAddr("1.1.1.1"), Port: 3478, NIC: 1}
+	c, err := gonet.DialUDP(apps, nil, &dst, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	const count = 45
+	var payload [count][]byte
+	for i := range count {
+		payload[i] = make([]byte, []int{32, 1200, 1350}[i%3])
+		rand.Read(payload[i])
+		payload[i][0] = byte(i)
+	}
+	start := time.Now()
+	c.SetDeadline(start.Add(6500 * time.Millisecond))
+	var sent [count]time.Time
+	var received [count]time.Time
+	done := make(chan bool, 1)
+	go func() {
+		var buf [1600]byte
+		for n := 0; n < count; {
+			size, e := c.Read(buf[:])
+			if e != nil {
+				break
+			}
+			i := int(buf[0])
+			if size == 0 || i >= count || !bytes.Equal(payload[i], buf[:size]) {
+				done <- false
+				return
+			}
+			if received[i].IsZero() {
+				received[i] = time.Now()
+				n++
+			}
+		}
+		done <- true
+	}()
+	for i, b := range payload {
+		sent[i] = time.Now()
+		if _, err = c.Write(b); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(75 * time.Millisecond)
+	}
+	if !<-done {
+		t.Fatal("wrong echo")
+	}
+	var times []int64
+	var sizes [3]int
+	first := int64(-1)
+	cold := int64(-1)
+	for i, r := range received {
+		if r.IsZero() {
+			continue
+		}
+		delay := r.Sub(sent[i]).Milliseconds()
+		if cold < 0 || r.Sub(start).Milliseconds() < cold {
+			cold = r.Sub(start).Milliseconds()
+		}
+		if first < 0 {
+			first = delay
+		}
+		times = append(times, delay)
+		sizes[i%3]++
+	}
+	if len(times) == 0 {
+		t.Fatal("no UDP replies")
+	}
+	slices.Sort(times)
+	t.Logf("echo=%d/%d by_size=%v first_echo_ms=%d first_rtt_ms=%d median_ms=%d p95_ms=%d", len(times), count, sizes, cold, first, times[len(times)/2], times[(95*len(times)-1)/100])
+}

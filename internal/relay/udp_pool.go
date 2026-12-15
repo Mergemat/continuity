@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"crypto/tls"
+	"net/http"
 	"net/netip"
 	"sync"
 	"time"
@@ -74,6 +75,36 @@ func dialUDPPath(ctx context.Context, cfg *tls.Config, remote, device string) (*
 		return nil, nil, err
 	}
 	return conn, h, nil
+}
+
+// RoundTrip is used only for HEAD /packet on internal, pinned gateway
+// paths. No CONNECT or destination quota is consumed. Cancellation by a
+// faster HTTP/2 response cancels the request, not the shared handshake.
+func (p *udpPool) RoundTrip(req *http.Request) (*http.Response, error) {
+	if p == nil || req.Method != http.MethodHead || req.URL.Scheme != "https" || req.URL.RequestURI() != "/packet" {
+		return nil, ErrDenied
+	}
+	remote := req.URL.Host
+	path, err := p.acquire(req.Context(), remote)
+	if err != nil {
+		return nil, err
+	}
+	return path.h3.RoundTrip(req)
+}
+
+// Called under mu. A completed handshake is an address hint, never a
+// replacement for the authenticated response and per-flow admission.
+func (p *udpPool) warm(remote string) bool {
+	path := p.paths[remote]
+	if path == nil {
+		return false
+	}
+	select {
+	case <-path.ready:
+		return path.err == nil && path.conn.Context().Err() == nil
+	default:
+		return false
+	}
 }
 
 // A dial is tied to the owner, not the first waiting flow. The ready
