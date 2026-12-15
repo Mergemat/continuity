@@ -28,7 +28,7 @@ func (d Device) policy() (Policy, error) {
 		return Policy{}, errors.New("choose one of upstream or web, with limit 1..64")
 	}
 	if d.Web {
-		p := Policy{Dial: webDial, Limit: d.Limit}
+		p := Policy{Web: true, Dial: webDial, Limit: d.Limit}
 		if d.UDP {
 			p.DialUDP = dialPublicUDP
 		}

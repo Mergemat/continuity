@@ -67,3 +67,36 @@ func TestGatewayAdmission(t *testing.T) {
 		t.Fatal("bad admission after expiry")
 	}
 }
+
+func TestPacketCapability(t *testing.T) {
+	for _, tc := range []struct {
+		web, allowUDP, askUDP, known bool
+		want                         int
+	}{
+		{true, true, true, true, 204}, {true, false, false, true, 204},
+		{true, false, true, true, 403}, {false, false, false, true, 403}, {true, true, false, false, 403},
+	} {
+		cert := &x509.Certificate{Raw: []byte("device")}
+		p := Policy{Web: tc.web, Limit: 1}
+		if tc.allowUDP {
+			p.DialUDP = dialPublicUDP
+		}
+		policies := map[identity.Pin]Policy{}
+		if tc.known {
+			policies[sha256.Sum256(cert.Raw)] = p
+		}
+		g := NewGateway(t.Context(), policies)
+		r := httptest.NewRequest("HEAD", "https://localhost/packet", nil)
+		r.ProtoMajor = 2
+		r.TLS = &tls.ConnectionState{Version: tls.VersionTLS13, VerifiedChains: [][]*x509.Certificate{{cert}}, PeerCertificates: []*x509.Certificate{cert}}
+		if tc.askUDP {
+			r.Header.Set("Continuity-UDP", "1")
+		}
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, r)
+		g.Close()
+		if w.Code != tc.want || (w.Header().Get("Continuity-Packet") == "1") != (tc.want == 204) || len(g.active) != 0 || len(g.udp) != 0 {
+			t.Errorf("bad admission %+v, got %d", tc, w.Code)
+		}
+	}
+}

@@ -18,6 +18,7 @@ import (
 
 type Dial func(context.Context, string) (exchange.Endpoint, error)
 type Policy struct {
+	Web     bool
 	DialUDP udpDial
 	Dial    Dial
 	Limit   int
@@ -122,6 +123,15 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	policy, ok := g.policies[device]
 	if !ok {
 		w.WriteHeader(403)
+		return
+	}
+	if r.Method == http.MethodHead && r.URL.Path == "/packet" {
+		if !policy.Web || r.Header.Get("Continuity-UDP") != "" && policy.DialUDP == nil {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Continuity-Packet", "1")
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if r.Method == http.MethodConnect {

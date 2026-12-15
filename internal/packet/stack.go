@@ -111,6 +111,11 @@ func (f *flows) udp(r *udp.ForwarderRequest) bool {
 
 // Serve owns the device. There is no fallback to the host network.
 func Serve(parent context.Context, dev Device, h Handler, limit int) error {
+	return ServeReady(parent, dev, h, limit, nil)
+}
+
+// ServeReady signals the supervisor only after both packet pumps are installed.
+func ServeReady(parent context.Context, dev Device, h Handler, limit int, ready func()) error {
 	closeDevice := sync.OnceFunc(func() { dev.Close() })
 	defer closeDevice()
 	if limit < 1 || limit > 64 || h == nil {
@@ -142,6 +147,9 @@ func Serve(parent context.Context, dev Device, h Handler, limit int) error {
 	done := make(chan error, 2)
 	go func() { done <- ingress(ctx, dev, nic) }()
 	go func() { done <- egress(ctx, dev, nic) }()
+	if ready != nil {
+		ready()
+	}
 	err := <-done
 	f.mu.Lock()
 	f.closed = true

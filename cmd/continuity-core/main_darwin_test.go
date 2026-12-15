@@ -93,7 +93,7 @@ func TestPacketProcess(t *testing.T) {
 	}()
 	allowed := map[string]bool{"1.1.1.1:443": true, "[2606:4700:4700::1111]:443": true}
 	var dials atomic.Int64
-	policy := relay.Policy{Limit: 12, Dial: func(ctx context.Context, dst string) (exchange.Endpoint, error) {
+	policy := relay.Policy{Web: true, Limit: 12, Dial: func(ctx context.Context, dst string) (exchange.Endpoint, error) {
 		if !allowed[dst] {
 			return nil, relay.ErrDenied
 		}

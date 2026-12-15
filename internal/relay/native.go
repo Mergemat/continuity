@@ -19,14 +19,16 @@ import (
 // listener, user-supplied executable or direct-dial fallback.
 type NativeConfig struct {
 	ClientConfig
-	DNSHTTPSIP string `json:"dns_https_ip,omitempty"`
+	DNSLinkLocal bool   `json:"dns_link_local,omitempty"`
+	DNSHTTPSIP   string `json:"dns_https_ip,omitempty"`
 }
 
 type Native struct {
-	dns    *resolver
-	config ClientConfig
-	tls    *tls.Config
-	pool   *link.Pool
+	dns     *resolver
+	linkDNS bool
+	config  ClientConfig
+	tls     *tls.Config
+	pool    *link.Pool
 }
 
 func NewNative(ctx context.Context, config NativeConfig) (*Native, error) {
@@ -46,7 +48,7 @@ func NewNative(ctx context.Context, config NativeConfig) (*Native, error) {
 	if err != nil {
 		return nil, err
 	}
-	n := &Native{config: c, tls: cfg, pool: pool}
+	n := &Native{linkDNS: config.DNSLinkLocal, config: c, tls: cfg, pool: pool}
 	if err := n.setupDNS(ctx, config.DNSHTTPSIP); err != nil {
 		pool.Close()
 		return nil, err
@@ -61,7 +63,7 @@ func (n *Native) Close() {
 }
 
 func (n *Native) Allow(dst netip.AddrPort, udp bool) bool {
-	if n.dns != nil && (dst == dns4 || dst == dns6) {
+	if n.dns != nil && (dst == dns4 || dst == dns6 || n.linkDNS && dst == linkDNS4) {
 		return true
 	}
 	if !dst.IsValid() || !public(dst.Addr()) || dst.Addr().Is4In6() {
@@ -169,3 +171,5 @@ func (n *Native) UDP(parent context.Context, conn net.Conn, dst netip.AddrPort) 
 	conn.Close()
 	readers.Wait()
 }
+
+func (n *Native) Check(ctx context.Context) error { return n.pool.CheckPacket(ctx, n.config.UDP) }

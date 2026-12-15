@@ -81,3 +81,30 @@ The DNS test uses an isolated TLS trust root and a local resolver fixture.
 Neither test changes system routes, connects to a public target or measures
 an ISP link. Physical utun, sleep and wake, changing uplinks, and sustained
 real-world performance still require separate validation.
+
+## Supervised mode
+
+A supervisor can start `continuity-core --managed` with the same device on
+fd 3. Send one compact JSON configuration line on stdin (under 64 KiB)
+and leave the pipe open. Only use trusted local configuration. The optional
+`dns_link_local` flag also accepts DNS at `169.254.10.1` when a DoH resolver
+is configured. All three virtual addresses stay inside the core.
+
+The child starts the packet pumps and sends a mutually authenticated
+`HEAD /packet` over the configured transport paths. A gateway grants this
+check to a web-enabled device. A request with `Continuity-UDP: 1` also
+requires a UDP grant. Success is HTTP 204 with `Continuity-Packet: 1`.
+This check allocates no destination sockets or session slots.
+
+Wait for exactly `continuity-ready-v1` on stdout before installing routes.
+Send a line containing `check` after the route change and expect the same
+response. Only one command may be outstanding. Allow a timeout longer
+than five seconds. A successful check confirms that at least one bound
+path reached the gateway. It does not test the destination, DNS, the
+physical packet device or delivery of UDP. Use a separate end-to-end
+traffic check before accepting a route change.
+
+The supervisor restores routes and DNS on failure, timeout or child exit.
+On shutdown restore system state before closing stdin. EOF stops the
+child, including when its supervisor disappears. Older gateways without
+the packet capability cannot be used in supervised mode.

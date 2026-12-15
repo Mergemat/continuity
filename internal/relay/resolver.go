@@ -17,6 +17,7 @@ import (
 
 // These destinations only exist inside the packet interface. No local
 // socket is opened. DoH is bound to one public IP with a matching TLS SAN.
+var linkDNS4 = netip.MustParseAddrPort("169.254.10.1:53")
 var dns4 = netip.MustParseAddrPort("192.0.2.53:53")
 var dns6 = netip.MustParseAddrPort("[2001:db8::53]:53")
 
