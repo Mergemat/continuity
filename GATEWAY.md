@@ -124,6 +124,61 @@ may share upstream routing. This does not protect against server restart
 or simultaneous loss of all paths. See the
 [dual-address test](EXCHANGE.md#dual-address-test) for verification.
 
+## Local TLS bridge on macOS
+
+A separate desktop VPN client can use this process as a local SOCKS5
+service. The desktop client owns its system tunnel. Continuity carries
+selected TCP and UDP traffic between the loopback listener and gateway.
+The same destination restrictions apply. Applications requiring arbitrary
+ports, including plain DNS on port 53, need a different policy.
+An HTTPS resolver on port 443 fits the web policy.
+
+Use a web device and a separate local certificate. From the directory
+with the configuration, generate the local key once.
+
+```sh
+./dist/continuity keygen -id .local/demo/listener
+```
+
+Add these fields to the existing client JSON, keeping its gateway
+addresses, device identity, server certificate and loopback listener.
+
+```json
+{
+  "socks": true,
+  "udp": true,
+  "interface": "en0",
+  "local_identity": ".local/demo/listener"
+}
+```
+
+Replace `en0` with the actual physical uplink. Set `udp` only if the
+gateway grants it. The optional `interface` setting binds outgoing TCP
+and UDP sockets, including replacement links, on macOS. An invalid
+interface or unsupported platform fails closed. When the uplink changes,
+stop using this node and restart the client with the correct interface.
+An unbound remote connection may loop into a system tunnel.
+
+```sh
+./dist/continuity local-link .local/demo/client.json
+./dist/continuity connect .local/demo/client.json
+```
+
+The first command prints a `localsocks://` URI with a loopback address,
+port and SHA-256 pin of the local leaf. It requires a named interface.
+The second runs the service in the foreground. Import the URI manually
+into a compatible desktop client with pinned TLS support. Keep the process
+running while using that node. Refresh the local key and pin before the
+seven-day test certificate expires. Never share private keys.
+
+With `local_identity` set, the listener requires TLS 1.3 for SOCKS
+negotiation and TCP payloads. UDP payloads still use ordinary loopback
+SOCKS datagrams. TLS authenticates the listener to its caller. Other
+local processes can also connect. This mode is for a trusted Mac.
+The gateway still requires the device's separate mutual TLS identity.
+Without `local_identity`, the local SOCKS listener retains its original
+plaintext behavior.
+
 ## Optional UDP
 
 Set `"udp": true` in both the server's web device entry and the

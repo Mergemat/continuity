@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/netip"
 	"time"
+
+	"continuity.local/continuity/internal/link"
 )
 
 type dialOptions struct {
@@ -29,7 +31,7 @@ func (opt dialOptions) connect(ctx context.Context, addr string) (net.Conn, stri
 	}
 	d := new(net.Dialer)
 	if opt.device != "" {
-		if err := bindDevice(d, opt.device); err != nil {
+		if err := link.BindDevice(d, opt.device); err != nil {
 			return nil, "", err
 		}
 	}

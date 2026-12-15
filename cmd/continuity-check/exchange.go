@@ -32,7 +32,7 @@ func serveListeners(ctx context.Context, creds *tls.Config, b link.Bindings) err
 func checkExchange(ctx context.Context, creds *tls.Config, udp, tcp string, opts dialOptions, timeout time.Duration, n int, cut bool) error {
 	d := new(net.Dialer)
 	if opts.device != "" {
-		if err := bindDevice(d, opts.device); err != nil {
+		if err := link.BindDevice(d, opts.device); err != nil {
 			return err
 		}
 	}

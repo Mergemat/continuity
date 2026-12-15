@@ -57,9 +57,11 @@ func (l *udpLab) epoch() uint64 {
 	return u.epoch
 }
 
-func TestUDPSwitch(t *testing.T) {
+func TestUDPSwitch(t *testing.T) { testUDPSwitch(t, "") }
+
+func testUDPSwitch(t *testing.T, device string) {
 	target := localUDP(t)
-	l := setupUDP(t, target.LocalAddr().(*net.UDPAddr), "v6")
+	l := setupUDP(t, target.LocalAddr().(*net.UDPAddr), "v6", func(c *ClientConfig) { c.Interface = device })
 	control, relay := l.associate(t, 0)
 	c := localUDP(t)
 	var src netip.AddrPort
@@ -142,7 +144,7 @@ func TestUDPResumeAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	start, err := openUDP(t.Context(), owner, l.client.Remote, "new", 0)
+	start, err := openUDP(t.Context(), owner, l.client.Remote, "new", 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +153,7 @@ func TestUDPResumeAuthorization(t *testing.T) {
 	if !validHandle(id) {
 		t.Fatal("no handle")
 	}
-	if link, err := openUDP(t.Context(), other, l.client.AlternateRemote, id, 1); !errors.Is(err, ErrDenied) {
+	if link, err := openUDP(t.Context(), other, l.client.AlternateRemote, id, 1, ""); !errors.Is(err, ErrDenied) {
 		if link != nil {
 			link.conn.CloseWithError(0, "")
 		}
@@ -164,13 +166,13 @@ func TestUDPResumeAuthorization(t *testing.T) {
 	u.mu.Lock()
 	old := u.active
 	u.mu.Unlock()
-	next, err := openUDP(t.Context(), owner, l.client.AlternateRemote, id, 2)
+	next, err := openUDP(t.Context(), owner, l.client.AlternateRemote, id, 2, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer next.conn.CloseWithError(0, "")
 	for _, epoch := range []uint64{1, 2} {
-		if link, err := openUDP(t.Context(), owner, l.client.Remote, id, epoch); !errors.Is(err, ErrDenied) {
+		if link, err := openUDP(t.Context(), owner, l.client.Remote, id, epoch, ""); !errors.Is(err, ErrDenied) {
 			if link != nil {
 				link.conn.CloseWithError(0, "")
 			}
@@ -212,7 +214,7 @@ func TestUDPResumeAuthorization(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("orphan not retired")
 	}
-	if link, err := openUDP(t.Context(), owner, l.client.Remote, id, 3); !errors.Is(err, ErrDenied) {
+	if link, err := openUDP(t.Context(), owner, l.client.Remote, id, 3, ""); !errors.Is(err, ErrDenied) {
 		if link != nil {
 			link.conn.CloseWithError(0, "")
 		}

@@ -43,7 +43,7 @@ func load(file string, dst any) error {
 }
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: continuity keygen -id PREFIX [-ips IP,IP] | serve SERVER.json | connect CLIENT.json")
+		return errors.New("usage: continuity keygen -id PREFIX [-ips IP,IP] | serve SERVER.json | connect CLIENT.json | local-link CLIENT.json")
 	}
 	if args[0] == "keygen" {
 		flags := flag.NewFlagSet("keygen", flag.ContinueOnError)
@@ -67,10 +67,18 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		return relay.Serve(ctx, cfg)
-	case "connect":
+	case "connect", "local-link":
 		var cfg relay.ClientConfig
 		if err := load(args[1], &cfg); err != nil {
 			return err
+		}
+		if args[0] == "local-link" {
+			uri, err := relay.LocalLink(cfg)
+			if err != nil {
+				return err
+			}
+			fmt.Println(uri)
+			return nil
 		}
 		return relay.Connect(ctx, cfg)
 	default:

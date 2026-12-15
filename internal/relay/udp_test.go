@@ -230,7 +230,7 @@ func TestUDPAssociation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if link, err := openUDP(t.Context(), cfg, l.client.Remote, "", 0); err == nil {
+		if link, err := openUDP(t.Context(), cfg, l.client.Remote, "", 0, ""); err == nil {
 			link.conn.CloseWithError(0, "")
 			t.Fatal("policy bypass", name)
 		}

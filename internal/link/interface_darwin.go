@@ -1,11 +1,11 @@
-package main
+package link
 
 import (
 	"net"
 	"syscall"
 )
 
-func bindDevice(d *net.Dialer, name string) error {
+func BindDevice(d *net.Dialer, name string) error {
 	dev, err := net.InterfaceByName(name)
 	if err != nil {
 		return err

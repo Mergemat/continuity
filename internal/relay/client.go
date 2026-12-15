@@ -16,6 +16,8 @@ import (
 )
 
 type ClientConfig struct {
+	Interface         string `json:"interface,omitempty"`
+	LocalIdentity     string `json:"local_identity,omitempty"`
 	AlternateRemote   string `json:"alternate_remote,omitempty"`
 	BlocksOnly        bool   `json:"blocks_only,omitempty"`
 	Identity          string `json:"identity"`
@@ -55,33 +57,50 @@ func connect(ctx context.Context, config ClientConfig, l *net.TCPListener) error
 	if err != nil {
 		return err
 	}
-	pool, err := link.NewPool(ctx, cfg, new(net.Dialer), config.Remote, config.Remote, config.AlternateRemote)
+	var localTLS *tls.Config
+	if config.LocalIdentity != "" {
+		localTLS, err = localServer(config, l.Addr().(*net.TCPAddr).AddrPort(), cfg)
+		if err != nil {
+			return err
+		}
+	}
+	d := new(net.Dialer)
+	if config.Interface != "" {
+		if err = link.BindDevice(d, config.Interface); err != nil {
+			return err
+		}
+	}
+	pool, err := link.NewPool(ctx, cfg, d, config.Remote, config.Remote, config.AlternateRemote)
 	if err != nil {
 		return err
 	}
 	defer pool.Close()
-	return acceptClients(ctx, l, pool, config, cfg)
+	return acceptClients(ctx, l, pool, config, cfg, localTLS)
 }
 
-type idleTCP struct{ *net.TCPConn }
+type localConn interface {
+	net.Conn
+	CloseWrite() error
+}
+type idleTCP struct{ localConn }
 
 func (c idleTCP) Read(b []byte) (int, error) {
 	c.SetReadDeadline(time.Now().Add(4 * time.Minute))
-	return c.TCPConn.Read(b)
+	return c.localConn.Read(b)
 }
 func (c idleTCP) Write(b []byte) (int, error) {
 	c.SetDeadline(time.Now().Add(4 * time.Minute))
-	return c.TCPConn.Write(b)
+	return c.localConn.Write(b)
 }
 
-func acceptClients(parent context.Context, l *net.TCPListener, pool *link.Pool, config ClientConfig, cfg *tls.Config) error {
+func acceptClients(parent context.Context, l *net.TCPListener, pool *link.Pool, config ClientConfig, cfg, localTLS *tls.Config) error {
 	ctx, cancel := context.WithCancel(parent)
 	var clients sync.WaitGroup
 	stop := context.AfterFunc(ctx, func() { l.Close() })
 	defer func() { cancel(); stop(); clients.Wait() }()
 	slots := make(chan struct{}, config.Limit)
 	for {
-		local, err := l.AcceptTCP()
+		raw, err := l.AcceptTCP()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -91,14 +110,24 @@ func acceptClients(parent context.Context, l *net.TCPListener, pool *link.Pool, 
 		select {
 		case slots <- struct{}{}:
 		default:
-			local.Close()
+			raw.Close()
 			continue
 		}
 		clients.Go(func() {
 			defer func() { <-slots }()
-			closeOnStop := context.AfterFunc(ctx, func() { local.Close() })
+			closeOnStop := context.AfterFunc(ctx, func() { raw.Close() })
 			defer closeOnStop()
-			defer local.Close()
+			defer raw.Close()
+			var local localConn = raw
+			if localTLS != nil {
+				raw.SetDeadline(time.Now().Add(5 * time.Second))
+				secured := tls.Server(raw, localTLS)
+				if secured.HandshakeContext(ctx) != nil {
+					return
+				}
+				defer secured.Close()
+				local = secured
+			}
 			var target string
 			var reply func(error) error
 			if config.SOCKS {

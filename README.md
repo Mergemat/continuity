@@ -10,7 +10,9 @@ account or network. The HTTP/3 adapter uses quic-go. The
 [gateway and client](GATEWAY.md) carry concurrent TCP sessions for
 individually authorized devices. Optional [UDP on port 443](GATEWAY.md#optional-udp)
 can [switch between IPv4 and IPv6](GATEWAY.md#udp-recovery) while
-retaining the gateway's destination sockets. The separate
+retaining the gateway's destination sockets. The optional
+[macOS local bridge](GATEWAY.md#local-tls-bridge-on-macos) exposes
+a pinned TLS endpoint to desktop clients. The separate
 `continuity-check` command provides a single-use echo test for measurements.
 Neither program installs a service or changes system routes.
 

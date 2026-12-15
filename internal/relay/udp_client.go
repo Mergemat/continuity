@@ -31,7 +31,7 @@ func (l *udpLink) fail() {
 	default:
 	}
 }
-func openUDP(parent context.Context, cfg *tls.Config, remote, handle string, epoch uint64) (*udpLink, error) {
+func openUDP(parent context.Context, cfg *tls.Config, remote, handle string, epoch uint64, device string) (*udpLink, error) {
 	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
 	addr, err := netip.ParseAddrPort(remote)
@@ -41,7 +41,7 @@ func openUDP(parent context.Context, cfg *tls.Config, remote, handle string, epo
 	tlsConfig := cfg.Clone()
 	tlsConfig.ServerName = addr.Addr().Unmap().String()
 	tlsConfig.NextProtos = []string{http3.NextProtoH3}
-	conn, err := quic.DialAddr(ctx, remote, tlsConfig, &quic.Config{EnableDatagrams: true, MaxIdleTimeout: udpIdle})
+	conn, err := dialUDPLink(ctx, addr, tlsConfig, device)
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +108,7 @@ type udpClient struct {
 	sent, received, dropped atomic.Uint64
 }
 
-func associate(parent context.Context, control *net.TCPConn, expected netip.AddrPort, cfg *tls.Config, config ClientConfig) {
+func associate(parent context.Context, control net.Conn, expected netip.AddrPort, cfg *tls.Config, config ClientConfig) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	local, err := net.ListenUDP("udp", &net.UDPAddr{IP: control.LocalAddr().(*net.TCPAddr).IP})
@@ -135,10 +135,10 @@ func associate(parent context.Context, control *net.TCPConn, expected netip.Addr
 			})
 		}()
 	}
-	link, err := openUDP(ctx, cfg, config.Remote, handle, 0)
+	link, err := openUDP(ctx, cfg, config.Remote, handle, 0, config.Interface)
 	if err != nil && err != ErrDenied && config.AlternateRemote != "" && ctx.Err() == nil {
 		alternate = true
-		link, err = openUDP(ctx, cfg, config.AlternateRemote, handle, 0)
+		link, err = openUDP(ctx, cfg, config.AlternateRemote, handle, 0, config.Interface)
 	}
 	if err != nil {
 		socksReply(control, 5)
@@ -190,7 +190,7 @@ func associate(parent context.Context, control *net.TCPConn, expected netip.Addr
 			if alternate {
 				remote = config.AlternateRemote
 			}
-			link, err = openUDP(ctx, cfg, remote, handle, epoch)
+			link, err = openUDP(ctx, cfg, remote, handle, epoch, config.Interface)
 			if err == nil || err == ErrDenied || ctx.Err() != nil {
 				break
 			}

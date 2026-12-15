@@ -1,0 +1,96 @@
+package relay
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+
+	"continuity.local/continuity/internal/identity"
+	"continuity.local/continuity/internal/link"
+	"github.com/quic-go/quic-go"
+)
+
+// Local TLS is one-way: authenticate the loopback listener to a desktop
+// client. It uses a different key from the device's gateway credential.
+func localServer(c ClientConfig, addr netip.AddrPort, remote *tls.Config) (*tls.Config, error) {
+	if !c.SOCKS || c.LocalIdentity == "" || !addr.Addr().IsLoopback() || addr.Port() == 0 {
+		return nil, errors.New("local_identity requires a loopback SOCKS listener")
+	}
+	cert, err := tls.LoadX509KeyPair(c.LocalIdentity+".pem", c.LocalIdentity+".key")
+	if err != nil {
+		return nil, err
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return nil, err
+	}
+	peer, err := x509.ParseCertificate(remote.Certificates[0].Certificate[0])
+	if err != nil {
+		return nil, err
+	}
+	if bytes.Equal(leaf.RawSubjectPublicKeyInfo, peer.RawSubjectPublicKeyInfo) {
+		return nil, errors.New("use a separate local identity")
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	if _, err := leaf.Verify(x509.VerifyOptions{DNSName: addr.Addr().String(), Roots: roots}); err != nil {
+		return nil, err
+	}
+	return &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, SessionTicketsDisabled: true}, nil
+}
+
+// LocalLink contains only the local endpoint and its public certificate pin.
+func LocalLink(c ClientConfig) (string, error) {
+	addr, err := netip.ParseAddrPort(c.Listen)
+	if err != nil {
+		return "", err
+	}
+	if c.Interface == "" {
+		return "", errors.New("set interface before using a system tunnel")
+	}
+	if err := link.BindDevice(new(net.Dialer), c.Interface); err != nil {
+		return "", err
+	}
+	cfg, _, err := identity.Load(c.Identity, []string{c.ServerCertificate}, false)
+	if err != nil {
+		return "", err
+	}
+	local, err := localServer(c, addr, cfg)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("localsocks://%s?pcs=%x", addr, sha256.Sum256(local.Certificates[0].Certificate[0])), nil
+}
+
+func dialUDPLink(ctx context.Context, addr netip.AddrPort, cfg *tls.Config, device string) (*quic.Conn, error) {
+	opts := &quic.Config{EnableDatagrams: true, MaxIdleTimeout: udpIdle}
+	if device == "" {
+		return quic.DialAddr(ctx, addr.String(), cfg, opts)
+	}
+	d := new(net.Dialer)
+	if err := link.BindDevice(d, device); err != nil {
+		return nil, err
+	}
+	network, bind := "udp4", "0.0.0.0:0"
+	if addr.Addr().Unmap().Is6() {
+		network, bind = "udp6", "[::]:0"
+	}
+	lc := net.ListenConfig{Control: d.Control}
+	pc, err := lc.ListenPacket(ctx, network, bind)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := quic.Dial(ctx, pc, net.UDPAddrFromAddrPort(addr), cfg, opts)
+	if err != nil {
+		pc.Close()
+		return nil, err
+	}
+	context.AfterFunc(conn.Context(), func() { pc.Close() })
+	return conn, nil
+}
