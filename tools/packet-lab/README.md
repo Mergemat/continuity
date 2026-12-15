@@ -250,6 +250,20 @@ the surrounding relay and all unanswered probes. Results use nearest-rank
 percentiles in microseconds. The wire protocol and normal traffic are
 unchanged.
 
+For server-side measurements set `CONTINUITY_LAB_GATEWAY_STATS=1`
+on loopback, or pass `-udp-stats` to the temporary gateway. The
+[gateway timing log](../../GATEWAY.md#gateway-udp-timing-logs)
+counts both warmup and measured packets. On macOS the kernel receive
+age is unavailable. On Linux, check the number of timestamped samples
+before interpreting a zero age. Wait at least one full reporting interval
+after the run or capture the final flush when shutting down.
+
+To compare reply queue sizes on the gateway use `-reply-buffer-kib`
+with `0` (the untouched system default), `32`, `64`, `128` or `256`.
+This changes only the connected socket receiving synthetic replies.
+The kernel can cap or scale the requested size. Keep the client and
+other sockets fixed while comparing timing and delivery counts.
+
 The third command restricts ordered delivery to HTTP/2. For either a
 fast burst or a batch in `udp-stream`, `CONTINUITY_LAB_CARRIER=h2` or
 `h3` requires the corresponding report. A remote test also needs

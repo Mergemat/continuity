@@ -233,7 +233,8 @@ local program could win that race. Closing TCP releases the association.
   QUIC timeouts or other errors can end it earlier.
 * Each SOCKS association owns a private set of HTTP/3 connections.
   The native packet core shares connections across sessions for the
-  same device and uplink. UDP requires HTTP/3 throughout.
+  same device and uplink. Datagram modes require HTTP/3. Native
+  ordered delivery also supports an HTTP/2 transport.
 * With `"stats": true`, UDP summaries include `established`, `setupMs`,
   `initialAlternate`, `openRetry`, `alternate`, `durationMs`, `sent`,
   `received`, `localDrops`, `resumable`, `resumes` and `stalls`.
@@ -252,6 +253,41 @@ UDP summaries also count successfully submitted split packets
 left without a match (`unpairedFragments`). These include any repair
 frames. Duplicate halves, expiry and shutdown can leave unmatched
 fragments. These counters alone cannot determine path loss.
+
+### Gateway UDP timing logs
+
+Add `"udp_stats": true` to the **server** JSON to emit a JSON line on
+standard error for each active five-second interval and at shutdown.
+By default the gateway neither enables socket timestamps nor starts a
+logger. All devices on this process share one set of counters. Lines
+include a UTC window end (`timestamp`) and actual elapsed `intervalMs`.
+There are no addresses, device IDs, payloads, credentials or raw errors.
+Keep the server's standard error private and apply the retention policy
+of its service manager. An output error can lose a window.
+
+| Fields | Meaning |
+| --- | --- |
+| `forwards`, `forwardErrors` | Writes to a connected destination socket, including any failed writes |
+| `received`, `agedSamples` | Replies read from destination sockets and the subset with valid receive timestamps |
+| `maxQueueAgeMs`, `queueAgeAtLeast100Ms`, `queueAgeAtLeast1s` | Time from the local kernel software receive timestamp to the return of the socket read |
+| `submissions`, `submitErrors` | Original reply submissions to the client transport, including failures |
+| `maxSubmitWaitMs`, `submitWaitAtLeast100Ms`, `submitWaitAtLeast1s` | Elapsed time in reply submission, including contention and transport backpressure |
+| `handovers` | Accepted resumes of an existing association |
+
+Queue age is available on Linux sockets supporting `SO_TIMESTAMPNS`.
+A zero maximum with zero samples means unavailable. The measurement
+includes kernel processing and scheduling. A wall-clock adjustment can
+skew it, and a cold socket can understate the first delays. Compare
+warmed samples. Counter thresholds are cumulative. Values are assigned
+to the window in which the corresponding operation **finishes**. A send
+still blocked at the cutoff has no elapsed sample yet.
+
+One read can be discarded or submitted later. A successful submission
+can also spend more time in transport queues or be lost in transit.
+Retransmission traffic does not add new original submissions. The
+counters do not measure delivery at the remote application. See
+[packet lab](tools/packet-lab/README.md#longer-udp-batches) for an
+end-to-end check using synthetic receipts.
 
 ### UDP startup
 

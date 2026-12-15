@@ -28,3 +28,25 @@ func TestConfiguration(t *testing.T) {
 		t.Fatal("missing listen address")
 	}
 }
+
+func TestServerUDPStatsOptIn(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "server.json")
+	for _, tc := range []struct {
+		input        string
+		enabled, bad bool
+	}{
+		{`{}`, false, false},
+		{`{"udp_stats":false}`, false, false},
+		{`{"udp_stats":true}`, true, false},
+		{`{"udp_stats":"true"}`, false, true},
+		{`{"udp_stats":1}`, false, true},
+	} {
+		if err := os.WriteFile(file, []byte(tc.input), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var cfg relay.ServerConfig
+		if err := load(file, &cfg); (err != nil) != tc.bad || cfg.UDPStats != tc.enabled {
+			t.Errorf("parse %q got enabled=%t err=%v", tc.input, cfg.UDPStats, err)
+		}
+	}
+}

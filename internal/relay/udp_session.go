@@ -86,7 +86,8 @@ const (
 // Each HTTP request has its own attachment, including opening retries.
 type udpPeer struct {
 	*net.UDPConn
-	sending atomic.Pointer[udpAttachment]
+	sending     atomic.Pointer[udpAttachment]
+	timestamped bool
 }
 
 // The gateway owns the destination sockets independently of the request.
@@ -95,6 +96,7 @@ type udpSession struct {
 	ctx           context.Context
 	cancel        context.CancelFunc
 	dial          udpDial
+	stats         *GatewayUDPStats
 	mu            sync.Mutex
 	active        *udpAttachment
 	opening       string // immutable under gateway lookup
@@ -159,7 +161,7 @@ func (g *Gateway) bindUDP(device identity.Pin, p Policy, h http.Header, a *udpAt
 	rand.Read(raw[:])
 	k := key{device, hex.EncodeToString(raw[:])}
 	ctx, cancel := context.WithCancel(g.ctx)
-	u := &udpSession{opening: opening, retried: retry, ctx: ctx, cancel: cancel, dial: p.DialUDP, active: a, resumable: id == "new", peers: make(map[netip.AddrPort]*udpPeer)}
+	u := &udpSession{opening: opening, retried: retry, ctx: ctx, cancel: cancel, dial: p.DialUDP, stats: p.UDPStats, active: a, resumable: id == "new", peers: make(map[netip.AddrPort]*udpPeer)}
 	u.trackRetry(a)
 	u.idle = time.AfterFunc(udpIdle, cancel)
 	g.udp[k] = u
@@ -243,6 +245,9 @@ func (u *udpSession) replace(id string, epoch uint64, a *udpAttachment) (*udpSes
 	}
 	u.trackRetry(a)
 	u.active, u.epoch = a, epoch
+	if epoch != 0 {
+		u.stats.Handover()
+	}
 	for dst, peer := range u.peers {
 		if peer.sending.Swap(nil) != nil {
 			u.displaced++
@@ -296,13 +301,15 @@ func (u *udpSession) forward(a *udpAttachment, dst netip.AddrPort, payload []byt
 		if err != nil {
 			return
 		}
-		c = &udpPeer{UDPConn: conn}
+		c = &udpPeer{UDPConn: conn, timestamped: u.stats != nil && enableUDPAge(conn)}
 		u.peers[dst] = c
 		u.workers.Go(func() { u.replies(c, dst) })
 	}
 	c.SetReadDeadline(time.Now().Add(30 * time.Second))
 	c.SetWriteDeadline(time.Now().Add(time.Second))
-	if _, err := c.Write(payload); err != nil {
+	_, err := c.Write(payload)
+	u.stats.Forward(err)
+	if err != nil {
 		c.Close()
 	}
 }
@@ -322,10 +329,19 @@ func (u *udpSession) replies(c *udpPeer, dst netip.AddrPort) {
 	var b [maxPacket + 1]byte
 	header := udpHeader(b[:0], dst)
 	for u.ctx.Err() == nil {
-		n, err := c.Read(b[len(header):])
+		var n int
+		var age time.Duration
+		var known bool
+		var err error
+		if c.timestamped {
+			n, age, known, err = readUDPAge(c.UDPConn, b[len(header):])
+		} else {
+			n, err = c.Read(b[len(header):])
+		}
 		if err != nil {
 			return
 		}
+		u.stats.Received(age, known)
 		if n == 0 || n > maxPayload {
 			continue
 		}
@@ -337,10 +353,17 @@ func (u *udpSession) replies(c *udpPeer, dst netip.AddrPort) {
 		}
 		c.sending.Store(a)
 		u.mu.Unlock()
+		var start time.Time
+		if u.stats != nil {
+			start = time.Now()
+		}
 		err = a.sender.send(b[:len(header)+n])
 		// A replacement won this race if the token is no longer ours.
 		// Never read, close or remove the new owner's socket on that path.
 		owner = c.sending.CompareAndSwap(a, nil)
+		if u.stats != nil {
+			u.stats.Submitted(time.Since(start), err)
+		}
 		if err != nil {
 			a.stop()
 		}

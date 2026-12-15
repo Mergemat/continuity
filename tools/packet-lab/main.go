@@ -35,17 +35,24 @@ func main() {
 	partial := flag.Bool("partial-frame", false, "delay one frame in each large synthetic download")
 	repeat := flag.Bool("repeat-frames", false, "delay a frame at every 256 KiB boundary, including resumed GETs")
 	carrier := flag.String("stream-carrier", "", "offer ordered UDP on h2 or h3 only")
+	stats := flag.Bool("udp-stats", false, "write aggregate UDP timing windows to stderr")
+	replyBuffer := flag.Int("reply-buffer-kib", 0, "requested UDP reply receive buffer in KiB (0 keeps the system default, or 32, 64, 128, 256)")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := serve(ctx, *listen, *alternate, *peer, *id, *partial, *repeat, *carrier); err != nil {
+	if err := serve(ctx, *listen, *alternate, *peer, *id, *partial, *repeat, *carrier, *stats, *replyBuffer); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func serve(parent context.Context, listen, alternate, peer, id string, partial, repeat bool, carrier string) error {
+func serve(parent context.Context, listen, alternate, peer, id string, partial, repeat bool, carrier string, stats bool, replyBufferKiB int) error {
 	started := time.Now()
+	switch replyBufferKiB {
+	case 0, 32, 64, 128, 256:
+	default:
+		return errors.New("-reply-buffer-kib must be 0, 32, 64, 128 or 256")
+	}
 	if carrier != "" && (carrier != "h2" && carrier != "h3" || partial || repeat) {
 		return errors.New("expected h2 or h3 without a frame fault")
 	}
@@ -102,8 +109,11 @@ func serve(parent context.Context, listen, alternate, peer, id string, partial, 
 	if err != nil {
 		return err
 	}
+	udpStats, stop := relay.StartGatewayUDPLog(stats, os.Stderr)
+	defer stop()
 	policy := relay.Policy{
-		Web: true, Extra: extra, Limit: 16,
+		UDPStats: udpStats,
+		Web:      true, Extra: extra, Limit: 16,
 		Dial: func(ctx context.Context, dst string) (exchange.Endpoint, error) {
 			if dst != "1.1.1.1:8443" {
 				return nil, relay.ErrDenied
@@ -118,7 +128,7 @@ func serve(parent context.Context, listen, alternate, peer, id string, partial, 
 			if dst != netip.MustParseAddrPort("1.1.1.1:3478") {
 				return nil, relay.ErrDenied
 			}
-			return net.DialUDP("udp4", nil, echo.LocalAddr().(*net.UDPAddr))
+			return dialReplyUDP(echo.LocalAddr().(*net.UDPAddr), replyBufferKiB)
 		},
 	}
 	g := relay.NewGateway(ctx, map[identity.Pin]relay.Policy{pins[0]: policy})
@@ -135,6 +145,22 @@ func serve(parent context.Context, listen, alternate, peer, id string, partial, 
 		return b.Serve(ctx, cfg, carrierGrant{g, carrier == "h2"}, nil)
 	}
 	return b.Serve(ctx, cfg, g, nil)
+}
+
+// Only the gateway's connected synthetic reply socket gets the requested
+// receive buffer. The echo listener and carrier sockets retain their defaults.
+func dialReplyUDP(addr *net.UDPAddr, replyBufferKiB int) (*net.UDPConn, error) {
+	c, err := net.DialUDP("udp4", nil, addr)
+	if err != nil {
+		return nil, err
+	}
+	if replyBufferKiB != 0 {
+		if err := c.SetReadBuffer(replyBufferKiB << 10); err != nil {
+			c.Close()
+			return nil, err
+		}
+	}
+	return c, nil
 }
 
 func (s *receipts) echoUDP(echo *net.UDPConn, started time.Time) {

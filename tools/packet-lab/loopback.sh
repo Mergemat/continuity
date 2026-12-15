@@ -9,6 +9,9 @@ cleanup() {
     if [ -n "$pid" ]; then
         kill "$pid" 2>/dev/null || true
         wait "$pid" || true
+        if [ "${CONTINUITY_LAB_GATEWAY_STATS:-}" = 1 ]; then
+            grep '^{"gatewayUDP":true,' "$tmp/lab.log" || true
+        fi
     fi
     rm -rf -- "$tmp"
 }
@@ -28,6 +31,11 @@ case "${CONTINUITY_LAB_RECOVERY:-}" in
     throughput|upload-path|upload|upload-batch|udp|udp-check|udp-repair|udp-stream|udp-retry) ;;
     "") ;;
     *) set -- -partial-frame ;;
+esac
+case "${CONTINUITY_LAB_GATEWAY_STATS:-}" in
+    ""|0) ;;
+    1) set -- "$@" -udp-stats ;;
+    *) echo "CONTINUITY_LAB_GATEWAY_STATS must be 0 or 1" >&2; exit 2 ;;
 esac
 "$tmp/lab" "$@" -stream-carrier "${CONTINUITY_LAB_CARRIER:-}" -listen "127.0.0.1:$port" -alternate "$alt" \
     -peer "$tmp/client.pem" -id "$tmp/server" >"$tmp/lab.log" 2>&1 &

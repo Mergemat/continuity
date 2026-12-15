@@ -3,9 +3,11 @@ package relay
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/netip"
+	"runtime"
 	"testing"
 	"time"
 
@@ -34,11 +36,11 @@ func (d *handoverDatagrams) SendDatagram(b []byte) error {
 }
 
 func TestUDPReplyHandover(t *testing.T) {
-	t.Run("active", func(t *testing.T) { testUDPReplyHandover(t, false) })
-	t.Run("detached", func(t *testing.T) { testUDPReplyHandover(t, true) })
+	t.Run("active", func(t *testing.T) { testUDPReplyHandover(t, false, nil) })
+	t.Run("detached", func(t *testing.T) { testUDPReplyHandover(t, true, nil) })
 }
 
-func testUDPReplyHandover(t *testing.T, detach bool) {
+func testUDPReplyHandover(t *testing.T, detach bool, stats *GatewayUDPStats) {
 	target := localUDP(t)
 	g := NewGateway(t.Context(), nil)
 	defer g.Close()
@@ -46,7 +48,7 @@ func testUDPReplyHandover(t *testing.T, detach bool) {
 	hold, release := context.WithTimeout(t.Context(), 4*time.Second)
 	defer release()
 	var dials int
-	policy := Policy{Limit: 1, DialUDP: func(dst netip.AddrPort) (*net.UDPConn, error) {
+	policy := Policy{Limit: 1, UDPStats: stats, DialUDP: func(dst netip.AddrPort) (*net.UDPConn, error) {
 		if dst != testTarget {
 			return nil, ErrDenied
 		}
@@ -139,4 +141,31 @@ func testUDPReplyHandover(t *testing.T, detach bool) {
 		t.Fatal("retired sender disrupted the replacement")
 	}
 	reply(fresh, peer, 7)
+}
+
+// Exercise the real UDP socket on each platform. A displaced sender that
+// eventually fails must count once and leave the new association intact.
+func TestGatewayUDPLogHandover(t *testing.T) {
+	var buf bytes.Buffer
+	off, stop := StartGatewayUDPLog(false, &buf)
+	off.Forward(net.ErrClosed)
+	stop()
+	if off != nil || buf.Len() != 0 {
+		t.Fatal("disabled metrics had side effects")
+	}
+	stats, flush := StartGatewayUDPLog(true, &buf)
+	defer flush()
+	testUDPReplyHandover(t, true, stats)
+	flush()
+	var report gatewayUDPWindow
+	if err := json.Unmarshal(buf.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	if !report.GatewayUDP || report.Handovers != 1 || report.Forwards != 3 || report.ForwardErrors != 0 ||
+		report.Received != 4 || report.Submissions != 4 || report.SubmitErrors != 1 {
+		t.Fatalf("unexpected report %+v", report)
+	}
+	if runtime.GOOS != "linux" && report.AgedSamples != 0 {
+		t.Fatal("invented queue measurements")
+	}
 }

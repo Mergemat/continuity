@@ -19,11 +19,12 @@ import (
 
 type Dial func(context.Context, string) (exchange.Endpoint, error)
 type Policy struct {
-	Extra   ports.Grant
-	Web     bool
-	DialUDP udpDial
-	Dial    Dial
-	Limit   int
+	UDPStats *GatewayUDPStats
+	Extra    ports.Grant
+	Web      bool
+	DialUDP  udpDial
+	Dial     Dial
+	Limit    int
 }
 type key struct {
 	device identity.Pin
