@@ -34,6 +34,7 @@ type Client struct {
 	negotiated       [4]atomic.Bool
 	streaming        atomic.Bool
 	received         atomic.Uint64
+	confirmed        atomic.Uint64 // cumulative download credit verified by the gateway
 	// Stall is an optional first-attempt progress timeout. Set it before
 	// Connect. It only applies when the alternate has already authenticated.
 	Stall          time.Duration
@@ -157,8 +158,8 @@ func (c *Client) request(parent context.Context, i int, method, key string, b []
 	// A slow upload can legitimately take the full deadline. Short writes
 	// and reads can move sooner when a second authenticated path is ready.
 	var stall *watchdog
-	if fast && c.Stall > 0 && c.Stall < c.timeout && (method == "GET" || method == "POST" || method == "PUT" && len(b) <= 8192) {
-		stall = c.watch(i, true, cancel)
+	if fast && c.Stall > 0 && c.Stall < c.timeout && (method == "GET" || method == "POST" || method == "PUT" && len(b) < uploadFloor) {
+		stall = c.watchRequest(i, true, cancel, method == "PUT" && len(b) > 0)
 		defer stall.pause()
 	}
 	res, err := path.Transport.RoundTrip(req)
@@ -254,6 +255,12 @@ func (c *Client) open(ctx context.Context, prefix []byte) error {
 func (c *Client) SamePathRetries() uint64 { return c.redials.Load() }
 
 func (c *Client) do(ctx context.Context, method, key string, b []byte) ([]byte, int, error) {
+	return c.doWithCredit(ctx, method, key, b, 0)
+}
+
+// Only a cumulative credit POST can be superseded. A network failure on
+// such a request need not rotate the active path or disrupt the download.
+func (c *Client) doWithCredit(ctx context.Context, method, key string, b []byte, credit uint64) ([]byte, int, error) {
 	first := c.Active()
 	var failures error
 	var tried attempts
@@ -268,6 +275,9 @@ func (c *Client) do(ctx context.Context, method, key string, b []byte) ([]byte, 
 		if ctx.Err() != nil || errors.Is(err, errRejected) {
 			return nil, status, err
 		}
+		if credit > 0 && c.confirmed.Load() >= credit {
+			return nil, 0, nil
+		}
 		failures = errors.Join(failures, fmt.Errorf("path %d %s %s: %w", i, method, key, err))
 		next, ok := c.retry(i, &tried)
 		if !ok {
@@ -279,24 +289,28 @@ func (c *Client) do(ctx context.Context, method, key string, b []byte) ([]byte, 
 
 func partKey(n uint64) string { return "/" + strconv.FormatUint(n, 10) }
 
-// Start with at most 256 KiB in flight. A full part with a fast
+// A transport can buffer an entire window before sending the first byte.
+// A cold pool admits at most 64 KiB across sessions. A full part with a fast
 // acknowledgement permits larger reads. Slow acknowledgements back off
 // without forcing small interactive writes to wait for a batch.
 func (c *Client) upload(ctx context.Context, ep Endpoint, abort context.CancelCauseFunc, first uint64) error {
 	type feedback struct {
-		elapsed time.Duration
-		size    int
+		next    int
+		initial int
 		err     error
 	}
 	var pending []chan feedback
-	capacity := 32 << 10
+	var budget *uploadBudget
+	capacity := uploadFloor
+	if c.History != nil {
+		budget = &c.History.uploads
+		capacity = uploadStart
+	}
 	wait := func() error {
 		sample := <-pending[0]
 		pending = pending[1:]
-		if sample.elapsed > 2*time.Second {
-			capacity = max(16<<10, capacity/2)
-		} else if sample.size == capacity && sample.elapsed < 500*time.Millisecond {
-			capacity = min(chunk, capacity*2)
+		if sample.initial == capacity || sample.next < capacity && sample.next < sample.initial {
+			capacity = sample.next
 		}
 		return sample.err
 	}
@@ -309,6 +323,9 @@ func (c *Client) upload(ctx context.Context, ep Endpoint, abort context.CancelCa
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
+		if budget != nil {
+			capacity = min(capacity, max(uploadStart, budget.part(chunk)))
+		}
 		b := make([]byte, capacity)
 		size, err := ep.Read(b)
 		if err != nil && err != io.EOF {
@@ -318,16 +335,48 @@ func (c *Client) upload(ctx context.Context, ep Endpoint, abort context.CancelCa
 			return io.ErrNoProgress
 		}
 		if size > 0 {
+			// A lone interactive write must not wait behind a bulk upload.
+			// Discard already-consumed bandwidth from earlier messages.
+			if budget != nil && size <= 1024 {
+				for len(pending) > 0 && len(pending[0]) != 0 {
+					if e := wait(); e != nil {
+						return e
+					}
+				}
+			}
+			charge := budget != nil && (size > 1024 || len(pending) > 0)
+			if charge {
+				var clock flowClock
+				if c.TraceDownload {
+					clock.begin(&c.timings.uploadQueue)
+				}
+				e := budget.acquire(ctx, size)
+				clock.finish()
+				if e != nil {
+					return e
+				}
+			}
 			done := make(chan feedback, 1)
 			pending = append(pending, done)
 			key := partKey(n)
 			go func() {
 				start := time.Now()
 				_, _, e := c.do(ctx, "PUT", key, b[:size])
+				next := c.nextPart(size, len(b), time.Since(start))
 				if e != nil {
+					next = uploadFloor
+					if ctx.Err() != nil {
+						next = len(b)
+					}
 					abort(e)
 				}
-				done <- feedback{time.Since(start), size, e}
+				if charge {
+					if e == nil {
+						budget.observe(size, start, c.timeout)
+					}
+					budget.release(size, len(b), next)
+				}
+				done <- feedback{next, len(b), e}
 			}()
 		}
 		if err == io.EOF {

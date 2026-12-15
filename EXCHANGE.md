@@ -46,9 +46,8 @@ carry application bytes directly. There is no embedded v1 connection.
    requests and polls just the next missing index until data resumes.
    Only a locally delivered part moves the read cursor forward.
 4. Requests use no-store. The maximum body is 128 KiB. Eight parts may
-   be outstanding in either direction. Client reads start at 32 KiB,
-   double on a full read acknowledged in under 500 ms and halve after
-   two seconds, down to 16 KiB. These thresholds are experimental.
+   be outstanding per session in either direction. Clients sharing a
+   transport pool also share an adaptive upload allowance.
 5. A network error permits one retry on a single-address configuration.
    With two addresses the client follows a concurrent successful switch
    first, then prefers the same transport on the other address, the
@@ -63,6 +62,42 @@ carry application bytes directly. There is no embedded v1 connection.
    Server shutdown or loss of the final response can leave completion
    uncertain. Restarting a process discards the replay window. This is
    not a transaction protocol for external side effects.
+
+## Upload pacing
+
+The pool starts with 64 KiB of unacknowledged bodies, shared across
+sessions. The client initially reads up to 32 KiB per part. A client
+without a shared path history starts with eight 8 KiB parts. A full
+part acknowledged in under 500 ms can triple the next read, up to
+128 KiB. A wait over two seconds can halve the read down to 8 KiB.
+Shorter request timeouts reduce both thresholds proportionally.
+
+The pool also estimates throughput from its last eight successful
+upload receipts. It adds their bytes and measures from the earliest
+dispatch, including network wait. This permits growth even when
+round trips routinely take over 500 ms. The estimate can admit up to
+four seconds of measured throughput. The hard pool ceiling is 1 MiB.
+After 30 seconds without active uploads, the next upload starts over.
+
+Admissions happen in request order before a request timer starts.
+Canceling a waiter releases its place. A read already larger than
+a reduced allowance can proceed alone. An isolated message of at
+most 1 KiB, the opening prefix and EOF do not consume this budget.
+A burst of short writes can fill the allowance. In that case the
+short request timer yields to the full deadline. When tracing,
+`maxUploadQueueMs` measures the largest local wait for admission.
+The queue can cost an extra round trip on a new high-latency link.
+
+Run the deterministic, concurrent and HTTP/2 socket tests with
+
+```sh
+go test -race -run 'TestUpload|TestConcurrent|TestSuperseded' ./exchange
+UPLOAD_BUFFER_LAB=1 go test -race -run '^TestUploadBufferedWindow$' -count=1 -v ./exchange
+UPLOAD_BUFFER_LAB=64 go test -race -run '^TestUploadBufferedWindow$' -count=1 -v ./exchange
+```
+
+The two socket tests pace TLS reads at 128 and 64 Kibit/s after
+the initial authentication. Each includes a fast control.
 
 ## Continuous downloads
 
@@ -91,7 +126,11 @@ beyond produced data. A GET also acknowledges its offset and may only
 start within the retained range. No more than 1 MiB of outstanding
 output is buffered per stream, allocated in 32 KiB pages. The producer
 blocks at that limit. The receiver sends a credit update when crossing
-each 256 KiB boundary with up to four updates in flight.
+each 256 KiB boundary with up to four updates in flight. A validated
+POST or cursor GET response confirms all earlier offsets. An older,
+already covered update can be skipped or lose its response without
+forcing a path change. Local delivery alone never proves confirmation.
+An explicit rejection still fails the transfer.
 
 The client advances the cursor only after writing a whole frame to the
 local endpoint. A truncated frame can be discarded and fetched again on

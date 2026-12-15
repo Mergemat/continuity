@@ -1,0 +1,158 @@
+package exchange
+
+import (
+	"container/list"
+	"context"
+	"sync"
+	"time"
+)
+
+const (
+	uploadFloor   = 8 << 10
+	uploadGrowth  = 3
+	initialUpload = window * uploadFloor
+	uploadStart   = 32 << 10
+)
+
+// The application can fill a transport's write buffers well before any
+// of those bytes arrive. Grow only from a complete, acknowledged part.
+// A full window at the observed single-part rate must fit the deadline.
+func (c *Client) nextPart(size, capacity int, elapsed time.Duration) int {
+	switch {
+	case elapsed > min(c.timeout/6, 2*time.Second):
+		return max(uploadFloor, capacity/2)
+	case size == capacity && elapsed < min(c.timeout/(window*uploadGrowth), 500*time.Millisecond):
+		return min(chunk, capacity*uploadGrowth)
+	}
+	return capacity
+}
+
+// One uplink per transport pool. Acquire in each session's upload order,
+// before starting PUT deadlines. Out-of-order admission can deadlock:
+// the gateway cannot acknowledge a later part until its predecessor arrives.
+type uploadBudget struct {
+	mu          sync.Mutex
+	waiting     list.List
+	used, limit int
+	last        time.Time
+	recent      [window]uploadSample
+	next        int
+}
+
+type uploadSample struct {
+	start time.Time
+	size  int
+}
+
+type admission struct {
+	bytes int
+	ready chan struct{}
+}
+
+func (q *uploadBudget) refresh() {
+	if q.limit == 0 || q.used == 0 && time.Since(q.last) >= 30*time.Second {
+		q.limit = initialUpload
+		clear(q.recent[:])
+	}
+}
+
+// Reuse recent capacity cautiously. A slow link can replace a fast one
+// between two requests. Also respect a concurrent session's backoff.
+func (q *uploadBudget) part(capacity int) int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.refresh()
+	return min(capacity, q.limit/window)
+}
+
+// On a high-RTT path even tiny parts can take over 500 ms. Estimate
+// aggregate throughput from at most eight successful receipts, including
+// the full wait from the earliest dispatch. Count each byte once, even
+// when the requests overlap. Allow at most four seconds of measured work.
+func (q *uploadBudget) observe(n int, start time.Time, timeout time.Duration) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if n > q.limit {
+		// A read from before a reduction is running alone. Do not let
+		// it immediately undo the lower budget for all other clients.
+		return
+	}
+	q.recent[q.next] = uploadSample{start, n}
+	q.next = (q.next + 1) % window
+	bytes := 0
+	for _, s := range q.recent {
+		if s.size > 0 && s.start.Before(start) {
+			start = s.start
+		}
+		bytes += s.size
+	}
+	duration := max(time.Since(start), time.Microsecond)
+	budget := float64(bytes) * float64(min(timeout/3, 4*time.Second)) / float64(duration)
+	full := min(float64(window*chunk), budget)
+	q.limit = max(q.limit, int(full)/uploadFloor*uploadFloor)
+}
+
+func (q *uploadBudget) busy() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.used > uploadFloor || q.waiting.Len() > 0
+}
+
+func (q *uploadBudget) acquire(ctx context.Context, n int) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	q.mu.Lock()
+	q.refresh()
+	if q.waiting.Len() == 0 && (q.used == 0 || q.used+n <= q.limit) {
+		q.used += n
+		q.mu.Unlock()
+		return nil
+	}
+	w := &admission{n, make(chan struct{})}
+	elem := q.waiting.PushBack(w)
+	q.mu.Unlock()
+	select {
+	case <-w.ready:
+		return nil
+	case <-ctx.Done():
+		q.mu.Lock()
+		select {
+		case <-w.ready:
+			q.used -= n
+		default:
+			q.waiting.Remove(elem)
+		}
+		q.wake()
+		q.mu.Unlock()
+		return context.Cause(ctx)
+	}
+}
+
+func (q *uploadBudget) release(n, capacity, target int) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.used -= n
+	q.last = time.Now()
+	if target < capacity {
+		q.limit = min(q.limit, window*target)
+	} else if target > capacity && capacity <= q.limit/window {
+		q.limit = max(q.limit, window*target)
+	}
+	q.wake()
+}
+
+// Old reads can be larger than a newly reduced budget. Admit one alone
+// in that case. Never pass a waiting large part with a stream of small ones.
+func (q *uploadBudget) wake() {
+	for q.waiting.Len() > 0 {
+		head := q.waiting.Front()
+		w := head.Value.(*admission)
+		if q.used > 0 && q.used+w.bytes > q.limit {
+			return
+		}
+		q.used += w.bytes
+		q.waiting.Remove(head)
+		close(w.ready)
+	}
+}

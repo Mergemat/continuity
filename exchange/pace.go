@@ -82,6 +82,7 @@ type PathHistory struct {
 	startUntil [4]time.Time
 	last       int
 	bulk       [4]bulkSample
+	uploads    uploadBudget
 }
 
 func (c *Client) noteSlow(i int) {

@@ -20,6 +20,7 @@ type watchdog struct {
 	race          *frameRace
 	fired         bool
 	replaying     bool
+	shortUpload   bool
 	interval      time.Duration
 	client        *Client
 	path          int
@@ -27,11 +28,15 @@ type watchdog struct {
 }
 
 func (c *Client) watch(i int, fast bool, cancel context.CancelFunc) *watchdog {
+	return c.watchRequest(i, fast, cancel, false)
+}
+
+func (c *Client) watchRequest(i int, fast bool, cancel context.CancelFunc, upload bool) *watchdog {
 	interval := c.timeout
 	if fast && c.Stall > 0 && c.Stall < interval {
 		interval = c.Stall
 	}
-	w := &watchdog{client: c, path: i, interval: interval, cancel: cancel}
+	w := &watchdog{client: c, path: i, interval: interval, cancel: cancel, shortUpload: upload}
 	// A retry can wait the full request timeout for the first complete
 	// frame. Trickle reads must not keep an uncommitted retry alive forever.
 	w.replaying = !fast && c.Stall > 0 && c.Stall < c.timeout
@@ -123,6 +128,11 @@ func (w *watchdog) tick() {
 		return
 	}
 	now := time.Now()
+	// A sequence of small writes can fill a link just like one large
+	// part. Do not replay the entire batch on the interactive deadline.
+	if w.shortUpload && w.client.History != nil && w.client.History.uploads.busy() {
+		w.interval = w.client.timeout
+	}
 	limit := w.interval
 	if limit < w.client.timeout && !w.client.hasReserve(w.path) {
 		limit = w.client.timeout

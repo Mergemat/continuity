@@ -15,9 +15,14 @@ type flowTimings struct {
 	bulkHedges           atomic.Uint64
 	sameTransportWins    atomic.Uint64
 	frame, write, credit atomic.Int64
+	uploadQueue          atomic.Int64
 	heartbeats           atomic.Uint64
 	resume               [4]atomic.Int64
 }
+
+// UploadQueueWait reports the longest local wait to begin one upload,
+// before the request timer starts. It excludes network and response time.
+func (c *Client) UploadQueueWait() int64 { return c.timings.uploadQueue.Load() }
 
 // DownloadTimings returns peak wait times in whole milliseconds. An
 // interrupted operation contributes its elapsed time up to the failure.

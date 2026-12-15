@@ -131,6 +131,7 @@ func (w *watchdog) fetch(ctx context.Context, path int, pos uint64, start time.T
 	if !validFlow(res) {
 		return
 	}
+	c.confirmCredit(pos)
 	// Headers, heartbeats and truncated frames cannot win. Keep the whole
 	// frame for the ordinary parser, including its original length.
 	var header [4]byte

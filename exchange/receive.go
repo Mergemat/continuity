@@ -37,7 +37,8 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 		}
 	}()
 	p := c.paths[path]
-	req, err := http.NewRequestWithContext(ctx, "GET", "https://"+p.Address+"/"+c.id+"/flow"+partKey(c.received.Load()), nil)
+	cursor := c.received.Load()
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://"+p.Address+"/"+c.id+"/flow"+partKey(cursor), nil)
 	if err != nil {
 		return err
 	}
@@ -64,6 +65,7 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 	if !validFlow(res) {
 		return errRejected
 	}
+	c.confirmCredit(cursor)
 	if !fast || c.SlowSwitches() > 0 {
 		c.active.Store(int32(path))
 	}
@@ -252,6 +254,16 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 	}
 }
 
+// Local delivery alone does not release the gateway's replay window.
+// Only validated responses to a cumulative POST or a cursor GET do.
+func (c *Client) confirmCredit(pos uint64) {
+	for prev := c.confirmed.Load(); pos > prev; prev = c.confirmed.Load() {
+		if c.confirmed.CompareAndSwap(prev, pos) {
+			return
+		}
+	}
+}
+
 // A single credit update never needs to wait for an earlier one,
 // and a resumed GET carries the latest position even if that POST was lost.
 func (c *Client) acknowledge(ctx context.Context, updates <-chan uint64, stop context.CancelCauseFunc) {
@@ -260,10 +272,14 @@ func (c *Client) acknowledge(ctx context.Context, updates <-chan uint64, stop co
 		case <-ctx.Done():
 			return
 		case pos := <-updates:
-			if _, _, err := c.do(ctx, "POST", "/flow"+partKey(pos), nil); err != nil {
+			if c.confirmed.Load() >= pos {
+				continue
+			}
+			if _, _, err := c.doWithCredit(ctx, "POST", "/flow"+partKey(pos), nil, pos); err != nil {
 				stop(err)
 				return
 			}
+			c.confirmCredit(pos)
 		}
 	}
 }
