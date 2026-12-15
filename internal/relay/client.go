@@ -16,6 +16,7 @@ import (
 )
 
 type ClientConfig struct {
+	SlowDownloadKbps  int    `json:"slow_download_kbps,omitempty"`
 	Interface         string `json:"interface,omitempty"`
 	LocalIdentity     string `json:"local_identity,omitempty"`
 	AlternateRemote   string `json:"alternate_remote,omitempty"`
@@ -44,6 +45,9 @@ func Connect(ctx context.Context, config ClientConfig) error {
 }
 
 func connect(ctx context.Context, config ClientConfig, l *net.TCPListener) error {
+	if config.SlowDownloadKbps < 0 || config.SlowDownloadKbps > 1000000 {
+		return errors.New("invalid slow download threshold")
+	}
 	if config.UDP && !config.SOCKS {
 		return errors.New("udp requires socks")
 	}
@@ -148,6 +152,7 @@ func acceptClients(parent context.Context, l *net.TCPListener, pool *link.Pool, 
 				}
 			}
 			client := pool.Client(12 * time.Second)
+			client.SlowDownloadKbps = config.SlowDownloadKbps
 			client.BlocksOnly = config.BlocksOnly
 			client.Stall = 4 * time.Second
 			begin := time.Now()

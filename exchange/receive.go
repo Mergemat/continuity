@@ -6,8 +6,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"time"
 )
 
+var errSlow = errors.New("slow download")
 var errRotate = errors.New("renew download")
 
 // Streaming reports the download mode negotiated during session opening.
@@ -47,13 +49,19 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 	if res.TLS == nil || len(res.TLS.VerifiedChains) == 0 || (res.ProtoMajor != 2 && res.ProtoMajor != 3) || res.StatusCode != 200 || res.Header.Get(flowHeader) != flowVersion {
 		return errRejected
 	}
-	if !fast {
+	if !fast || c.SlowSwitches() > 0 {
 		c.active.Store(int32(path))
 	}
 	timer.progress()
 	body := &progressReader{res.Body, timer}
 	var header [4]byte
+	var rate pace
+	measure := fast && c.SlowDownloadKbps > 0 && c.SlowSwitches() == 0
+	var start time.Time
 	for {
+		if measure {
+			start = time.Now()
+		}
 		if _, err := io.ReadFull(body, header[:]); err != nil {
 			return err
 		}
@@ -67,6 +75,7 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 		case rotateFrame:
 			return errRotate
 		case 0:
+			rate = pace{}
 			continue
 		}
 		if size > pageSize {
@@ -75,6 +84,7 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 		if _, err := io.ReadFull(body, buf[:size]); err != nil {
 			return err
 		}
+		slow := measure && rate.observe(int(size), time.Since(start), c.SlowDownloadKbps)
 		timer.pause()
 		if err := writePart(ep, buf[:size]); err != nil {
 			// A failed local write may have partially succeeded. Never replay it.
@@ -87,6 +97,9 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 			case <-ctx.Done():
 				return context.Cause(ctx)
 			}
+		}
+		if slow && c.canMove(path) {
+			return errSlow
 		}
 		timer.progress()
 	}
@@ -115,6 +128,15 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 		}
 		if errors.Is(err, errRejected) {
 			return err
+		}
+		if err == errSlow {
+			// The entire frame is committed. The replacement GET supplies the
+			// cursor. Keep active unchanged until the new stream is verified.
+			c.slowSwitches.Add(1)
+			c.noteSlow(path)
+			tried = 0
+			path ^= 1
+			continue
 		}
 		if err == errRotate {
 			path = c.Active()

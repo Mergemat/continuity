@@ -25,9 +25,14 @@ type Path struct {
 type Client struct {
 	// BlocksOnly selects the original v2 download mode for comparisons.
 	BlocksOnly bool
-	negotiated [4]atomic.Bool
-	streaming  atomic.Bool
-	received   atomic.Uint64
+	// SlowDownloadKbps optionally permits one mid-stream move to an
+	// authenticated alternate transport after two slow receive windows.
+	SlowDownloadKbps int
+	History          *PathHistory
+	slowSwitches     atomic.Uint64
+	negotiated       [4]atomic.Bool
+	streaming        atomic.Bool
+	received         atomic.Uint64
 	// Stall is an optional first-attempt progress timeout. Set it before
 	// Connect. It only applies when the alternate has already authenticated.
 	Stall    time.Duration
@@ -181,7 +186,11 @@ func (c *Client) open(ctx context.Context) error {
 	}
 	done := make(chan trial, len(c.paths))
 	for i := range c.paths {
-		go func() { _, _, err := c.request(ctx, i, "HEAD", "", nil, false); done <- trial{i, err} }()
+		go func() {
+			c.headStart(ctx, i)
+			_, _, err := c.request(ctx, i, "HEAD", "", nil, false)
+			done <- trial{i, err}
+		}()
 	}
 	var failures error
 	for range c.paths {

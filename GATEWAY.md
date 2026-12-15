@@ -311,10 +311,36 @@ downloads with byte-level resume. Use `"blocks_only": true` in the client
 JSON to force legacy downloads during a comparison. See
 [the download specification](EXCHANGE.md#continuous-downloads).
 
+### Slow transfers
+
+The optional client setting `"slow_download_kbps": 1350` enables one
+transport change during a continuous download. The value is a decimal
+kbit/s threshold. Zero (the default) disables the feature. Tune it from
+completed downloads on your link. A slow origin or a shared bottleneck
+can also reduce throughput, and switching may add latency.
+
+After the first frame of at least 4 KiB, the client measures network
+reads in successive windows of at least 96 KiB. Two consecutive windows
+must each take at least half a second and fall below the threshold.
+Heartbeats and frame reads of two seconds or longer reset the sample.
+Local writes and credit queue waits are excluded. Only a verified peer
+on the other transport at the same IP that negotiated continuous delivery
+is eligible. The replacement request starts after the last fully written
+frame. The original path remains available for failure recovery.
+
+For the next minute, new connections using the same pool give the other
+transport a head start of up to 120 ms, unless both are marked slow.
+The pool stores only expiration times in memory. No traffic is sent
+to measure speed in the background. The feature leaves UDP unchanged.
+
+### Diagnostics
+
 With `"stats": true`, the client writes one JSON summary per attempted
 Exchange session to standard error. It records elapsed time including
 shutdown, final transport, negotiated download mode, request count,
-retries, detected stalls and success. The last family and negotiated
+retries, detected stalls, attempted speed-based moves (`slowSwitches`)
+and success. Session shutdown may fail after the application has received
+its entire response. Verify the byte count at the application as well. The last family and negotiated
 paths are recorded without the actual IPs.
 It omits names, destinations, session IDs, payloads and keys. Outside
 these summaries the OS and server TLS stack can still report errors

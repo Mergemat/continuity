@@ -54,8 +54,9 @@ func http2Only() *http.Protocols {
 // Pool is scoped to one device and one pinned server. Each address gets
 // distinct TCP and QUIC pools and a matching TLS IP verification name.
 type Pool struct {
-	paths [][2]exchange.Path
-	close []func()
+	history exchange.PathHistory
+	paths   [][2]exchange.Path
+	close   []func()
 }
 
 func NewPool(ctx context.Context, cfg *tls.Config, d *net.Dialer, udp, tcp, alternate string) (*Pool, error) {
@@ -105,10 +106,14 @@ func (p *Pool) Close() {
 }
 
 func (p *Pool) Client(timeout time.Duration) *exchange.Client {
+	var c *exchange.Client
 	if len(p.paths) == 2 {
-		return exchange.NewDualClient(p.paths[0], p.paths[1], timeout)
+		c = exchange.NewDualClient(p.paths[0], p.paths[1], timeout)
+	} else {
+		c = exchange.NewClient(p.paths[0], timeout)
 	}
-	return exchange.NewClient(p.paths[0], timeout)
+	c.History = &p.history
+	return c
 }
 
 func (p *Pool) Family(i int) string {
@@ -130,7 +135,7 @@ func (p *Pool) Stats(c *exchange.Client) map[string]any {
 	m := map[string]any{
 		"h3Opened": opened[0], "h2Opened": opened[1], "requests": count,
 		"streaming": c.Streaming(), "retries": retries, "samePathRetries": c.SamePathRetries(),
-		"stalls": c.Stalls(),
+		"stalls": c.Stalls(), "slowSwitches": c.SlowSwitches(),
 	}
 	if opened[0] || opened[1] {
 		idx := c.Active()
