@@ -55,11 +55,13 @@ func (b Bindings) Serve(ctx context.Context, cfg *tls.Config, handler http.Handl
 		Shutdown(context.Context) error
 		Close() error
 	}
+	capability, ok := handler.(interface{ SupportsDatagrams() bool })
+	datagrams := ok && capability.SupportsDatagrams()
 	var servers []service
 	done := make(chan error, 2*len(b)+1)
 	for _, s := range b {
 		h2 := &http.Server{TLSConfig: cfg.Clone(), Handler: handler, Protocols: http2Only(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 45 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 8192}
-		h3 := &http3.Server{TLSConfig: cfg.Clone(), Handler: handler, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 8192}
+		h3 := &http3.Server{EnableDatagrams: datagrams, TLSConfig: cfg.Clone(), Handler: handler, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 8192}
 		servers = append(servers, h2, h3)
 		go func() { done <- h2.ServeTLS(s.TCP, "", "") }()
 		go func() { done <- h3.Serve(s.UDP) }()

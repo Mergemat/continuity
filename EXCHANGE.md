@@ -168,6 +168,8 @@ The server can read requests and data. Keep access logs private and
 avoid recording session URLs, identity files, headers or payloads.
 
 The separate [gateway](GATEWAY.md) manages concurrent Exchange sessions
-and offers application access over TCP or SOCKS5. There is no TUN,
+and offers application access over TCP or SOCKS5. Its optional
+[UDP extension](GATEWAY.md#optional-udp) uses separate HTTP/3 datagrams
+without Exchange replay or stream recovery. There is no TUN,
 general UDP forwarding or system routing. Network filtering resistance
 has not been measured. Use the component only in a controlled test.

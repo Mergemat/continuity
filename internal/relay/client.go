@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"net"
@@ -21,6 +22,7 @@ type ClientConfig struct {
 	ServerCertificate string `json:"server_certificate"`
 	Remote            string `json:"remote"`
 	Listen            string `json:"listen"`
+	UDP               bool   `json:"udp,omitempty"`
 	SOCKS             bool   `json:"socks"`
 	Limit             int    `json:"limit,omitempty"`
 	Stats             bool   `json:"stats,omitempty"`
@@ -40,6 +42,9 @@ func Connect(ctx context.Context, config ClientConfig) error {
 }
 
 func connect(ctx context.Context, config ClientConfig, l *net.TCPListener) error {
+	if config.UDP && !config.SOCKS {
+		return errors.New("udp requires socks")
+	}
 	if config.Limit == 0 {
 		config.Limit = 12
 	}
@@ -55,7 +60,7 @@ func connect(ctx context.Context, config ClientConfig, l *net.TCPListener) error
 		return err
 	}
 	defer pool.Close()
-	return acceptClients(ctx, l, pool, config)
+	return acceptClients(ctx, l, pool, config, cfg)
 }
 
 type idleTCP struct{ *net.TCPConn }
@@ -69,7 +74,7 @@ func (c idleTCP) Write(b []byte) (int, error) {
 	return c.TCPConn.Write(b)
 }
 
-func acceptClients(parent context.Context, l *net.TCPListener, pool *link.Pool, config ClientConfig) error {
+func acceptClients(parent context.Context, l *net.TCPListener, pool *link.Pool, config ClientConfig, cfg *tls.Config) error {
 	ctx, cancel := context.WithCancel(parent)
 	var clients sync.WaitGroup
 	stop := context.AfterFunc(ctx, func() { l.Close() })
@@ -97,8 +102,12 @@ func acceptClients(parent context.Context, l *net.TCPListener, pool *link.Pool, 
 			var target string
 			var reply func(error) error
 			if config.SOCKS {
-				name, err := socksRequest(local)
+				name, udp, err := socksRequest(local, config.UDP)
 				if err != nil {
+					return
+				}
+				if udp.IsValid() {
+					associate(ctx, local, udp, cfg, config)
 					return
 				}
 				target = name

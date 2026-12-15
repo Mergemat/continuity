@@ -18,8 +18,9 @@ import (
 
 type Dial func(context.Context, string) (exchange.Endpoint, error)
 type Policy struct {
-	Dial  Dial
-	Limit int
+	DialUDP udpDial
+	Dial    Dial
+	Limit   int
 }
 type key struct {
 	device identity.Pin
@@ -35,14 +36,15 @@ type entry struct {
 }
 
 type Gateway struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	mu       sync.Mutex
-	active   map[key]*entry
-	counts   map[identity.Pin]int
-	policies map[identity.Pin]Policy
-	closed   map[key]time.Time
-	workers  sync.WaitGroup
+	ctx       context.Context
+	cancel    context.CancelFunc
+	mu        sync.Mutex
+	active    map[key]*entry
+	udpActive int
+	counts    map[identity.Pin]int
+	policies  map[identity.Pin]Policy
+	closed    map[key]time.Time
+	workers   sync.WaitGroup
 }
 
 var ErrDenied = errors.New("destination denied")
@@ -122,6 +124,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(403)
 		return
 	}
+	if r.Method == http.MethodConnect {
+		g.serveUDP(w, r, device, policy)
+		return
+	}
 	id, _, part := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
 	if len(id) != 32 {
 		w.WriteHeader(400)
@@ -152,7 +158,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case v == nil && !opening:
 		code = 404
 	case v == nil:
-		if g.counts[device] >= policy.Limit || len(g.active) >= 128 || len(g.closed) >= 16384 {
+		if g.counts[device] >= policy.Limit || len(g.active)+g.udpActive >= 128 || len(g.closed) >= 16384 {
 			code = 429
 			break
 		}

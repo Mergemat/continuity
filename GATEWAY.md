@@ -10,8 +10,8 @@ server can support a mix of policies. A device gets one of these modes.
   listening on the server's loopback address.
 * **Web proxy.** The local listener handles SOCKS5 CONNECT for ports
   80 and 443. The server resolves hostnames and connects only to
-  validated public unicast addresses. HTTP/3 here carries the tunnel.
-  SOCKS UDP ASSOCIATE and BIND are unsupported.
+  validated public unicast addresses. An optional UDP ASSOCIATE mode
+  supports public numeric destinations on port 443. BIND is unsupported.
 
 This is an experimental application proxy. It does not change routes,
 handle system DNS, intercept UDP, install a privileged helper or integrate
@@ -124,7 +124,70 @@ may share upstream routing. This does not protect against server restart
 or simultaneous loss of all paths. See the
 [dual-address test](EXCHANGE.md#dual-address-test) for verification.
 
-## Operational behavior
+## Optional UDP
+
+Set `"udp": true` in both the server's web device entry and the
+client's SOCKS configuration. For example, use this device entry
+
+```json
+{"certificate":"device.pem","web":true,"udp":true,"limit":12}
+```
+
+Add `"socks": true, "udp": true` to the client JSON. Existing configs
+keep UDP disabled. A fixed upstream cannot grant UDP. The server only
+advertises datagrams if at least one device has permission. All
+associations require the same mutual TLS checks as TCP sessions.
+
+Use an application that explicitly supports
+[SOCKS5 UDP ASSOCIATE](https://www.rfc-editor.org/rfc/rfc1928.html#section-7).
+A TCP-only SOCKS setting will not carry application QUIC. The local
+UDP socket accepts the TCP peer's IP and requested source port.
+With port zero, the first valid packet selects the port. An untrusted
+local program could win that race. Closing TCP releases the association.
+
+* Use public IPv4 or IPv6 literals with UDP port 443. Both ends
+  discard invalid addresses, DNS names, SOCKS fragments and payloads
+  outside 1–2048 bytes. The port restriction does not validate
+  application protocols. Names may be resolved outside the tunnel.
+* One association counts as one session against local, device and
+  global limits. Up to eight connected destination sockets are kept per
+  association. Destinations expire after 30 seconds without a client
+  packet. A 60-second client inactivity timer limits the association.
+  QUIC timeouts or other errors can end it earlier.
+* Each association opens its own HTTP/3 connection. On a transport
+  failure during setup the client can try `alternate_remote` once,
+  allowing three seconds per address. An explicit rejection stops setup.
+  Active UDP associations cannot switch families or fall back to HTTP/2.
+  Applications must open a new association after failure.
+* With `"stats": true`, UDP summaries include `established`, `alternate`,
+  `durationMs`, `sent`, `received` and `localDrops`. Counts describe
+  application packets handed off locally. They cannot measure end-to-end
+  loss or prove that the destination replied.
+
+### Datagram format
+
+Extended CONNECT to `/udp` uses the private `continuity-udp-v1` token
+and [HTTP/3 datagrams](https://www.rfc-editor.org/rfc/rfc9297.html#section-2).
+The control stream carries no application data. This extension uses a
+single association for multiple destinations and is incompatible with
+standard CONNECT-UDP. The common case sends one complete SOCKS5 UDP
+packet, starting with zero. When it exceeds the current transport
+limit, two datagrams each carry a one-byte part number (1 or 2),
+a 32-bit big-endian packet ID, then a slice of the original packet.
+Part 1 holds the first 1050 bytes. Part 2 holds the remainder.
+Each direction has 64 reassembly slots indexed by ID modulo 64.
+Only matching IDs within one second can combine. Slot collisions
+evict prior halves. Loss of one part loses the packet. There is no
+relay retransmission, ordering guarantee or traffic disguise.
+
+Run `go test -race -run 'TestUDP|TestInnerQUIC' ./internal/relay`
+to exercise local permissions, source binding, packet loss, reordered
+fragments, IPv6 setup failure and a real inner QUIC transfer. All
+test egress is redirected to loopback. The loss case discards every
+37th inner client packet and checks a random 256 KiB echo byte for
+byte. Recovery belongs to the inner QUIC endpoints.
+
+## TCP operational behavior
 
 The client shares its HTTP pools across streams using the same identity.
 The first successful HEAD binds the session to the verified certificate

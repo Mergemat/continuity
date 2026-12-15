@@ -140,7 +140,7 @@ func TestSOCKS(t *testing.T) {
 	b.SetDeadline(time.Now().Add(time.Second))
 	done := make(chan error, 1)
 	go func() {
-		host, err := socksRequest(a)
+		host, _, err := socksRequest(a, false)
 		if err != nil || host != "example.org:443" {
 			done <- fmt.Errorf("host %q: %v", host, err)
 			return

@@ -15,6 +15,7 @@ import (
 type Device struct {
 	Certificate string `json:"certificate"`
 	Upstream    string `json:"upstream,omitempty"`
+	UDP         bool   `json:"udp,omitempty"`
 	Web         bool   `json:"web,omitempty"`
 	Limit       int    `json:"limit,omitempty"`
 }
@@ -27,7 +28,14 @@ func (d Device) policy() (Policy, error) {
 		return Policy{}, errors.New("choose one of upstream or web, with limit 1..64")
 	}
 	if d.Web {
-		return Policy{Dial: webDial, Limit: d.Limit}, nil
+		p := Policy{Dial: webDial, Limit: d.Limit}
+		if d.UDP {
+			p.DialUDP = dialPublicUDP
+		}
+		return p, nil
+	}
+	if d.UDP {
+		return Policy{}, errors.New("udp requires web access")
 	}
 	a, err := netip.ParseAddrPort(d.Upstream)
 	if err != nil || a.Port() == 0 || a.Addr().IsUnspecified() || a.Addr().IsMulticast() {
