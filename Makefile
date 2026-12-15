@@ -1,6 +1,7 @@
 GO ?= go
 DIST ?= dist
 COMMANDS := continuity continuity-check
+HOST_COMMANDS := $(COMMANDS) $(if $(filter Darwin,$(shell uname -s)),continuity-core)
 FLAGS := -trimpath -buildvcs=false -ldflags="-s -w"
 
 .PHONY: test build linux
@@ -11,7 +12,7 @@ test:
 
 build:
 	mkdir -p $(DIST)
-	set -e; for bin in $(COMMANDS); do \
+	set -e; for bin in $(HOST_COMMANDS); do \
 		CGO_ENABLED=0 $(GO) build $(FLAGS) -o $(DIST)/$$bin ./cmd/$$bin; \
 	done
 

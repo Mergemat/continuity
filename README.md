@@ -14,7 +14,9 @@ retaining the gateway's destination sockets. The optional
 [macOS local bridge](GATEWAY.md#local-tls-bridge-on-macos) exposes
 a pinned TLS endpoint to desktop clients. The separate
 `continuity-check` command provides a single-use echo test for measurements.
-Neither program installs a service or changes system routes.
+The [native macOS packet core](PACKET.md) accepts an inherited IP device
+and can send DNS over HTTPS through Exchange. These commands run in the
+foreground and leave system routes to the parent application.
 
 This is a lab prototype. It does not provide system-wide VPN routing,
 traffic concealment, endpoint discovery, or persistence after either process

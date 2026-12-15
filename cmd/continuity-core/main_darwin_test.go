@@ -1,0 +1,337 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"continuity.local/continuity/exchange"
+	"continuity.local/continuity/internal/identity"
+	"continuity.local/continuity/internal/link"
+	"continuity.local/continuity/internal/packet"
+	"continuity.local/continuity/internal/relay"
+	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+)
+
+func TestCoreChild(t *testing.T) {
+	file := os.Getenv("CONTINUITY_CHILD_CONFIG")
+	if file == "" {
+		t.Skip("child only")
+	}
+	os.Args = []string{"continuity-core", file}
+	main()
+}
+
+// Two distinct IP stacks communicate over real datagram descriptors.
+// Only the two loopback echo fixtures ever receive a network dial.
+func TestPacketProcess(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	tmp := t.TempDir()
+	server, client := filepath.Join(tmp, "server"), filepath.Join(tmp, "client")
+	for _, k := range []string{server, client} {
+		if err := identity.Generate(k, "127.0.0.1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg, pins, err := identity.Load(server, []string{client + ".pem"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	echo, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	go func() {
+		for {
+			c, err := echo.Accept()
+			if err != nil {
+				return
+			}
+			go func() { defer c.Close(); io.Copy(c, c) }()
+		}
+	}()
+	packetEcho, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer packetEcho.Close()
+	go func() {
+		var b [2048]byte
+		for {
+			n, from, err := packetEcho.ReadFromUDP(b[:])
+			if err != nil {
+				return
+			}
+			packetEcho.WriteToUDP(b[:n], from)
+		}
+	}()
+	allowed := map[string]bool{"1.1.1.1:443": true, "[2606:4700:4700::1111]:443": true}
+	var dials atomic.Int64
+	policy := relay.Policy{Limit: 12, Dial: func(ctx context.Context, dst string) (exchange.Endpoint, error) {
+		if !allowed[dst] {
+			return nil, relay.ErrDenied
+		}
+		dials.Add(1)
+		return net.DialTCP("tcp4", nil, echo.Addr().(*net.TCPAddr))
+	}, DialUDP: func(dst netip.AddrPort) (*net.UDPConn, error) {
+		if !allowed[dst.String()] {
+			return nil, relay.ErrDenied
+		}
+		return net.DialUDP("udp4", nil, packetEcho.LocalAddr().(*net.UDPAddr))
+	}}
+	gateway := relay.NewGateway(ctx, map[identity.Pin]relay.Policy{pins[0]: policy})
+	defer gateway.Close()
+	srv, pc := openPair(t)
+	defer srv.Close()
+	defer pc.Close()
+	serverCtx, stopServer := context.WithCancel(ctx)
+	fault := &interruptDownload{Gateway: gateway}
+	serving := make(chan error, 1)
+	go func() { serving <- (link.Bindings{{TCP: srv, UDP: pc}}).Serve(serverCtx, cfg, fault, nil) }()
+	defer func() {
+		stopServer()
+		if err := <-serving; err != nil {
+			t.Error(err)
+		}
+	}()
+	raw, _ := json.Marshal(relay.ClientConfig{Interface: "lo0", Identity: client, ServerCertificate: server + ".pem", Remote: srv.Addr().String(), UDP: true, QueueStart: true, Stats: true})
+	file := filepath.Join(tmp, "core.json")
+	if err = os.WriteFile(file, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fd := range fds {
+		unix.CloseOnExec(fd)
+		if err := unix.SetNonblock(fd, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wire := &device{file: os.NewFile(uintptr(fds[0]), "parent")}
+	defer wire.Close()
+	child := os.NewFile(uintptr(fds[1]), "child")
+	defer child.Close()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCoreChild$")
+	if path := os.Getenv("CONTINUITY_CORE_BINARY"); path != "" {
+		cmd = exec.CommandContext(ctx, path, file)
+	}
+	cmd.Env = append(os.Environ(), "CONTINUITY_CHILD_CONFIG="+file)
+	cmd.ExtraFiles = []*os.File{child}
+	var logs bytes.Buffer
+	cmd.Stderr = &logs
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	child.Close()
+	defer func() {
+		cmd.Process.Signal(syscall.SIGTERM)
+		if err := cmd.Wait(); err != nil {
+			t.Errorf("core shutdown: %v %s", err, logs.String())
+		}
+		if !bytes.Contains(logs.Bytes(), []byte(`"prefixStart":true`)) {
+			t.Errorf("combined open not used: %s", logs.String())
+		}
+	}()
+	apps := appStack(t, ctx, wire)
+	for i, host := range []string{"1.1.1.1", "2606:4700:4700::1111"} {
+		proto := ipv4.ProtocolNumber
+		if i == 1 {
+			proto = ipv6.ProtocolNumber
+		}
+		dst := tcpip.FullAddress{Addr: netip.MustParseAddr(host), Port: 443, NIC: 1}
+		c, err := gonet.DialContextTCP(ctx, apps, dst, proto)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.SetDeadline(time.Now().Add(6 * time.Second))
+		payload := make([]byte, 1048811)
+		rand.Read(payload)
+		wrote := make(chan error, 1)
+		go func() {
+			_, err := io.Copy(c, bytes.NewReader(payload))
+			if err == nil {
+				err = c.CloseWrite()
+			}
+			wrote <- err
+		}()
+		got, err := io.ReadAll(io.LimitReader(c, int64(len(payload)+1)))
+		c.Close()
+		if e := <-wrote; e != nil || err != nil || !bytes.Equal(got, payload) {
+			s := apps.Stats().TCP
+			t.Logf("app rx %d tx %d errors %d", s.ValidSegmentsReceived.Value(), s.SegmentsSent.Value(), s.SegmentSendErrors.Value())
+			t.Fatalf("TCP family %d %d bytes, %v %v", i, len(got), err, e)
+		}
+		if !fault.cut.Load() || dials.Load() != int64(i+1) {
+			t.Fatal("interruption skipped or target reconnected")
+		}
+		t.Logf("TCP %s verified %d bytes", protoName(i), len(got))
+		var conns []*gonet.UDPConn
+		for range 2 {
+			conn, err := gonet.DialUDP(apps, nil, &dst, proto)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conns = append(conns, conn)
+			conn.SetDeadline(time.Now().Add(6 * time.Second))
+		}
+		for _, length := range []int{8, 1200, 1350} {
+			for j, conn := range conns {
+				if _, err := conn.Write(bytes.Repeat([]byte{byte(j + 1)}, length)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for j, conn := range conns {
+				var b [1500]byte
+				n, err := conn.Read(b[:])
+				if err != nil || !bytes.Equal(b[:n], bytes.Repeat([]byte{byte(j + 1)}, length)) {
+					t.Fatalf("datagram family %d stream %d received %d: %v", i, j, n, err)
+				}
+			}
+		}
+		for _, conn := range conns {
+			conn.Close()
+		}
+		t.Logf("UDP %s verified two simultaneous flows", protoName(i))
+	}
+}
+
+func appStack(t *testing.T, ctx context.Context, wire *device) *stack.Stack {
+	t.Helper()
+	ctx, cancel := context.WithCancel(ctx)
+	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol}})
+	nic := channel.New(256, packet.MTU, "")
+	if err := s.CreateNIC(1, nic); err != nil {
+		t.Fatal(err)
+	}
+	for _, ip := range []string{"192.0.2.5", "fd00::5"} {
+		addr := netip.MustParseAddr(ip)
+		p := ipv4.ProtocolNumber
+		if addr.Is6() {
+			p = ipv6.ProtocolNumber
+		}
+		if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: p, AddressWithPrefix: netip.PrefixFrom(addr, addr.BitLen())}, stack.AddressProperties{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}, {Destination: header.IPv6EmptySubnet, NIC: 1}})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			pkt := nic.ReadContext(ctx)
+			if pkt == nil {
+				return
+			}
+			v := pkt.ToView()
+			pkt.DecRef()
+			_, err := wire.Write(v.AsSlice())
+			v.Release()
+			if err != nil {
+				if ctx.Err() == nil && !errors.Is(err, os.ErrClosed) {
+					t.Errorf("app write: %v", err)
+				}
+				return
+			}
+		}
+	})
+	wg.Go(func() {
+		var b [packet.MTU]byte
+		for {
+			n, err := wire.Read(b[:])
+			if err != nil {
+				return
+			}
+			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(bytes.Clone(b[:n]))})
+			proto := ipv4.ProtocolNumber
+			if b[0]>>4 == 6 {
+				proto = ipv6.ProtocolNumber
+			}
+			nic.InjectInbound(proto, pkt)
+			pkt.DecRef()
+		}
+	})
+	t.Cleanup(func() { cancel(); wire.Close(); wg.Wait(); s.Destroy(); nic.Close() })
+	return s
+}
+
+func protoName(i int) string { return []string{"IPv4", "IPv6"}[i] }
+
+type interruptDownload struct {
+	*relay.Gateway
+	armed atomic.Bool
+	cut   atomic.Bool
+}
+
+func (g *interruptDownload) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && g.armed.CompareAndSwap(false, true) {
+		w = &partialFrame{ResponseWriter: w, cut: &g.cut}
+	}
+	g.Gateway.ServeHTTP(w, r)
+}
+
+type partialFrame struct {
+	http.ResponseWriter
+	cut  *atomic.Bool
+	sent int
+}
+
+func (w *partialFrame) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *partialFrame) Write(b []byte) (int, error) {
+	if w.sent >= 128<<10 && len(b) > 4 {
+		w.cut.Store(true)
+		n, _ := w.ResponseWriter.Write(b[:len(b)/2])
+		return n, io.ErrUnexpectedEOF
+	}
+	n, err := w.ResponseWriter.Write(b)
+	w.sent += n
+	return n, err
+}
+
+// TCP and UDP use independent ephemeral port ranges. Only retry when
+// setup collides, before the core is started or traffic is exchanged.
+func openPair(t *testing.T) (net.Listener, net.PacketConn) {
+	t.Helper()
+	for range 10 {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pc, err := net.ListenPacket("udp4", ln.Addr().String())
+		if err == nil {
+			return ln, pc
+		}
+		ln.Close()
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal("no free loopback TCP/UDP pair")
+	return nil, nil
+}

@@ -102,6 +102,7 @@ func openUDP(parent context.Context, cfg *tls.Config, remote, handle string, epo
 }
 
 type udpClient struct {
+	receive                 func(netip.AddrPort, []byte) error
 	local                   *net.UDPConn
 	peer                    atomic.Pointer[netip.AddrPort]
 	current                 atomic.Pointer[udpLink]
@@ -117,89 +118,33 @@ func associate(parent context.Context, control net.Conn, expected netip.AddrPort
 		return
 	}
 	defer local.Close()
-	started := time.Now()
 	c := udpClient{local: local}
-	var resumes, stalls int
-	var handle string
-	if config.AlternateRemote != "" {
-		handle = "new"
-	}
-	established := false
-	alternate := false
+	session := udpStats{started: time.Now()}
 	if config.Stats {
-		defer func() {
-			json.NewEncoder(os.Stderr).Encode(map[string]any{
-				"udp": true, "established": established, "alternate": alternate,
-				"durationMs": time.Since(started).Milliseconds(), "sent": c.sent.Load(), "received": c.received.Load(), "localDrops": c.dropped.Load(),
-				"resumes": resumes, "stalls": stalls, "resumable": validHandle(handle),
-			})
-		}()
+		defer session.log(&c)
 	}
-	link, err := openUDP(ctx, cfg, config.Remote, handle, 0, config.Interface)
-	if err != nil && err != ErrDenied && config.AlternateRemote != "" && ctx.Err() == nil {
-		alternate = true
-		link, err = openUDP(ctx, cfg, config.AlternateRemote, handle, 0, config.Interface)
-	}
+	link, err := session.open(ctx, cfg, config)
 	if err != nil {
 		socksReply(control, 5)
 		return
 	}
-	handle = link.handle
 	response := udpHeader(nil, local.LocalAddr().(*net.UDPAddr).AddrPort())
 	response[0] = 5
 	if _, err = control.Write(response); err != nil {
 		link.conn.CloseWithError(0, "")
 		return
 	}
-	established = true
+	session.established = true
 	var workers sync.WaitGroup
 	workers.Go(func() {
 		var b [1]byte
 		control.Read(b[:])
 		cancel()
 	})
-	var epoch uint64
-	var recent []time.Time
-	for {
-		baseline := c.sent.Load()
-		c.current.Store(link)
-		if epoch == 0 {
-			workers.Go(func() { c.readLocal(ctx, expected); cancel() })
-		}
-		stalled := c.run(ctx, link, baseline)
-		if stalled {
-			stalls++
-		}
-		if handle == "" || ctx.Err() != nil {
-			break
-		}
-		now := time.Now()
-		for len(recent) > 0 && now.Sub(recent[0]) > time.Minute {
-			recent = recent[1:]
-		}
-		if len(recent) >= 6 {
-			break
-		}
-		recent = append(recent, now)
-		// Prefer the other family, then the original if the backup is down.
-		// Every attempt gets a higher epoch even if the prior response was lost.
-		for range 2 {
-			epoch++
-			alternate = !alternate
-			remote := config.Remote
-			if alternate {
-				remote = config.AlternateRemote
-			}
-			link, err = openUDP(ctx, cfg, remote, handle, epoch, config.Interface)
-			if err == nil || err == ErrDenied || ctx.Err() != nil {
-				break
-			}
-		}
-		if err != nil {
-			break
-		}
-		resumes++
-	}
+	session.resumes, session.stalls, session.alternate = c.maintain(ctx, cfg, config, link, session.alternate, func() {
+		workers.Go(func() { c.readLocal(ctx, expected); cancel() })
+	})
+
 	cancel()
 	local.Close()
 	control.Close()
@@ -239,7 +184,15 @@ func (c *udpClient) readLocal(ctx context.Context, expected netip.AddrPort) {
 	}
 }
 
-func (c *udpClient) deliver(_ netip.AddrPort, packet, _ []byte) {
+func (c *udpClient) deliver(src netip.AddrPort, packet, payload []byte) {
+	if c.receive != nil {
+		if c.receive(src, payload) != nil {
+			c.dropped.Add(1)
+		} else {
+			c.received.Add(1)
+		}
+		return
+	}
 	if p := c.peer.Load(); p != nil {
 		if _, err := c.local.WriteToUDPAddrPort(packet, *p); err == nil {
 			c.received.Add(1)
@@ -323,4 +276,85 @@ func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled b
 			sent, rx = now, stats.PacketsReceived
 		}
 	}
+}
+
+// Both the local adapter and packet core reuse the same authenticated
+// attachment and recovery budget. Each flow owns its destination sockets.
+func (c *udpClient) maintain(ctx context.Context, cfg *tls.Config, config ClientConfig, link *udpLink, alt bool, onReady func()) (resumes, stalls int, alternate bool) {
+	alternate = alt
+	handle := link.handle
+	var err error
+	var epoch uint64
+	var recent []time.Time
+	for {
+		baseline := c.sent.Load()
+		c.current.Store(link)
+		if epoch == 0 {
+			onReady()
+		}
+		stalled := c.run(ctx, link, baseline)
+		if stalled {
+			stalls++
+		}
+		if handle == "" || ctx.Err() != nil {
+			break
+		}
+		now := time.Now()
+		for len(recent) > 0 && now.Sub(recent[0]) > time.Minute {
+			recent = recent[1:]
+		}
+		if len(recent) >= 6 {
+			break
+		}
+		recent = append(recent, now)
+		// Prefer the other family, then the original if the backup is down.
+		// Every attempt gets a higher epoch even if the prior response was lost.
+		for range 2 {
+			epoch++
+			alternate = !alternate
+			remote := config.Remote
+			if alternate {
+				remote = config.AlternateRemote
+			}
+			link, err = openUDP(ctx, cfg, remote, handle, epoch, config.Interface)
+			if err == nil || err == ErrDenied || ctx.Err() != nil {
+				break
+			}
+		}
+		if err != nil {
+			break
+		}
+		resumes++
+	}
+	return
+}
+
+type udpStats struct {
+	started                           time.Time
+	established, alternate, resumable bool
+	resumes, stalls                   int
+}
+
+func (s *udpStats) log(c *udpClient) {
+	json.NewEncoder(os.Stderr).Encode(map[string]any{
+		"udp": true, "established": s.established, "alternate": s.alternate,
+		"durationMs": time.Since(s.started).Milliseconds(), "sent": c.sent.Load(),
+		"received": c.received.Load(), "localDrops": c.dropped.Load(),
+		"resumes": s.resumes, "stalls": s.stalls, "resumable": s.resumable,
+	})
+}
+func (s *udpStats) open(ctx context.Context, cfg *tls.Config, config ClientConfig) (*udpLink, error) {
+	handle := ""
+	if config.AlternateRemote != "" {
+		handle = "new"
+	}
+	l, err := openUDP(ctx, cfg, config.Remote, handle, 0, config.Interface)
+	if err != nil && err != ErrDenied && handle != "" && ctx.Err() == nil {
+		s.alternate = true
+		l, err = openUDP(ctx, cfg, config.AlternateRemote, handle, 0, config.Interface)
+	}
+	if err == nil {
+		s.resumable = validHandle(l.handle)
+	}
+	return l, err
 }

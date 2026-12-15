@@ -1,0 +1,83 @@
+# Native packet core for macOS
+
+`continuity-core` is a foreground process for a trusted host application.
+The parent supplies a packet device and handles address assignment, routes,
+system DNS and recovery after exit. The core does not install or edit them.
+The packet stack uses gVisor. Exchange owns the remote sessions, retry
+policy, replay window, acknowledgements and path selection. The transport
+uses TLS and HTTP/2 or HTTP/3. There is no local proxy listener.
+
+## Parent contract
+
+Run `continuity-core CONFIG.json` with a connected datagram descriptor
+inherited as fd 3. Each datagram contains a 32-bit big-endian Darwin
+address family followed by one IPv4 or IPv6 packet, MTU 1500. The process
+sets nonblocking mode on that descriptor. Give it exclusive use of the
+device. Send SIGTERM and wait for exit to stop it. The parent must handle
+unexpected exit and network changes. There is no automatic route rollback
+or kill switch in the child. Process startup alone does not establish
+gateway reachability.
+
+Use the [gateway setup](GATEWAY.md) with a device authorized for web
+access. An example with documentation addresses follows. Replace the
+remote address and the uplink name for the test network.
+
+```json
+{
+  "interface": "en0",
+  "identity": ".local/device",
+  "server_certificate": ".local/gateway.pem",
+  "remote": "192.0.2.10:443",
+  "alternate_remote": "[2001:db8::10]:443",
+  "limit": 12,
+  "udp": true,
+  "stats": true
+}
+```
+
+The alternate address is optional and must reach the same gateway process
+with a matching certificate. The interface is the physical uplink. The
+core accepts TCP to public IPs on 80 and 443. UDP to public IPs on 443
+requires permission at both ends. Each UDP flow has its own attachment.
+The shared admission limit is 1–64 flows, default 12. Budget gateway slots
+for DNS too. Unsupported destinations have no direct forwarding path.
+The host can still send traffic outside the device if routing is incomplete.
+
+`queue_start` opts into the combined initial upload on a verified warm
+path for TCP/443. `slow_download_kbps` is optional. Both default to off.
+With `stats` enabled, completed sessions emit JSON on standard error.
+The counters describe local handling and retries. They do not measure
+delivery to the final application.
+
+## Optional DNS
+
+Set `dns_https_ip` to a public IP literal for a DNS-over-HTTPS resolver
+serving `/dns-query` on 443 with a publicly trusted certificate for
+that IP. No resolver is selected by default. The host may direct DNS to
+`192.0.2.53` and `2001:db8::53` inside the device. These addresses
+accept both UDP and TCP on 53, independently of the external UDP switch.
+
+The inner HTTPS connection goes through Exchange. The resolver sees the
+questions. The gateway sees the resolver address. The core never resolves
+a bootstrap hostname, follows a redirect or tries a host resolver on
+failure. A mismatched question, invalid ID or failed lookup returns
+SERVFAIL. Oversized UDP replies request a TCP retry. Only single-question
+IN queries of at most 4096 bytes are supported.
+
+## Isolated verification
+
+```sh
+make build
+CONTINUITY_CORE_BINARY="$PWD/dist/continuity-core" \
+  go test -count=30 -run '^TestPacketProcess$' ./cmd/continuity-core
+go test -race -run '^TestNativeDNS$' ./internal/relay
+```
+
+The process test uses a datagram socket pair in utun framing. A second IP
+stack represents the apps. A loopback gateway interrupts a download within
+a frame after at least 128 KiB. The test compares all echoed bytes, counts
+target connections and checks concurrent UDP flows to the same target.
+The DNS test uses an isolated TLS trust root and a local resolver fixture.
+Neither test changes system routes, connects to a public target or measures
+an ISP link. Physical utun, sleep and wake, changing uplinks, and sustained
+real-world performance still require separate validation.
