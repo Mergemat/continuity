@@ -182,15 +182,17 @@ func (s *receipts) echoUDP(echo *net.UDPConn, started time.Time) {
 	}
 }
 
-// Only the temporary fixture limits which carrier gets a grant. Data
-// still goes through an unmodified production gateway and managed core.
+// The initial grant is only a hint. A handover can try a different
+// carrier without another probe, so limit ordered attachments too.
 type carrierGrant struct {
 	*relay.Gateway
 	h2 bool
 }
 
 func (g carrierGrant) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodHead && r.URL.Path == "/packet" && r.Header.Get(link.UDPDeliveryHeader) != "" && (r.ProtoMajor == 2) != g.h2 {
+	probe := r.Method == http.MethodHead && r.URL.Path == "/packet"
+	attachment := r.URL.Path == "/udp" && (r.Method == http.MethodPost || r.Method == http.MethodConnect)
+	if (probe || attachment) && r.Header.Get(link.UDPDeliveryHeader) != "" && (r.ProtoMajor == 2) != g.h2 {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}

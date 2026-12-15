@@ -10,7 +10,9 @@ See [measured trials](TRIALS.md) for upload, reply repair and ordered
 delivery results, and [selective recovery](SELECTIVE.md) for the latest
 three-way comparison. [High-rate bursts](BATCH.md) and [receive queues](QUEUES.md)
 report deadline counts and local drops. See [timed replies](DIRECTION.md)
-for relative delay in each direction. [Seeded synthetic loss](LOSS.md)
+for relative delay in each direction, [gateway timing](GATEWAY-UDP.md)
+for reply queues on Linux and [paced carriers](PACED.md) for the
+100-packet/s comparison. [Seeded synthetic loss](LOSS.md)
 and [sender history](RATE.md) cover retry cost and restoration delay
 under repeatable loss patterns.
 
@@ -255,7 +257,10 @@ on loopback, or pass `-udp-stats` to the temporary gateway. The
 [gateway timing log](../../GATEWAY.md#gateway-udp-timing-logs)
 counts both warmup and measured packets. On macOS the kernel receive
 age is unavailable. On Linux, check the number of timestamped samples
-before interpreting a zero age. Wait at least one full reporting interval
+before interpreting a zero age. The gateway also reports kernel socket
+drops on supported Linux sockets. After overload, send a fresh probe and
+read its result to give the kernel a chance to report earlier drops.
+Wait at least one full reporting interval
 after the run or capture the final flush when shutting down.
 
 To compare reply queue sizes on the gateway use `-reply-buffer-kib`
@@ -268,7 +273,9 @@ The third command restricts ordered delivery to HTTP/2. For either a
 fast burst or a batch in `udp-stream`, `CONTINUITY_LAB_CARRIER=h2` or
 `h3` requires the corresponding report. A remote test also needs
 `-stream-carrier h2` or `-stream-carrier h3` on the temporary server.
-An empty setting allows automatic selection.
+The fixture restricts ordered openings and resumes too. A rejected
+carrier change can therefore end the flow. Leave both settings empty
+to test automatic selection and handover.
 
 To build the three [queue variants](QUEUES.md) locally with Go, Python 3
 and macOS signing tools, choose a new output directory.
