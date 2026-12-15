@@ -1,0 +1,8 @@
+dist/
+.local/
+*.key
+*.pem
+*.p12
+*.pfx
+.env*
+.DS_Store
