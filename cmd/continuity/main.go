@@ -15,6 +15,7 @@ import (
 	"github.com/Mergemat/continuity/internal/buildinfo"
 	"github.com/Mergemat/continuity/internal/identity"
 	"github.com/Mergemat/continuity/internal/relay"
+	"github.com/Mergemat/continuity/internal/setup"
 )
 
 func main() {
@@ -45,9 +46,29 @@ func load(file string, dst any) error {
 	}
 	return nil
 }
+
+const usage = `Continuity   ·   Run your own gateway
+
+From a Mac with Celare
+  continuity setup root@YOUR_VPS      Install, pair and test
+  continuity setup --help             Ports, profile name and dry run
+
+Manual operation
+  continuity serve SERVER.json        Start a gateway
+  continuity connect CLIENT.json      Start a local client
+  continuity keygen -id PREFIX        Create a device identity
+  continuity local-link CLIENT.json   Print a local bridge link
+
+Run continuity --version for the build ID.
+https://github.com/Mergemat/continuity#readme`
+
 func run(ctx context.Context, args []string) error {
-	if len(args) == 0 {
-		return errors.New("usage: continuity keygen -id PREFIX [-ips IP,IP] [-days N] | serve SERVER.json | connect CLIENT.json | local-link CLIENT.json")
+	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+		fmt.Println(usage)
+		return nil
+	}
+	if args[0] == "setup" {
+		return setup.Run(ctx, args[1:], os.Stdin, os.Stdout)
 	}
 	if args[0] == "keygen" {
 		flags := flag.NewFlagSet("keygen", flag.ContinueOnError)
@@ -55,6 +76,9 @@ func run(ctx context.Context, args []string) error {
 		ips := flags.String("ips", "127.0.0.1,::1", "server IPs for certificate verification")
 		days := flags.Int("days", identity.DefaultDays, "certificate lifetime in days (1-365)")
 		if err := flags.Parse(args[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
 			return err
 		}
 		if *id == "" || flags.NArg() != 0 {
@@ -62,8 +86,11 @@ func run(ctx context.Context, args []string) error {
 		}
 		return identity.GenerateForDays(*id, *ips, *days)
 	}
+	if args[0] != "serve" && args[0] != "connect" && args[0] != "local-link" {
+		return errors.New("unknown command. Run continuity --help")
+	}
 	if len(args) != 2 {
-		return errors.New("provide one JSON config file")
+		return fmt.Errorf("provide one JSON file for continuity %s", args[0])
 	}
 	switch args[0] {
 	case "serve":

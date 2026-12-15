@@ -7,6 +7,11 @@ import "fmt"
 var (
 	Version = "dev"
 	Commit  = "unknown"
+
+	// The macOS client pins both Linux archives at build time. No third-party
+	// installation script or second checksum download runs on the gateway.
+	LinuxAMD64SHA256 string
+	LinuxARM64SHA256 string
 )
 
 // PrintVersion handles the version option before any key, device or network I/O.

@@ -51,5 +51,18 @@ for target in macos-universal linux-amd64 linux-arm64; do
     )
     echo "Verified $target"
 done
+# A Mac on either architecture must fetch the same verified Linux release.
+cli="$work/macos-universal/continuity"
+"$cli" setup --dry-run root@192.0.2.10 | grep -Fq 'No files changed'
+"$cli" setup root@192.0.2.10 --dry-run --all-ports | grep -Fq 'All public'
+for cpu in arm64 x86_64; do
+    lipo "$cli" -thin "$cpu" -output "$work/cli-$cpu"
+    for linux in amd64 arm64; do
+        archive="continuity-$version-linux-$linux.tar.gz"
+        pin=$(awk -v f="$archive" '$2 == f {print $1}' "$work/expected")
+        test "${#pin}" -eq 64
+        grep -aFq "$pin" "$work/cli-$cpu"
+    done
+done
 CONTINUITY_CORE_BINARY="$work/macos-universal/continuity-core" \
     go test -count=1 -timeout=150s -run '^Test(Extended|Failover)?PacketProcess$' ./cmd/continuity-core

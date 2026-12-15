@@ -37,52 +37,62 @@ const DefaultDays = 7
 
 // GenerateForDays creates a fresh pinned identity with an explicit lifetime.
 func GenerateForDays(id, ips string, days int) error {
+	cert, key, err := NewPair(ips, days)
+	if err != nil {
+		return err
+	}
+	save := func(path string, block *pem.Block) error {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		err = pem.Encode(f, block)
+		return errors.Join(err, f.Close())
+	}
+	if err := save(id+".key", key); err != nil {
+		return err
+	}
+	if err := save(id+".pem", cert); err != nil {
+		return err
+	}
+	fmt.Printf("public certificate SHA-256 %x\n", sha256.Sum256(cert.Bytes))
+	return nil
+}
+
+// NewPair generates a leaf certificate and its private key without writing
+// files or printing a fingerprint. Only the certificate may be shared.
+func NewPair(ips string, days int) (certificate, privateKey *pem.Block, err error) {
 	if days < 1 || days > 365 {
-		return errors.New("certificate validity must be between 1 and 365 days")
+		return nil, nil, errors.New("certificate validity must be between 1 and 365 days")
 	}
 	var addresses []net.IP
 	for _, text := range strings.Split(ips, ",") {
 		ip, err := LiteralIP(strings.TrimSpace(text))
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		addresses = append(addresses, net.IP(ip.AsSlice()))
 	}
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	cert := &x509.Certificate{SerialNumber: serial, IPAddresses: addresses,
 		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Duration(days) * 24 * time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}}
 	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, key)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	raw, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	save := func(path, kind string, data []byte) error {
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err != nil {
-			return err
-		}
-		err = pem.Encode(f, &pem.Block{Type: kind, Bytes: data})
-		return errors.Join(err, f.Close())
-	}
-	if err := save(id+".key", "PRIVATE KEY", raw); err != nil {
-		return err
-	}
-	if err := save(id+".pem", "CERTIFICATE", der); err != nil {
-		return err
-	}
-	fmt.Printf("public certificate SHA-256 %x\n", sha256.Sum256(der))
-	return nil
+	return &pem.Block{Type: "CERTIFICATE", Bytes: der}, &pem.Block{Type: "PRIVATE KEY", Bytes: raw}, nil
 }
 
 type Pin = [sha256.Size]byte

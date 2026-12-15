@@ -11,8 +11,8 @@ def go(*args):
 
 def collect(directory, name):
     entries = [p for p in Path(directory).iterdir()
-               if p.name.upper() in {"LICENSE", "LICENSE.MD", "NOTICE", "PATENTS"}]
-    if not any(p.name.upper().startswith("LICENSE") for p in entries):
+               if p.name.upper() in {"LICENSE", "LICENSE.MD", "COPYING", "NOTICE", "PATENTS"}]
+    if not any(p.name.upper() in {"LICENSE", "LICENSE.MD", "COPYING"} for p in entries):
         raise SystemExit(f"Missing license for {name}")
     for entry in sorted(entries):
         text = "\n".join(line.rstrip() for line in entry.read_text().strip().splitlines())

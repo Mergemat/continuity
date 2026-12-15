@@ -50,8 +50,8 @@ work=$(mktemp -d "$dist/.release.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 info=github.com/Mergemat/continuity/internal/buildinfo
-"${MAKE:-make}" DIST="$work" macos linux \
-    GO_LDFLAGS="-s -w -X $info.Version=$version -X $info.Commit=$commit"
+flags="-s -w -X $info.Version=$version -X $info.Commit=$commit"
+"${MAKE:-make}" DIST="$work" linux GO_LDFLAGS="$flags"
 cd "$work"
 
 # Keep only the named executables. Normalizing the ustar headers and gzip
@@ -72,7 +72,6 @@ package() (
     gzip -n "../${archive%.gz}"
 )
 
-package "$1" macos-universal continuity continuity-check continuity-core
 for arch in amd64 arm64; do
     mkdir "linux-$arch"
     for bin in continuity continuity-check; do
@@ -81,6 +80,12 @@ for arch in amd64 arm64; do
 done
 package "$2" linux-amd64 continuity continuity-check
 package "$3" linux-arm64 continuity continuity-check
+# Verify the Linux payload on the VPS against the digests carried by the Mac CLI.
+amd64=$(shasum -a 256 "$2" | cut -d' ' -f1)
+arm64=$(shasum -a 256 "$3" | cut -d' ' -f1)
+(cd "$root" && "${MAKE:-make}" DIST="$work" macos \
+    GO_LDFLAGS="$flags -X $info.LinuxAMD64SHA256=$amd64 -X $info.LinuxARM64SHA256=$arm64")
+package "$1" macos-universal continuity continuity-check continuity-core
 shasum -a 256 "$@" > checksums.txt
 chmod 644 "$@" checksums.txt
 for file in "$@" checksums.txt; do

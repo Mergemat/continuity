@@ -1,0 +1,299 @@
+# Embedded after the setup command's quoted arguments, sent to sh -s over SSH.
+set -eu
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+command -v python3 >/dev/null || { echo 'Continuity needs Python 3.8+ on the VPS.' >&2; exit 1; }
+exec python3 -I - "$version" "$sha_amd64" "$sha_arm64" "$port" "$address" "$device_cert" "$device" "${all_ports:-false}" <<'PY'
+import base64
+import grp
+import hashlib
+import io
+import ipaddress
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.request
+
+home = Path('/opt/continuity-gateway')
+state = home / 'state'
+binary = home / 'continuity'
+unit = Path('/etc/systemd/system/continuity-gateway.service')
+enabled = unit.parent / 'multi-user.target.wants' / unit.name
+service = f"""# Managed by Continuity setup
+[Unit]
+Description=Continuity gateway
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+User=continuity-gateway
+LoadCredential=gateway.key:{state}/gateway.key
+LoadCredential=gateway.pem:{state}/gateway.pem
+LoadCredential=device.pem:{state}/device.pem
+LoadCredential=server.json:{state}/server.json
+WorkingDirectory=%d
+ExecStart={binary} serve server.json
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def systemctl(*args):
+    result = subprocess.run(['systemctl', '--no-pager', *args], stdout=subprocess.PIPE,
+                            stdin=subprocess.DEVNULL, text=True, timeout=60)
+    absent = args[0] == 'show' and result.returncode == 4 and 'LoadState=not-found' in result.stdout.splitlines()
+    require(result.returncode == 0 or absent, 'systemctl ' + ' '.join(args) + ' failed. Check systemd and journalctl -u ' + unit.name)
+    return result.stdout.strip()
+
+
+def status():
+    fields = 'LoadState,FragmentPath,DropInPaths,ActiveState,MainPID'
+    output = systemctl('show', '--property=' + fields, unit.name)
+    return dict(line.split('=', 1) for line in output.splitlines())
+
+
+def literal(value):
+    require(re.fullmatch('[0-9a-fA-F:.]+', value), 'Expected a numeric VPS IP address.')
+    ip = ipaddress.ip_address(value)
+    ip = getattr(ip, 'ipv4_mapped', None) or ip
+    require(not (ip.is_unspecified or ip.is_multicast or ip.is_link_local or ip.is_loopback
+                 or str(ip) == '255.255.255.255'),
+            'Use a reachable, unicast VPS IP address.')
+    return ip
+
+
+def certificate(pem):
+    # Never return or store extra PEM blocks, including a trailing private key.
+    try:
+        text = pem.decode('ascii')
+        der = ssl.PEM_cert_to_DER_cert(text)
+        if ssl.DER_cert_to_PEM_cert(der) != text:
+            raise ValueError()
+        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata=text)
+    except (ValueError, ssl.SSLError) as error:
+        raise RuntimeError('Expected exactly one public certificate.') from error
+    return pem
+
+
+def download(version, arch, digest):
+    name = f'continuity-{version}-linux-{arch}.tar.gz'
+    url = f'https://github.com/Mergemat/continuity/releases/download/v{version}/{name}'
+    print('Downloading and verifying ' + name, file=sys.stderr)
+    limit = 64 * 1024 * 1024
+    with urllib.request.urlopen(url, timeout=45) as response:
+        require(response.geturl().startswith('https://'), 'Release download requires HTTPS.')
+        data = response.read(limit + 1)
+    require(len(data) <= limit and hashlib.sha256(data).hexdigest() == digest,
+            'Linux archive checksum mismatch. No binary was run.')
+    # Only read the expected regular file, never extract paths from the archive.
+    with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as archive:
+        entry = archive.getmember('continuity')
+        require(entry.isfile() and 0 < entry.size <= limit, 'Invalid Linux release binary.')
+        return archive.extractfile(entry).read()
+
+
+def check_port(ip, port):
+    for proto, kind in [('TCP', socket.SOCK_STREAM), ('UDP', socket.SOCK_DGRAM)]:
+        with socket.socket(socket.AF_INET if ip.version == 4 else socket.AF_INET6, kind) as sock:
+            try:
+                sock.bind((str(ip), port))
+            except OSError as error:
+                raise RuntimeError(f'Cannot bind {proto} port {port} on {ip}: {error}. Choose a free port.') from error
+
+
+def listening(pid, port):
+    # A running process alone does not mean it has acquired both sockets.
+    proc = Path('/proc') / pid
+    try:
+        sockets = {os.readlink(fd) for fd in (proc / 'fd').iterdir()}
+        for proto in ['tcp', 'udp']:
+            found = False
+            for table in (proc / 'net' / proto, proc / 'net' / (proto + '6')):
+                if not table.exists():
+                    continue
+                for line in table.read_text().splitlines()[1:]:
+                    row = line.split()
+                    if (row[1].endswith(f':{port:04X}') and f'socket:[{row[9]}]' in sockets
+                            and (proto == 'udp' or row[3] == '0A')):
+                        found = True
+            if not found:
+                return False
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def start(port):
+    systemctl('start', unit.name)
+    for _ in range(30):
+        current = status()
+        if current.get('ActiveState') == 'active' and listening(current['MainPID'], port):
+            return
+        time.sleep(0.2)
+    raise RuntimeError(f'Gateway failed to listen on TCP and UDP {port}. Check journalctl -u {unit.name}.')
+
+
+def regular(path):
+    require(not path.is_symlink() and path.is_file() and path.stat().st_uid == os.geteuid()
+            and not path.stat().st_mode & 0o022, f'Conflicting or unsafe file {path}.')
+    return path.read_bytes()
+
+
+def trusted_directory(folder):
+    require(not folder.is_symlink() and folder.is_dir() and folder.stat().st_uid == os.geteuid()
+            and not folder.stat().st_mode & 0o022, f'Missing or unsafe directory {folder}.')
+
+
+def manifest(settings):
+    require(not (state / 'gateway.key').lstat().st_mode & 0o077, 'Gateway key permissions must be private.')
+    hashes = {p.name: hashlib.sha256(regular(p)).hexdigest()
+              for p in (binary, state / 'gateway.key', state / 'gateway.pem')}
+    return json.dumps(dict(settings, hashes=hashes), sort_keys=True).encode()
+
+
+def provision(settings, pem, ip, port, arch):
+    bind = f'[{ip}]:{port}' if ip.version == 6 else f'{ip}:{port}'
+    grant = dict(certificate='device.pem', web=True, udp=True, limit=12)
+    if settings['all_ports']:
+        grant.update(tcp_ports='1-52,54-65535', udp_ports='1-52,54-65535')
+    config = json.dumps(dict(listen=bind, identity='gateway', devices=[grant])).encode()
+    for folder in (home.parent, unit.parent, enabled.parent):
+        trusted_directory(folder)
+    current = status()
+    require(not current.get('DropInPaths') and not os.path.lexists(str(unit) + '.d'),
+            'Existing systemd overrides conflict with Continuity setup.')
+    if os.path.lexists(home):
+        for folder in (home, state):
+            trusted_directory(folder)
+        require(current.get('FragmentPath') == str(unit) and regular(unit) == service.encode()
+                and enabled.is_symlink() and os.readlink(enabled) == str(unit),
+                'Existing gateway service differs. Refusing to replace it.')
+        require(regular(state / 'device.pem') == pem, 'Gateway already belongs to another device.')
+        require(regular(state / 'server.json') == config and regular(state / 'managed.json') == manifest(settings),
+                'Existing gateway settings, device, version or files differ. Nothing was changed.')
+        if current.get('ActiveState') != 'active':
+            check_port(ip, port)
+            start(port)
+        else:
+            require(listening(current['MainPID'], port), 'Existing gateway is not listening on both TCP and UDP.')
+        return
+
+    require(current.get('LoadState') == 'not-found' and not os.path.lexists(unit)
+            and not os.path.lexists(enabled), f'Existing {unit.name} conflicts with this setup.')
+    # DynamicUser would otherwise reuse a static account and its privileges.
+    for lookup in (pwd.getpwnam, grp.getgrnam):
+        try:
+            lookup(unit.stem)
+        except KeyError:
+            continue
+        raise RuntimeError(f'Existing account or group {unit.stem} conflicts with this setup.')
+    check_port(ip, port)
+    contents = download(settings['version'], arch, settings['archive'])
+    home.mkdir(mode=0o700)
+    wrote_unit = linked = starting = False
+    try:
+        state.mkdir(mode=0o700)
+        binary.write_bytes(contents)
+        binary.chmod(0o755)
+        (state / 'device.pem').write_bytes(pem)
+        (state / 'server.json').write_bytes(config)
+        subprocess.run([str(binary), 'keygen', '-id', 'gateway', '-ips', settings['address'], '-days', '90'],
+                       cwd=state, check=True, stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=15)
+        certificate(regular(state / 'gateway.pem'))
+        (state / 'managed.json').write_bytes(manifest(settings))
+        home.chmod(0o755)
+        with unit.open('x') as f:
+            wrote_unit = True
+            f.write(service)
+        unit.chmod(0o644)
+        # Create only the one enablement link we own, without replacing aliases.
+        enabled.symlink_to(unit)
+        linked = True
+        systemctl('daemon-reload')
+        current = status()
+        require(current.get('FragmentPath') == str(unit) and not current.get('DropInPaths'),
+                'A different gateway service or systemd override is loaded.')
+        starting = True
+        start(port)
+    except BaseException:
+        if starting:
+            systemctl('stop', unit.name)
+        if linked:
+            enabled.unlink()
+        if wrote_unit:
+            unit.unlink()
+        shutil.rmtree(home)
+        if wrote_unit:
+            systemctl('daemon-reload')
+        raise
+
+
+def main(version, amd64, arm64, port, address, encoded, device, all_ports):
+    require(all_ports in ("true", "false"), "Invalid destination policy.")
+    require(os.geteuid() == 0, 'Run setup with a root SSH login to the VPS.')
+    require(sys.platform == 'linux' and sys.version_info >= (3, 8), 'Linux and Python 3.8+ are required.')
+    arch = {'x86_64': 'amd64', 'aarch64': 'arm64'}.get(os.uname().machine)
+    require(arch, 'Expected an x86_64 or aarch64 Linux VPS.')
+    require(re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?', version)
+            and len(version) <= 128, 'Invalid release version.')
+    require(all(re.fullmatch('[0-9a-fA-F]{64}', h) for h in (amd64, arm64)), 'Invalid archive checksum.')
+    require(re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}', device), 'Invalid device identifier.')
+    require(re.fullmatch('[1-9][0-9]{3,4}', port) and 1024 <= int(port) <= 65535, 'Choose a port from 1024 to 65535.')
+    require(len(encoded) <= 16384, 'Device certificate is too large.')
+    pem = certificate(base64.b64decode(encoded, validate=True))
+    ssh = os.environ.get('SSH_CONNECTION', '').split()
+    ip = literal(ssh[2] if len(ssh) == 4 else address)
+    address = str(literal(address) if address else ip)
+    require(shutil.which('systemctl'), 'The VPS needs systemd 247+ and systemctl.')
+    manager = re.match('[0-9]+', systemctl('show', '--property=Version', '--value'))
+    require(manager and int(manager[0]) >= 247, 'The VPS needs systemd 247+ for protected credentials.')
+    settings = dict(device=device, version=version, address=address, all_ports=all_ports == "true", archive=dict(amd64=amd64, arm64=arm64)[arch].lower())
+    provision(settings, pem, ip, int(port), arch)
+    public = certificate(regular(state / 'gateway.pem'))
+    print('CONTINUITY_READY', address, port, base64.b64encode(public).decode('ascii'))
+
+
+if __name__ == '__main__':
+    def interrupted(*_):
+        raise InterruptedError('SSH setup interrupted.')
+    signal.signal(signal.SIGHUP, interrupted)
+    signal.signal(signal.SIGTERM, interrupted)
+    try:
+        main(*sys.argv[1:])
+    except Exception as error:
+        sys.exit('Continuity setup failed: ' + str(error))
+PY
