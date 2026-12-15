@@ -150,7 +150,7 @@ func (n *Native) UDP(parent context.Context, conn net.Conn, dst netip.AddrPort) 
 	}
 	session.established = true
 	var readers sync.WaitGroup
-	session.resumes, session.stalls, session.alternate = c.maintain(ctx, n.tls, cfg, l, session.alternate, func() {
+	session.resumes, session.stalls, session.alternate = c.maintain(ctx, cfg, l, func() {
 		readers.Go(func() {
 			defer cancel()
 			var buf [maxPacket + 1]byte

@@ -65,7 +65,7 @@ func TestUDPSharedRecovery(t *testing.T) {
 		done[i] = make(chan int, 1)
 		clients[i].pool = pool
 		go func() {
-			resumes, _, _ := clients[i].maintain(child, cfg, l.client, link, false, func() { close(ready) })
+			resumes, _, _ := clients[i].maintain(child, l.client, link, func() { close(ready) })
 			done[i] <- resumes
 		}()
 		select {

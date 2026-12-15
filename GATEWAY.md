@@ -231,18 +231,43 @@ local program could win that race. Closing TCP releases the association.
   association. Destinations expire after 30 seconds without a client
   packet. A 60-second client inactivity timer limits the association.
   QUIC timeouts or other errors can end it earlier.
-* Each SOCKS association opens its own HTTP/3 connection. On a transport
-  failure during setup the client can try `alternate_remote` once,
-  allowing three seconds per address. An explicit rejection stops setup.
-  Compatible peers can recover active sessions as described below.
-  UDP requires HTTP/3 throughout.
-* With `"stats": true`, UDP summaries include `established`, `alternate`,
-  `durationMs`, `sent`, `received`, `localDrops`, `resumable`, `resumes`
-  and `stalls`. The last three track negotiation, completed reattachments
-  and failed reachability checks. `alternate` describes the last address
-  attempted. Summaries omit session handles and addresses. Counts describe
-  application packets handed off locally. They cannot measure end-to-end
-  loss or prove that the destination replied.
+* Each SOCKS association owns a private set of HTTP/3 connections.
+  The native packet core shares connections across sessions for the
+  same device and uplink. UDP requires HTTP/3 throughout.
+* With `"stats": true`, UDP summaries include `established`, `setupMs`,
+  `initialAlternate`, `openRetry`, `alternate`, `durationMs`, `sent`,
+  `received`, `localDrops`, `resumable`, `resumes` and `stalls`.
+  Setup ends at CONNECT acceptance or failure. For successful sessions
+  the two address flags describe the first and last attachments.
+  `openRetry` records a second CONNECT attempt after a transport error.
+  Summaries omit opening IDs, handles and addresses. Packet counters
+  measure local handoff. They cannot prove end-to-end delivery.
+
+### UDP startup
+
+With two addresses the preferred family gets a 100 ms head start on
+the QUIC handshake. Transport errors can start the other dial sooner.
+Only the first ready path sends CONNECT. A pending losing dial is
+canceled once no other flow needs it. An established connection may
+already carry other sessions and stays available. The packet core
+prefers the last address with a successful attachment.
+
+The first CONNECT response timeout scales with the measured round-trip
+time and variation, bounded between 550 ms and three seconds. One
+transport-level retry is allowed on the other address within a six-second
+overall budget. Explicit gateway rejections stop setup.
+
+For a new resumable session, the optional `Continuity-UDP-Open` header
+contains a random 128-bit lowercase hex value followed by `.0` on
+the first request or `.1` on its retry. Either can arrive first.
+The gateway scopes the value to the authenticated device and accepts
+the retry at most once. If the first request created a session but
+the response was lost, the second request replaces the first attachment
+in the same slot and returns the same server-issued handle. It cannot
+replace a session after application data or a resume. Closed IDs are
+remembered for 90 seconds. The opening ID is invalid on resume requests.
+Older gateways can ignore the new header and may consume another slot
+when the first response is lost. Upgrade the gateway first.
 
 ### UDP recovery
 
@@ -272,8 +297,11 @@ variation, bounded between 550 ms and four seconds. Idle applications
 generate no periodic probes. A brief interruption may be absorbed by
 QUIC. A silent upstream alone does not require a path change.
 
-On link failure or probe timeout the client tries the other family,
-then the prior family if the first attempt fails at transport level.
+On link failure or probe timeout the client gives the other family
+the same head start as at setup. If both handshakes time out it can
+try again within the six-second recovery budget. Only a CONNECT
+attempt advances the epoch. A lost response allows one new CONNECT
+on the other address with a higher epoch.
 There are at most six recovery cycles per minute. A rejection, exhausted
 retries or failure of both attempts closes the local association.
 Closing SOCKS normally sends `00` to release the session immediately.

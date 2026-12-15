@@ -49,16 +49,18 @@ func TestCoreChild(t *testing.T) {
 
 // Two distinct IP stacks communicate over real datagram descriptors.
 // Only the two loopback echo fixtures ever receive a network dial.
-func TestPacketProcess(t *testing.T)         { testPacketProcess(t, false) }
-func TestExtendedPacketProcess(t *testing.T) { testPacketProcess(t, true) }
+func TestPacketProcess(t *testing.T)         { testPacketProcess(t, false, false) }
+func TestExtendedPacketProcess(t *testing.T) { testPacketProcess(t, true, false) }
 
-func testPacketProcess(t *testing.T, extended bool) {
+func TestFailoverPacketProcess(t *testing.T) { testPacketProcess(t, true, true) }
+
+func testPacketProcess(t *testing.T, extended, failover bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	tmp := t.TempDir()
 	server, client := filepath.Join(tmp, "server"), filepath.Join(tmp, "client")
 	for _, k := range []string{server, client} {
-		if err := identity.Generate(k, "127.0.0.1"); err != nil {
+		if err := identity.Generate(k, "127.0.0.1,::1"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -121,7 +123,7 @@ func testPacketProcess(t *testing.T, extended bool) {
 	}}
 	gateway := relay.NewGateway(ctx, map[identity.Pin]relay.Policy{pins[0]: policy})
 	defer gateway.Close()
-	srv, pc := openPair(t)
+	srv, pc := openPair(t, "4", "127.0.0.1:0")
 	defer srv.Close()
 	defer pc.Close()
 	serverCtx, stopServer := context.WithCancel(ctx)
@@ -134,7 +136,16 @@ func testPacketProcess(t *testing.T, extended bool) {
 			t.Error(err)
 		}
 	}()
-	raw, _ := json.Marshal(relay.NativeConfig{Extended: extended, ClientConfig: relay.ClientConfig{Interface: "lo0", Identity: client, ServerCertificate: server + ".pem", Remote: srv.Addr().String(), UDP: true, QueueStart: true, Stats: true}})
+	remote, alt := srv.Addr().String(), ""
+	if failover {
+		// Both families have a route. The primary accepts no application
+		// traffic and silently discards all datagrams.
+		blackhole, silent := openPair(t, "6", "[::1]:0")
+		defer blackhole.Close()
+		defer silent.Close()
+		remote, alt = blackhole.Addr().String(), remote
+	}
+	raw, _ := json.Marshal(relay.NativeConfig{Extended: extended, ClientConfig: relay.ClientConfig{Interface: "lo0", Identity: client, ServerCertificate: server + ".pem", Remote: remote, AlternateRemote: alt, UDP: true, QueueStart: true, Stats: true}})
 	file := filepath.Join(tmp, "core.json")
 	if err = os.WriteFile(file, raw, 0600); err != nil {
 		t.Fatal(err)
@@ -226,6 +237,7 @@ func testPacketProcess(t *testing.T, extended bool) {
 			conns = append(conns, conn)
 			conn.SetDeadline(time.Now().Add(6 * time.Second))
 		}
+		start := time.Now()
 		for _, length := range []int{8, 1200, 1350} {
 			for j, conn := range conns {
 				if _, err := conn.Write(bytes.Repeat([]byte{byte(j + 1)}, length)); err != nil {
@@ -237,6 +249,13 @@ func testPacketProcess(t *testing.T, extended bool) {
 				n, err := conn.Read(b[:])
 				if err != nil || !bytes.Equal(b[:n], bytes.Repeat([]byte{byte(j + 1)}, length)) {
 					t.Fatalf("datagram family %d stream %d received %d: %v", i, j, n, err)
+				}
+			}
+			if failover && length == 8 {
+				elapsed := time.Since(start)
+				t.Logf("silent primary, pair %d, both first UDP echoes in %s", run+1, elapsed)
+				if elapsed > time.Second {
+					t.Fatal("UDP failover exceeded one second")
 				}
 			}
 		}
@@ -352,14 +371,14 @@ func (w *partialFrame) Write(b []byte) (int, error) {
 
 // TCP and UDP use independent ephemeral port ranges. Only retry when
 // setup collides, before the core is started or traffic is exchanged.
-func openPair(t *testing.T) (net.Listener, net.PacketConn) {
+func openPair(t *testing.T, family, address string) (net.Listener, net.PacketConn) {
 	t.Helper()
 	for range 10 {
-		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		ln, err := net.Listen("tcp"+family, address)
 		if err != nil {
 			t.Fatal(err)
 		}
-		pc, err := net.ListenPacket("udp4", ln.Addr().String())
+		pc, err := net.ListenPacket("udp"+family, ln.Addr().String())
 		if err == nil {
 			return ln, pc
 		}

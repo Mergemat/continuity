@@ -17,9 +17,10 @@ import (
 // Drop packets in both directions without returning socket errors.
 type udpSwitch struct {
 	net.PacketConn
-	mute   atomic.Bool
-	writes atomic.Int64
-	delay  atomic.Int64
+	mute        atomic.Bool
+	dropReplies atomic.Bool
+	writes      atomic.Int64
+	delay       atomic.Int64
 }
 
 func (s *udpSwitch) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -31,7 +32,7 @@ func (s *udpSwitch) ReadFrom(p []byte) (int, net.Addr, error) {
 	}
 }
 func (s *udpSwitch) WriteTo(p []byte, dst net.Addr) (int, error) {
-	if s.mute.Load() {
+	if s.mute.Load() || s.dropReplies.Load() {
 		return len(p), nil
 	}
 	s.writes.Add(1)

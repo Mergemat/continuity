@@ -43,6 +43,8 @@ address share one HTTP/3 connection within this instance. Each flow keeps
 a separate request stream, destination socket, quota slot and recovery
 state. A connection failure can affect all streams on it. With a working
 alternate address, each resumable flow can reattach independently.
+The core [selects a reachable address](GATEWAY.md#udp-startup) before
+opening a session and remembers successful attachments within this pool.
 Packets sent during an interruption can be lost.
 The shared admission limit is 1–64 flows, default 12. Budget gateway slots
 for DNS too. Unsupported destinations have no direct forwarding path.
@@ -99,18 +101,48 @@ IN queries of at most 4096 bytes are supported.
 ```sh
 make build
 CONTINUITY_CORE_BINARY="$PWD/dist/continuity-core" \
-  go test -count=30 -run '^Test(Extended)?PacketProcess$' ./cmd/continuity-core
-go test -race -run '^TestNativeDNS$' ./internal/relay
+  go test -count=30 -run '^Test(Extended|Failover)?PacketProcess$' ./cmd/continuity-core
+go test -race -v -run '^Test(NativeDNS|UDPFirstPacket|UDPLostOpeningResponse|UDPLostResumeResponse|UDPSingleReachableRecovery)$' ./internal/relay
 ```
 
 The process test uses a datagram socket pair in utun framing. A second IP
 stack represents the apps. A loopback gateway interrupts a download within
 a frame after at least 128 KiB. The test compares all echoed bytes, counts
 target connections and checks concurrent UDP flows to the same target.
+The failover case supplies an unresponsive primary IPv6 gateway and
+checks the first two concurrent UDP replies through IPv4 for every port
+pair. Separate tests drop the opening response with a one-session limit
+and interrupt a connection when only the alternate family is reachable.
 The DNS test uses an isolated TLS trust root and a local resolver fixture.
-Neither test changes system routes, connects to a public target or measures
+No test changes system routes, connects to a public target or measures
 an ISP link. Physical utun, sleep and wake, changing uplinks, and sustained
 real-world performance still require separate validation.
+
+### Local failover measurements
+
+The macOS loopback run on 2026-12-15 used a silent primary and a
+responsive alternate. Times below are milliseconds. The ordinary relay
+runs used the real QUIC transport and a local echo service. The Celare
+runs also used the managed child process and simulated IP device.
+
+| Event | Samples | Median | P95 |
+| --- | ---: | ---: | ---: |
+| First UDP echo, either primary family silent | 40 | 103.60 | 105.29 |
+| Second flow on the same path | 40 | 0.66 | 1.04 |
+| Delivery after an explicit connection close with one address reachable | 20 | 103.04 | 104.34 |
+| Delivery after loss of the opening response with a one-session quota | 20 | 553.59 | 554.50 |
+| Both initial UDP echoes through Celare with silent IPv6 | 20 | 107.53 | 110.29 |
+| Both echoes for subsequent pairs through Celare | 60 | 2.08 | 2.98 |
+
+The previous serial opener waited about 3002 ms on each of four
+first-echo checks. These timings isolate fallback overhead. The explicit
+close case starts at the close signal and excludes detecting a silent
+failure. No WAN throughput or ISP filtering was measured. To repeat
+the relay series and see per-trial times, run the following command.
+
+```sh
+go test -count=20 -v -run '^TestUDP(FirstPacket|LostOpeningResponse|SingleReachableRecovery)$' ./internal/relay
+```
 
 ## Supervised mode
 

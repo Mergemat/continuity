@@ -15,19 +15,23 @@ import (
 // destination flow gets its own CONNECT stream, reassembly and epoch.
 // Sharing stops at the authenticated QUIC transport.
 type udpPool struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	cfg     *tls.Config
-	device  string
-	mu      sync.Mutex
-	paths   map[string]*udpTransport
-	workers sync.WaitGroup
+	ctx       context.Context
+	cancel    context.CancelFunc
+	cfg       *tls.Config
+	device    string
+	mu        sync.Mutex
+	paths     map[string]*udpTransport
+	preferred string
+	workers   sync.WaitGroup
 }
 type udpTransport struct {
-	ready chan struct{}
-	conn  *quic.Conn
-	h3    *http3.ClientConn
-	err   error
+	// cancelDial and waiters are protected by udpPool.mu.
+	cancelDial context.CancelFunc
+	waiters    int
+	ready      chan struct{}
+	conn       *quic.Conn
+	h3         *http3.ClientConn
+	err        error
 }
 
 func newUDPPool(parent context.Context, cfg *tls.Config, device string) *udpPool {
@@ -74,7 +78,7 @@ func dialUDPPath(ctx context.Context, cfg *tls.Config, remote, device string) (*
 
 // A dial is tied to the owner, not the first waiting flow. The ready
 // channel publishes all three fields together to simultaneous openers.
-func (p *udpPool) acquire(ctx context.Context, remote string) (*udpTransport, error) {
+func (p *udpPool) begin(remote string) (*udpTransport, error) {
 	p.mu.Lock()
 	if p.ctx.Err() != nil {
 		p.mu.Unlock()
@@ -91,14 +95,21 @@ func (p *udpPool) acquire(ctx context.Context, remote string) (*udpTransport, er
 		}
 	}
 	if path == nil {
-		path = &udpTransport{ready: make(chan struct{})}
+		dial, cancel := context.WithTimeout(p.ctx, 3*time.Second)
+		path = &udpTransport{ready: make(chan struct{}), cancelDial: cancel}
 		p.paths[remote] = path
 		p.workers.Go(func() {
 			defer p.retire(remote, path)
-			dial, cancel := context.WithTimeout(p.ctx, 3*time.Second)
 			path.conn, path.h3, path.err = dialUDPPath(dial, p.cfg, remote, p.device)
 			cancel()
+			p.mu.Lock()
+			discarded := p.paths[remote] != path
 			close(path.ready)
+			p.mu.Unlock()
+			if discarded && path.conn != nil {
+				path.conn.CloseWithError(0, "")
+				return
+			}
 			if path.err != nil {
 				return
 			}
@@ -109,7 +120,41 @@ func (p *udpPool) acquire(ctx context.Context, remote string) (*udpTransport, er
 			}
 		})
 	}
+	path.waiters++
 	p.mu.Unlock()
+	return path, nil
+}
+
+func (p *udpPool) acquire(ctx context.Context, remote string) (*udpTransport, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	path, err := p.begin(remote)
+	if err != nil {
+		return nil, err
+	}
+	defer p.release(remote, path, false)
+	return path.wait(ctx)
+}
+
+// A losing handshake may be canceled only when nobody else needs it.
+// An established connection can have active streams and must stay open.
+func (p *udpPool) release(remote string, path *udpTransport, discard bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	path.waiters--
+	if !discard || path.waiters != 0 || p.paths[remote] != path {
+		return
+	}
+	select {
+	case <-path.ready:
+	default:
+		delete(p.paths, remote)
+		path.cancelDial()
+	}
+}
+
+func (path *udpTransport) wait(ctx context.Context) (*udpTransport, error) {
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -127,6 +172,9 @@ func (p *udpPool) retire(remote string, path *udpTransport) {
 	p.mu.Lock()
 	if p.paths[remote] == path {
 		delete(p.paths, remote)
+		if p.preferred == remote {
+			p.preferred = ""
+		}
 	}
 	p.mu.Unlock()
 }
