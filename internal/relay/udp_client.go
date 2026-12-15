@@ -162,6 +162,8 @@ func (p *udpPool) attach(ctx context.Context, path *udpTransport, remote, handle
 }
 
 type udpClient struct {
+	// Only the activity loop samples the outer, potentially shared path.
+	maxQUICSmoothedRTT                                   time.Duration
 	ordered, protected, h2Used, selective                bool
 	retrySent, retryRequested, retryReceived, retryExtra uint64
 	parity, recovered, extraBytes                        uint64
@@ -379,7 +381,9 @@ func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled b
 		if l.h2 != nil {
 			return c.received.Load()
 		}
-		return uint64(l.conn.ConnectionStats().PacketsReceived)
+		stats := l.conn.ConnectionStats()
+		c.maxQUICSmoothedRTT = max(c.maxQUICSmoothedRTT, stats.SmoothedRTT)
+		return stats.PacketsReceived
 	}
 	rx := activity()
 	var timeout <-chan time.Time
@@ -478,7 +482,39 @@ func udpFailure(err error) string {
 	}
 }
 
+// The packet reader is the only writer. The final summary is emitted
+// after it has stopped. No address or packet content enters this sample.
+type udpIngressStats struct {
+	reads, received, dropped, closed, pending, slow uint64
+	maxWait, queueWait                              time.Duration
+}
+
+func (s *udpIngressStats) sample(conn net.Conn) {
+	if source, ok := conn.(interface{ MaxUDPQueueWait() time.Duration }); ok {
+		s.queueWait = max(0, source.MaxUDPQueueWait())
+	}
+	if source, ok := conn.(interface {
+		UDPIngress() (uint64, uint64, uint64)
+	}); ok {
+		s.received, s.dropped, s.closed = source.UDPIngress()
+		// PacketsReceived includes failed admissions. Read counters and
+		// endpoint counters can advance independently at shutdown.
+		s.pending = s.received
+		for _, n := range []uint64{s.dropped, s.closed, s.reads} {
+			s.pending -= min(s.pending, n)
+		}
+	}
+}
+
+func (s *udpIngressStats) observe(wait time.Duration) {
+	s.maxWait = max(s.maxWait, wait)
+	if wait >= 100*time.Millisecond {
+		s.slow++
+	}
+}
+
 type udpStats struct {
+	ingress                           udpIngressStats
 	setupFailure, retryCause          string
 	started                           time.Time
 	setup                             time.Duration
@@ -488,17 +524,27 @@ type udpStats struct {
 }
 
 func (s *udpStats) log(c *udpClient) {
-	json.NewEncoder(os.Stderr).Encode(map[string]any{
+	json.NewEncoder(os.Stderr).Encode(s.report(c))
+}
+func (s *udpStats) report(c *udpClient) map[string]any {
+	report := map[string]any{
 		"setupFailure": s.setupFailure, "retryCause": s.retryCause,
 		"udp": true, "established": s.established, "alternate": s.alternate,
 		"setupMs": s.setup.Milliseconds(), "initialAlternate": s.initialAlternate, "openRetry": s.openRetry,
 		"durationMs": time.Since(s.started).Milliseconds(), "sent": c.sent.Load(),
 		"received": c.received.Load(), "localDrops": c.dropped.Load(),
+		"udpIngressReceived": s.ingress.received, "udpIngressRead": s.ingress.reads,
+		"udpIngressDropped": s.ingress.dropped, "udpIngressClosed": s.ingress.closed, "udpIngressPending": s.ingress.pending,
+		"udpSlowSends": s.ingress.slow, "maxUDPSendWaitMs": s.ingress.maxWait.Milliseconds(), "maxUDPQueueWaitMs": s.ingress.queueWait.Milliseconds(),
 		"udpRetry": c.selective, "retrySent": c.retrySent, "retryRequested": c.retryRequested, "retryReceived": c.retryReceived, "retryExtraBytes": c.retryExtra,
 		"udpStreamH2": c.h2Used, "udpStream": c.ordered, "udpRepair": c.protected, "parityReceived": c.parity, "recovered": c.recovered, "repairBytesReceived": c.extraBytes,
 		"splitSent": c.split.Load(), "reassembled": c.joined, "unpairedFragments": c.unpaired,
 		"resumes": s.resumes, "stalls": s.stalls, "resumable": s.resumable,
-	})
+	}
+	if ms := c.maxQUICSmoothedRTT.Milliseconds(); ms > 0 {
+		report["maxQUICSmoothedRTTMs"] = ms
+	}
+	return report
 }
 func (s *udpStats) open(ctx context.Context, cfg *tls.Config, config ClientConfig, pool *udpPool) (result *udpLink, err error) {
 	defer func() { s.setup = time.Since(s.started); s.setupFailure = udpFailure(err) }()

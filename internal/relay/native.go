@@ -141,6 +141,10 @@ func (n *Native) TCP(ctx context.Context, conn net.Conn, dst netip.AddrPort) {
 	}
 }
 
+// UDPDiagnosticsEnabled lets the packet stack bypass receive timing
+// entirely when this core is running without flow reports.
+func (n *Native) UDPDiagnosticsEnabled() bool { return n.config.Stats }
+
 func (n *Native) UDP(parent context.Context, conn net.Conn, dst netip.AddrPort) {
 	if !n.Allow(dst, true) {
 		return
@@ -163,6 +167,7 @@ func (n *Native) UDP(parent context.Context, conn net.Conn, dst netip.AddrPort) 
 	session := udpStats{started: time.Now()}
 	if cfg.Stats {
 		defer session.log(c)
+		defer session.ingress.sample(conn)
 	}
 	l, err := session.open(ctx, n.tls, cfg, n.udp)
 	if err != nil {
@@ -181,6 +186,9 @@ func (n *Native) UDP(parent context.Context, conn net.Conn, dst netip.AddrPort) 
 				if err != nil {
 					return
 				}
+				if cfg.Stats {
+					session.ingress.reads++
+				}
 				if size == 0 || size > maxPayload {
 					c.dropped.Add(1)
 					continue
@@ -190,7 +198,15 @@ func (n *Native) UDP(parent context.Context, conn net.Conn, dst netip.AddrPort) 
 					c.dropped.Add(1)
 					continue
 				}
-				if link.sender.send(buf[:len(head)+size]) != nil {
+				var start time.Time
+				if cfg.Stats {
+					start = time.Now()
+				}
+				sendErr := link.sender.send(buf[:len(head)+size])
+				if cfg.Stats {
+					session.ingress.observe(time.Since(start))
+				}
+				if sendErr != nil {
 					c.dropped.Add(1)
 					link.fail()
 					continue

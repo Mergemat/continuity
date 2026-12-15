@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -38,13 +40,23 @@ const MTU = 1500
 const localWindow = 128 << 10
 
 type flows struct {
-	ctx    context.Context
-	h      Handler
+	ctx            context.Context
+	h              Handler
+	udpDiagnostics bool
+
 	mu     sync.Mutex
 	live   int
 	limit  int
 	closed bool
 	wg     sync.WaitGroup
+}
+
+func newFlows(ctx context.Context, h Handler, limit int) *flows {
+	f := &flows{ctx: ctx, h: h, limit: limit}
+	if d, ok := h.(interface{ UDPDiagnosticsEnabled() bool }); ok {
+		f.udpDiagnostics = d.UDPDiagnosticsEnabled()
+	}
+	return f
 }
 
 func (f *flows) take(dst netip.AddrPort, datagram bool) bool {
@@ -89,6 +101,59 @@ func (f *flows) tcp(r *tcp.ForwarderRequest) {
 	defer c.Close()
 	f.h.TCP(f.ctx, c, dst)
 }
+
+// gonet discards the receive timestamp. Observe it at the endpoint so
+// gonet still owns all waiting, deadline and cancellation behavior.
+type udpEndpoint struct {
+	tcpip.Endpoint
+	maxWait atomic.Int64
+}
+
+func (e *udpEndpoint) Read(dst io.Writer, opts tcpip.ReadOptions) (tcpip.ReadResult, tcpip.Error) {
+	r, err := e.Endpoint.Read(dst, opts)
+	if cm := &r.ControlMessages; err == nil && !opts.Peek && cm.HasTimestamp && !cm.Timestamp.IsZero() {
+		wait := time.Since(cm.Timestamp).Nanoseconds()
+		for prev := e.maxWait.Load(); wait > prev; prev = e.maxWait.Load() {
+			if e.maxWait.CompareAndSwap(prev, wait) {
+				break
+			}
+		}
+	}
+	return r, err
+}
+
+type udpConn struct {
+	*gonet.UDPConn
+	ep    udpEndpoint
+	stats *tcpip.TransportEndpointStats
+}
+
+func observedUDPConn(q *waiter.Queue, ep tcpip.Endpoint) *udpConn {
+	c := &udpConn{
+		ep:    udpEndpoint{Endpoint: ep},
+		stats: ep.Stats().(*tcpip.TransportEndpointStats),
+	}
+	c.UDPConn = gonet.NewUDPConn(q, &c.ep)
+	return c
+}
+
+// UDPIngress counts valid datagrams before the socket's receive queue.
+// Overflow and closed-receiver drops are disjoint subsets of received.
+func (c *udpConn) UDPIngress() (received, dropped, closed uint64) {
+	r := &c.stats.ReceiveErrors
+	// Read the total last so concurrent arrivals cannot make it smaller
+	// than the sum of the two drop counts.
+	dropped = r.ReceiveBufferOverflow.Value()
+	closed = r.ClosedReceiver.Value()
+	return c.stats.PacketsReceived.Value(), dropped, closed
+}
+
+// MaxUDPQueueWait is the greatest packet age observed on a successful read,
+// including any flow setup before the first read and the payload copy.
+func (c *udpConn) MaxUDPQueueWait() time.Duration {
+	return time.Duration(c.ep.maxWait.Load())
+}
+
 func (f *flows) udp(r *udp.ForwarderRequest) bool {
 	dst := r.ID().Local
 	if !f.take(dst, true) {
@@ -102,7 +167,14 @@ func (f *flows) udp(r *udp.ForwarderRequest) bool {
 	}
 	go func() {
 		defer f.release()
-		c := gonet.NewUDPConn(&q, ep)
+		// Only diagnostic flows pay for a clock read and atomic maximum.
+		// The local DNS handler never consumes UDP transport diagnostics.
+		var c net.Conn
+		if f.udpDiagnostics && dst.Port() != 53 {
+			c = observedUDPConn(&q, ep)
+		} else {
+			c = gonet.NewUDPConn(&q, ep)
+		}
 		defer c.Close()
 		f.h.UDP(f.ctx, c, dst)
 	}()
@@ -139,7 +211,7 @@ func ServeReady(parent context.Context, dev Device, h Handler, limit int, ready 
 		return fmt.Errorf("reply addresses: %v", err)
 	}
 	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}, {Destination: header.IPv6EmptySubnet, NIC: 1}})
-	f := &flows{ctx: ctx, h: h, limit: limit}
+	f := newFlows(ctx, h, limit)
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcp.NewForwarder(s, localWindow, limit, f.tcp).HandlePacket)
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, udp.NewForwarder(s, f.udp).HandlePacket)
 	stop := context.AfterFunc(ctx, closeDevice)

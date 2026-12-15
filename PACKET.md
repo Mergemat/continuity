@@ -95,6 +95,35 @@ extra bytes sent by the client in original headers, requests, burst
 markers and repeats before fragmentation and QUIC framing. It excludes
 the gateway’s outbound overhead and can include a failed original send.
 
+### UDP delay and loss diagnostics
+
+When statistics are enabled, a completed native UDP flow has three
+independent timing signals, in milliseconds.
+
+* `maxUDPQueueWaitMs` is the longest observed wait from the local
+  endpoint receiving a datagram to a successful read by the core. It
+  includes time spent opening the association. Packets never read have
+  no timing sample.
+* `maxUDPSendWaitMs` measures a single submission to the transport.
+  `udpSlowSends` counts submissions that took at least 100 ms.
+* `maxQUICSmoothedRTTMs` is the highest sampled smoothed round-trip time
+  of the underlying HTTP/3 connection during ordinary activity checks.
+  Connections can be shared across flows and the estimator may include
+  earlier samples. Pure HTTP/2 flows and estimates below 1 ms omit it.
+  Sampling adds no probes and can miss brief peaks.
+
+These maxima can occur at different times. Adding them cannot predict
+application latency. None measures the gateway-to-destination leg.
+
+`udpIngressReceived` counts arrivals at the native UDP endpoint,
+including `udpIngressDropped` (receive-buffer overflow) and
+`udpIngressClosed` (closed receiver). `udpIngressRead` counts successful
+reads. `udpIngressPending` estimates unread packets at shutdown by
+subtracting the last three counts from arrivals and clamping at zero.
+`localDrops` includes later submission and local reply failures.
+An arrival discarded before this endpoint is outside these counters.
+See [queue trials](tools/packet-lab/QUEUES.md) for the measurement limits.
+
 ## Additional ports
 
 Set `"extended_ports": true` to request the gateway's
