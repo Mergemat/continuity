@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -33,16 +34,21 @@ func main() {
 	id := flag.String("id", "", "new temporary server identity prefix")
 	partial := flag.Bool("partial-frame", false, "delay one frame in each large synthetic download")
 	repeat := flag.Bool("repeat-frames", false, "delay a frame at every 256 KiB boundary, including resumed GETs")
+	carrier := flag.String("stream-carrier", "", "offer ordered UDP on h2 or h3 only")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := serve(ctx, *listen, *alternate, *peer, *id, *partial, *repeat); err != nil {
+	if err := serve(ctx, *listen, *alternate, *peer, *id, *partial, *repeat, *carrier); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func serve(parent context.Context, listen, alternate, peer, id string, partial, repeat bool) error {
+func serve(parent context.Context, listen, alternate, peer, id string, partial, repeat bool, carrier string) error {
+	started := time.Now()
+	if carrier != "" && (carrier != "h2" && carrier != "h3" || partial || repeat) {
+		return errors.New("expected h2 or h3 without a frame fault")
+	}
 	ctx, cancel := context.WithTimeout(parent, 15*time.Minute)
 	defer cancel()
 	if id == "" || peer == "" {
@@ -91,19 +97,7 @@ func serve(parent context.Context, listen, alternate, peer, id string, partial, 
 			go traces.respond(c)
 		}
 	}()
-	go func() {
-		var data [2049]byte
-		for {
-			n, src, e := echo.ReadFromUDP(data[:])
-			if e != nil {
-				return
-			}
-			if n > 0 && n <= 2048 {
-				written, err := echo.WriteToUDP(data[:n], src)
-				traces.record(data[:n], err == nil && written == n)
-			}
-		}
-	}()
+	go traces.echoUDP(echo, started)
 	extra, err := ports.Parse("8443", "3478")
 	if err != nil {
 		return err
@@ -137,7 +131,44 @@ func serve(parent context.Context, listen, alternate, peer, id string, partial, 
 	if partial || repeat {
 		return b.Serve(ctx, cfg, partialGateway{g, repeat}, nil)
 	}
+	if carrier != "" {
+		return b.Serve(ctx, cfg, carrierGrant{g, carrier == "h2"}, nil)
+	}
 	return b.Serve(ctx, cfg, g, nil)
+}
+
+func (s *receipts) echoUDP(echo *net.UDPConn, started time.Time) {
+	var data [2049]byte
+	for {
+		n, src, err := echo.ReadFromUDP(data[:])
+		received := time.Since(started)
+		if err != nil {
+			return
+		}
+		if n == 0 || n > 2048 {
+			continue
+		}
+		if n == labtrace.TimedSize {
+			labtrace.StampTimed(data[:n], received, time.Since(started))
+		}
+		written, err := echo.WriteToUDP(data[:n], src)
+		s.record(data[:n], err == nil && written == n)
+	}
+}
+
+// Only the temporary fixture limits which carrier gets a grant. Data
+// still goes through an unmodified production gateway and managed core.
+type carrierGrant struct {
+	*relay.Gateway
+	h2 bool
+}
+
+func (g carrierGrant) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodHead && r.URL.Path == "/packet" && r.Header.Get(link.UDPDeliveryHeader) != "" && (r.ProtoMajor == 2) != g.h2 {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	g.Gateway.ServeHTTP(w, r)
 }
 
 // A fresh 32-byte challenge and two big-endian lengths precede a bounded
@@ -148,6 +179,18 @@ func (s *receipts) respond(c net.Conn) {
 	c.SetDeadline(time.Now().Add(165 * time.Second))
 	var h [40]byte
 	if _, err := io.ReadFull(c, h[:]); err != nil {
+		return
+	}
+	if binary.BigEndian.Uint64(h[32:]) == labtrace.BatchQuery {
+		replies, complete := s.consumeBatch([32]byte(h[:32]))
+		if !complete {
+			return
+		}
+		for i := range replies {
+			if _, err := c.Write(replies[i][:]); err != nil {
+				return
+			}
+		}
 		return
 	}
 	if binary.BigEndian.Uint64(h[32:]) == labtrace.Query {

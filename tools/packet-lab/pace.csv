@@ -1,0 +1,7 @@
+run,mode,interval_ms,carrier,status,offered_us,mbps,delivered,median_ms,p95_ms,within500,within1000,within2000,before_echo,echo_write_failed,after_echo,duplicate_requests,duplicate_replies,sent,received,local_drops,stalls,resumes,retry_sent,retry_requested,retry_received,retry_extra_bytes,recovered,parity_received,repair_bytes,unpaired_fragments,ingress_received,ingress_read,ingress_dropped,ingress_pending,ingress_closed,max_send_wait_ms,slow_sends,max_queue_wait_ms
+1,stock,10,h3,ok,7190912,0.768,356,1407,7091,42,141,210,81,0,283,0,0,646,414,2,0,0,14,27,5,17321,0,0,0,0,721,646,75,0,0,285,23,3153
+2,stock,20,h3,ok,14380311,0.384,607,2387,4081,203,256,294,7,0,106,0,0,721,614,0,0,0,8,65,45,12054,0,0,0,0,721,721,0,0,0,104,1,256
+3,stock,40,h3,ok,28760527,0.192,717,280,608,675,717,717,0,0,3,0,0,721,718,0,0,0,13,30,27,16667,0,0,0,0,721,721,0,0,0,0,0,896
+4,stock,40,h3,ok,28762047,0.192,650,2993,5126,134,188,253,11,0,59,0,0,721,651,0,0,0,6,67,22,10128,0,0,0,0,721,721,0,0,0,0,0,415
+5,stock,20,h3,ok,14381890,0.384,717,449,968,395,694,717,1,0,2,0,0,721,718,0,0,0,9,23,18,12650,0,0,0,0,721,721,0,0,0,0,0,265
+6,stock,10,h3,ok,7190847,0.768,348,2831,5558,36,89,140,41,0,331,0,0,693,376,2,0,0,7,33,4,10731,0,0,0,0,721,693,28,0,0,308,22,4112

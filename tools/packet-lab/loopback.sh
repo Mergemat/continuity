@@ -25,11 +25,11 @@ case "${CONTINUITY_LAB_RECOVERY:-}" in
     repeat) set -- -repeat-frames; alt= ;;
     repeat-wan) set -- -repeat-frames; alt=; timeout=180s ;;
     soak) timeout=360s ;;
-    throughput|udp|udp-check|udp-repair) ;;
+    throughput|upload-path|upload|upload-batch|udp|udp-check|udp-repair|udp-stream|udp-retry) ;;
     "") ;;
     *) set -- -partial-frame ;;
 esac
-"$tmp/lab" "$@" -listen "127.0.0.1:$port" -alternate "$alt" \
+"$tmp/lab" "$@" -stream-carrier "${CONTINUITY_LAB_CARRIER:-}" -listen "127.0.0.1:$port" -alternate "$alt" \
     -peer "$tmp/client.pem" -id "$tmp/server" >"$tmp/lab.log" 2>&1 &
 pid=$!
 for i in 1 2 3 4 5 6 7 8 9 10; do
@@ -53,6 +53,10 @@ cat >"$tmp/profile.json" <<JSON
     "stats": true
 }
 JSON
+if [ "${CONTINUITY_LAB_RECOVERY:-}" = upload-path ]; then
+    CONTINUITY_UPLOAD_LAB="$tmp/profile.json" go test -v -count=1 -timeout=480s -run '^TestLabUpload$' ./internal/link
+    exit
+fi
 if [ "${CONTINUITY_LAB_RECOVERY:-}" = throughput ]; then
     CONTINUITY_THROUGHPUT_LAB="$tmp/profile.json" go test -v -count=1 -timeout=420s -run '^TestLabThroughput$' ./internal/link
     exit

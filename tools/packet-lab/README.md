@@ -6,6 +6,14 @@ inside its process. Only the gateway link crosses the network. The
 application stack uses a private datagram socket pair. It does not change
 host routes, DNS, packet devices or an active VPN.
 
+See [measured trials](TRIALS.md) for upload, reply repair and ordered
+delivery results, and [selective recovery](SELECTIVE.md) for the latest
+three-way comparison. [High-rate bursts](BATCH.md) and [receive queues](QUEUES.md)
+report deadline counts and local drops. See [timed replies](DIRECTION.md)
+for relative delay in each direction. [Seeded synthetic loss](LOSS.md)
+and [sender history](RATE.md) cover retry cost and restoration delay
+under repeatable loss patterns.
+
 ## Local smoke test
 
 From the repository root on macOS, run
@@ -129,21 +137,65 @@ either direction, startup, buffering or a missed deadline. The first
 arrival time and the RTT of the earliest sent packet with a reply can
 differ. See [route trials](RESULTS.md) for one measured example.
 
+## Upload trials
+
+```sh
+CONTINUITY_LAB_RECOVERY=upload sh tools/packet-lab/loopback.sh
+CONTINUITY_LAB_RECOVERY=upload-batch sh tools/packet-lab/loopback.sh
+```
+
+The first uses two consecutive 256 KiB uploads in one managed core.
+The second starts three 128 KiB uploads together. Both use the packet
+stack, automatic transport selection, and a synthetic target. Each
+transfer must return the correct challenge and digest and finish
+cleanly. The three completion times in a batch can be out of order.
+Use the same recovery settings with the remote route test above.
+
+To isolate the upload algorithm on one transport, omit the packet
+stack and constrain both logical client paths to the same transport.
+Choose `h2` or `h3` explicitly. A zero-byte transfer validates the
+connection before measurement. Timing includes opening, half-close,
+the verified 96-byte receipt and final session deletion.
+
+```sh
+CONTINUITY_LAB_RECOVERY=upload-path CONTINUITY_UPLOAD_PATH=h2 sh tools/packet-lab/loopback.sh
+CONTINUITY_LAB_RECOVERY=upload-path CONTINUITY_UPLOAD_PATH=h3 CONTINUITY_UPLOAD_BATCH=1 sh tools/packet-lab/loopback.sh
+```
+
+For a separate private gateway use the same path and batch settings
+with `CONTINUITY_UPLOAD_LAB="$work/profile.json" go test -run
+'^TestLabUpload$' -v -count=1 -timeout=480s ./internal/link`.
+Each run uses a fresh pool. A retry can replace a failed connection
+but stays on the selected transport.
+
 ## UDP direction and repair trials
 
 ```sh
 CONTINUITY_LAB_RECOVERY=udp-check sh tools/packet-lab/loopback.sh
 CONTINUITY_LAB_RECOVERY=udp sh tools/packet-lab/loopback.sh
 CONTINUITY_LAB_RECOVERY=udp-repair sh tools/packet-lab/loopback.sh
+CONTINUITY_LAB_RECOVERY=udp-retry CONTINUITY_LAB_BURST=fast CONTINUITY_LAB_DRAIN=1 sh tools/packet-lab/loopback.sh
+CONTINUITY_LAB_RECOVERY=udp-stream CONTINUITY_LAB_BURST=fast sh tools/packet-lab/loopback.sh
 ```
 
 The first command omits probe 7 before sending and ignores valid echo
 25 after receipt. It requires exactly those omissions and is meant
 for loopback only. The other modes have no injected omissions. For
-the remote procedure above set `CONTINUITY_LAB_RECOVERY=udp` or
-`udp-repair` on the route test. Check `udpRepair` in the final UDP
-summary for actual negotiation. Set `CONTINUITY_LAB_BURST=1` to shorten
+the remote procedure select `udp`, `udp-repair`, `udp-retry` or
+`udp-stream` in `CONTINUITY_LAB_RECOVERY`. Explicit modes replace any
+delivery flags in the fixture and require a matching report from the core.
+Set `CONTINUITY_LAB_BURST=1` to shorten
 the interval to 25 ms and the observation deadline to 4.25 seconds.
+With `CONTINUITY_LAB_BURST=fast` a separate untagged 32-byte echo
+must complete within five seconds. After a 550 ms pause, the test
+sends the 45 tagged probes at 5 ms intervals with a 3.35 second
+observation deadline. The warmup counts in the core's UDP statistics
+only. It is excluded from the receipt and reported RTTs.
+
+Add `CONTINUITY_LAB_DRAIN=1` to a tagged fast burst to collect late replies
+separately until all replies arrive or ten seconds elapse from the start
+of the burst. The client still requests the TCP receipt after its first
+observation window, and late arrivals cannot change the initial result.
 
 A random 24-byte run ID links the probes to a receipt fetched over
 the private TCP target after the UDP window. The lab keeps three
@@ -159,6 +211,66 @@ test. The service retains no application payloads.
 
 These boundaries do not isolate a particular network hop or require
 synchronized clocks. Only synthetic lab runs carry probe identifiers.
+
+## Longer UDP batches
+
+```sh
+CONTINUITY_LAB_RECOVERY=udp-retry CONTINUITY_LAB_INTERVAL_MS=1 sh tools/packet-lab/loopback.sh
+CONTINUITY_LAB_RECOVERY=udp-retry CONTINUITY_LAB_INTERVAL_MS=40 CONTINUITY_LAB_TIMED=1 sh tools/packet-lab/loopback.sh
+CONTINUITY_LAB_RECOVERY=udp-stream CONTINUITY_LAB_CARRIER=h2 CONTINUITY_LAB_BURST=fast sh tools/packet-lab/loopback.sh
+```
+
+The first two commands select a 720-probe batch with a fixed interval
+of 1, 2, 5, 10, 20 or 40 ms. Choose any of the four delivery modes
+without injected omissions. Leave `CONTINUITY_LAB_BURST` and
+`CONTINUITY_LAB_DRAIN` unset. After the same warmup and 550 ms pause,
+the client sends indexed 960-byte probes on an absolute schedule.
+When more than two intervals behind the next deadline it resets the
+schedule. The actual offered payload rate uses the first and last
+send times. It excludes network overhead.
+
+The client counts replies within 500, 1,000 and 2,000 ms of each
+send. Collection ends four seconds after the last write. A single
+authenticated TCP query reads 16 groups of 45 receipt bits together
+and frees their slots. The service discards late arrivals from the
+last four consumed batches. A table overflow invalidates the report.
+Duplicate requests or replies, invalid payloads, inconsistent counts
+and an empty batch fail the test. A partially delivered batch can pass.
+
+With `CONTINUITY_LAB_TIMED=1` the echo process stamps two elapsed times
+in the synthetic payload. The client verifies every remaining byte.
+For each matched probe it computes the server read time minus the client
+send time and the client arrival time minus the server pre-write time.
+It subtracts each direction's smallest difference in this run. That
+removes a constant clock offset, assuming negligible drift during the run.
+The extra delay includes queuing and scheduling on both hosts. It has
+no absolute one-way time interpretation. Service time measures the gap
+between the two echo process samples. It excludes the socket write,
+the surrounding relay and all unanswered probes. Results use nearest-rank
+percentiles in microseconds. The wire protocol and normal traffic are
+unchanged.
+
+The third command restricts ordered delivery to HTTP/2. For either a
+fast burst or a batch in `udp-stream`, `CONTINUITY_LAB_CARRIER=h2` or
+`h3` requires the corresponding report. A remote test also needs
+`-stream-carrier h2` or `-stream-carrier h3` on the temporary server.
+An empty setting allows automatic selection.
+
+To build the three [queue variants](QUEUES.md) locally with Go, Python 3
+and macOS signing tools, choose a new output directory.
+
+```sh
+work=$(mktemp -d)
+sh tools/packet-lab/queue-variants.sh "$work/queues"
+for mode in stock short wide; do
+    CONTINUITY_CORE_BINARY="$work/queues/continuity-core-$mode" \
+    CONTINUITY_LAB_RECOVERY=udp-retry CONTINUITY_LAB_INTERVAL_MS=5 \
+    sh tools/packet-lab/loopback.sh
+done
+```
+
+These overlays affect the selected test binaries only. Remove the
+temporary directory after testing.
 
 ## Incomplete frame recovery
 

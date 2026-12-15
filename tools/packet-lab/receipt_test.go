@@ -75,4 +75,52 @@ func TestReceiptCapacity(t *testing.T) {
 	if r, ok := s.lookup(labtrace.ID{1}); !ok || r.Seen != 5 {
 		t.Fatal("lost existing run", r)
 	}
+	if _, complete := s.consumeBatch([32]byte{}); complete {
+		t.Fatal("accepted incomplete accounting")
+	}
+}
+
+func TestBatchReceipt(t *testing.T) {
+	var s receipts
+	for round := range 10 {
+		var nonce [32]byte
+		nonce[1] = byte(round)
+		for j := range labtrace.BatchGroups {
+			key := labtrace.Group(nonce, j)
+			for i := range labtrace.Count {
+				if i == j {
+					continue
+				}
+				var p [32]byte
+				labtrace.Tag(p[:], labtrace.ID(key[:24]), i)
+				s.record(p[:], i != 30)
+				if i == 44 {
+					s.record(p[:], true)
+				}
+			}
+		}
+		replies, complete := s.consumeBatch(nonce)
+		if !complete {
+			t.Fatal("unexpected accounting overflow")
+		}
+		if len(s.runs) != 0 {
+			t.Fatal("retained completed batch")
+		}
+		for j, b := range replies {
+			key := labtrace.Group(nonce, j)
+			var late [32]byte
+			labtrace.Tag(late[:], labtrace.ID(key[:24]), 7)
+			s.record(late[:], true)
+			if len(s.runs) != 0 {
+				t.Fatal("late request recreated receipt")
+			}
+			r, e := b.Decode(key, 0)
+			if e != nil || r.Seen != labtrace.All&^(1<<j) || r.Echoed != r.Seen&^(1<<30) || r.Duplicates != 1<<44 {
+				t.Fatal("incorrect batch", round, j, e)
+			}
+			if _, e := b.Decode(labtrace.Group(nonce, (j+1)%labtrace.BatchGroups), 0); e == nil {
+				t.Fatal("accepted mismatched group")
+			}
+		}
+	}
 }

@@ -9,11 +9,13 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"io"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"continuity.local/continuity/internal/labtrace"
@@ -41,6 +43,22 @@ func TestLabRoute(t *testing.T) {
 		t.Fatal("invalid packet lab profile")
 	}
 	recovery := os.Getenv("CONTINUITY_LAB_RECOVERY")
+	if carrier := os.Getenv("CONTINUITY_LAB_CARRIER"); carrier != "" && (recovery != "udp-stream" || carrier != "h2" && carrier != "h3") {
+		t.Fatal("carrier requires udp-stream and h2 or h3")
+	}
+	if timed := os.Getenv("CONTINUITY_LAB_TIMED"); timed != "" && (timed != "1" || os.Getenv("CONTINUITY_LAB_INTERVAL_MS") == "") {
+		t.Fatal("timed echo requires CONTINUITY_LAB_TIMED=1 and a batch interval")
+	}
+	if os.Getenv("CONTINUITY_LAB_INTERVAL_MS") != "" {
+		switch recovery {
+		case "udp", "udp-retry", "udp-repair", "udp-stream":
+		default:
+			t.Fatal("batch interval requires a UDP delivery mode without omissions")
+		}
+		if os.Getenv("CONTINUITY_LAB_BURST") != "" || os.Getenv("CONTINUITY_LAB_DRAIN") != "" {
+			t.Fatal("batch interval uses its own burst and cutoff")
+		}
+	}
 	timeout := 80 * time.Second
 	switch recovery {
 	case "repeat-wan":
@@ -81,8 +99,15 @@ func TestLabRoute(t *testing.T) {
 	// Wait for the final TCP summary before stopping the managed child.
 	// The application sees EOF before the protocol finishes cleanup.
 	cfg.Stats = true
-	if recovery == "udp-repair" {
-		cfg.UDPRepair = true
+	// A named trial always chooses its own delivery mode, even when
+	// reusing a fixture whose profile selected a different one.
+	udpTrial := false
+	switch recovery {
+	case "udp", "udp-check", "udp-retry", "udp-stream", "udp-repair":
+		udpTrial = true
+		cfg.UDPRetry = recovery == "udp-retry"
+		cfg.UDPStream = recovery == "udp-stream"
+		cfg.UDPRepair = recovery == "udp-repair"
 	}
 	logs := &routeLogs{finished: make(chan routeResult, 3)}
 	cmd.Stderr = logs
@@ -97,10 +122,29 @@ func TestLabRoute(t *testing.T) {
 			t.Error("core exit", err)
 		}
 		s := bufio.NewScanner(&logs.Buffer)
+		negotiated := false
 		for s.Scan() {
 			if json.Valid(s.Bytes()) {
 				t.Logf("core %s", s.Text())
+				var m struct{ UDP, Established, UDPRetry, UDPStream, UDPStreamH2, UDPRepair bool }
+				if !udpTrial || json.Unmarshal(s.Bytes(), &m) != nil || !m.UDP || !m.Established {
+					continue
+				}
+				if m.UDPRetry != cfg.UDPRetry || m.UDPStream != cfg.UDPStream || m.UDPRepair != cfg.UDPRepair {
+					t.Error("unexpected UDP delivery mode", recovery)
+					continue
+				}
+				negotiated = true
+				if want := os.Getenv("CONTINUITY_LAB_CARRIER"); want != "" && (want == "h2") != m.UDPStreamH2 {
+					t.Error("ordered packets used the wrong carrier")
+				}
 			}
+		}
+		if err := s.Err(); err != nil {
+			t.Error("reading core report", err)
+		}
+		if udpTrial && !negotiated {
+			t.Error("UDP delivery mode was not confirmed", recovery)
 		}
 	}()
 	if err = json.NewEncoder(in).Encode(cfg); err != nil {
@@ -113,8 +157,32 @@ func TestLabRoute(t *testing.T) {
 	apps := appStack(t, ctx, wire)
 	want := 1
 	switch recovery {
-	case "udp", "udp-check", "udp-repair":
-		t.Run("receipt", func(t *testing.T) { routeUDP(t, ctx, apps, recovery) })
+	case "udp", "udp-check", "udp-repair", "udp-stream", "udp-retry":
+		if rate := os.Getenv("CONTINUITY_LAB_INTERVAL_MS"); rate != "" {
+			t.Run("batch", func(t *testing.T) { routeBatch(t, ctx, apps, rate, os.Getenv("CONTINUITY_LAB_TIMED") == "1") })
+		} else {
+			t.Run("receipt", func(t *testing.T) { routeUDP(t, ctx, apps, recovery) })
+		}
+	case "upload-batch":
+		// Parallel subtests begin after the grouping subtest returns.
+		// All three share one managed core and its transport pool.
+		want = 3
+		t.Run("concurrent", func(t *testing.T) {
+			for range want {
+				t.Run("upload", func(t *testing.T) {
+					t.Parallel()
+					routeTCPWithDeadline(t, ctx, apps, 128<<10, 0, 60*time.Second)
+				})
+			}
+		})
+	case "upload":
+		// One cold and one warm transfer through the same managed core.
+		want = 2
+		for _, name := range []string{"cold", "warm"} {
+			t.Run(name, func(t *testing.T) {
+				routeTCPWithDeadline(t, ctx, apps, 256<<10, 0, 35*time.Second)
+			})
+		}
 	case "soak":
 		t.Run("soak", func(t *testing.T) { routeSoak(t, ctx, apps) })
 	case "repeat", "repeat-wan":
@@ -295,8 +363,37 @@ func routeUDP(t *testing.T, ctx context.Context, apps *stack.Stack, mode string)
 	rand.Read(challenge[:])
 	inject := mode == "udp-check"
 	interval := 75 * time.Millisecond
-	if mode != "" && os.Getenv("CONTINUITY_LAB_BURST") == "1" {
-		interval = 25 * time.Millisecond
+	burst := os.Getenv("CONTINUITY_LAB_BURST")
+	drain := os.Getenv("CONTINUITY_LAB_DRAIN") == "1"
+	if drain && (mode == "" || burst != "fast") {
+		t.Fatal("CONTINUITY_LAB_DRAIN=1 requires tagged fast UDP probes")
+	}
+	if mode != "" {
+		switch burst {
+		case "", "0":
+		case "1":
+			interval = 25 * time.Millisecond
+		case "fast":
+			// Get the grant and wait through the encoder's 500 ms idle
+			// boundary. The 45 tagged packets must measure a warm link,
+			// not a burst queued by the client while opening CONNECT.
+			interval = 5 * time.Millisecond
+			warm := challenge
+			warm[0] = 255
+			since := time.Now()
+			c.SetDeadline(since.Add(5 * time.Second))
+			if n, err := c.Write(warm[:]); err != nil || n != len(warm) {
+				t.Fatal("warmup write", n, err)
+			}
+			var answer [64]byte
+			if n, err := c.Read(answer[:]); err != nil || !bytes.Equal(answer[:n], warm[:]) {
+				t.Fatal("warmup echo", n, err)
+			}
+			t.Logf("warmup_ms=%d", time.Since(since).Milliseconds())
+			time.Sleep(550 * time.Millisecond)
+		default:
+			t.Fatal("CONTINUITY_LAB_BURST must be 0, 1 or fast")
+		}
 	}
 	var payload [count][]byte
 	for i := range count {
@@ -308,32 +405,15 @@ func routeUDP(t *testing.T, ctx context.Context, apps *stack.Stack, mode string)
 		}
 	}
 	start := time.Now()
-	c.SetDeadline(start.Add(count*interval + 3125*time.Millisecond))
+	cutoff := start.Add(count*interval + 3125*time.Millisecond)
+	drainEnd := start.Add(10 * time.Second)
+	c.SetDeadline(cutoff)
 	var sent [count]time.Time
-	var received [count]time.Time
-	done := make(chan bool, 1)
-	go func() {
-		var buf [1600]byte
-		for n := 0; n < count; {
-			size, e := c.Read(buf[:])
-			if e != nil {
-				break
-			}
-			i := int(buf[0])
-			if size == 0 || i >= count || !bytes.Equal(payload[i], buf[:size]) {
-				done <- false
-				return
-			}
-			if inject && i == 25 {
-				continue
-			} // Hide one valid echo from the client.
-			if received[i].IsZero() {
-				received[i] = time.Now()
-				n++
-			}
-		}
-		done <- true
-	}()
+	done := make(chan *routeEchoes, 1)
+	collect := func(got routeEchoes) {
+		done <- got.collect(c, &payload, inject)
+	}
+	go collect(routeEchoes{})
 	for i, b := range payload {
 		sent[i] = time.Now()
 		if inject && i == 7 {
@@ -345,8 +425,15 @@ func routeUDP(t *testing.T, ctx context.Context, apps *stack.Stack, mode string)
 		}
 		time.Sleep(interval)
 	}
-	if !<-done {
+	received := <-done
+	if received == nil {
 		t.Fatal("wrong echo")
+	}
+	if drain {
+		// Continue on a copy while the TCP receipt is queried at the
+		// original cutoff. Late echoes cannot change the first report.
+		c.SetReadDeadline(drainEnd)
+		go collect(*received)
 	}
 	var times []int64
 	var sizes [3]int
@@ -355,7 +442,7 @@ func routeUDP(t *testing.T, ctx context.Context, apps *stack.Stack, mode string)
 	first := int64(-1)
 	cold := int64(-1)
 	for i, r := range received {
-		if r.IsZero() {
+		if r.IsZero() || drain && r.After(cutoff) {
 			missing = append(missing, i)
 			gap++
 			longest = max(longest, gap)
@@ -379,12 +466,93 @@ func routeUDP(t *testing.T, ctx context.Context, apps *stack.Stack, mode string)
 		}
 		checkReceipt(t, ctx, apps, challenge, receivedBits, inject)
 	}
-	if len(times) == 0 {
+	if len(times) == 0 && !drain {
 		t.Fatal("no UDP replies")
 	}
 	slices.Sort(times)
 	t.Logf("interval_ms=%d missing_indices=%v longest_gap_packets=%d", interval.Milliseconds(), missing, longest)
-	t.Logf("echo=%d/%d by_size=%v first_echo_ms=%d first_rtt_ms=%d median_ms=%d p95_ms=%d", len(times), count, sizes, cold, first, times[len(times)/2], times[(95*len(times)-1)/100])
+	if len(times) > 0 {
+		t.Logf("echo=%d/%d by_size=%v first_echo_ms=%d first_rtt_ms=%d median_ms=%d p95_ms=%d", len(times), count, sizes, cold, first, times[len(times)/2], times[(95*len(times)-1)/100])
+	} else {
+		t.Errorf("echo=0/%d no UDP replies at cutoff", count)
+	}
+	if drain {
+		all := <-done
+		if all == nil {
+			t.Fatal("wrong late echo")
+		}
+		var delays []int64
+		for i, r := range all {
+			if !r.IsZero() && !r.After(drainEnd) {
+				delays = append(delays, r.Sub(sent[i]).Milliseconds())
+			}
+		}
+		slices.Sort(delays)
+		p95, peak := int64(-1), int64(-1)
+		if n := len(delays); n > 0 {
+			p95, peak = delays[(95*n-1)/100], delays[n-1]
+		}
+		t.Logf("drain_echo=%d/%d late=%d drain_p95_ms=%d drain_max_ms=%d", len(delays), count, len(delays)-len(times), p95, peak)
+	}
+}
+
+type routeEchoes [labtrace.Count]time.Time
+
+// Retain the first verified arrival for each index, including across windows.
+func (got *routeEchoes) collect(r io.Reader, payload *[labtrace.Count][]byte, inject bool) *routeEchoes {
+	var buf [1600]byte
+	remaining := 0
+	for _, at := range got {
+		if at.IsZero() {
+			remaining++
+		}
+	}
+	for remaining > 0 {
+		size, err := r.Read(buf[:])
+		if err != nil {
+			break
+		}
+		i := int(buf[0])
+		if size == 0 || i >= len(got) || !bytes.Equal(payload[i], buf[:size]) {
+			return nil
+		}
+		if inject && i == 25 || !got[i].IsZero() {
+			continue
+		}
+		got[i] = time.Now()
+		remaining--
+	}
+	return got
+}
+
+func TestRouteUDPDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, w := net.Pipe()
+		defer r.Close()
+		defer w.Close()
+		var payload [labtrace.Count][]byte
+		payload[0], payload[1] = []byte{0, 42}, []byte{1, 43}
+		start := time.Now()
+		go func() {
+			w.Write(payload[0])
+			time.Sleep(4 * time.Second)
+			w.Write(payload[0])
+			w.Write(payload[1])
+		}()
+		r.SetReadDeadline(start.Add(3350 * time.Millisecond))
+		first := new(routeEchoes).collect(r, &payload, false)
+		if first == nil || !first[0].Equal(start) || !first[1].IsZero() || time.Since(start) != 3350*time.Millisecond {
+			t.Fatal("incorrect initial window")
+		}
+		all := *first
+		r.SetReadDeadline(start.Add(10 * time.Second))
+		if all.collect(r, &payload, false) == nil || !first[1].IsZero() || all[0] != first[0] || all[1].Sub(start) != 4*time.Second || time.Since(start) != 10*time.Second {
+			t.Fatal("incorrect late or duplicate arrival")
+		}
+		if all.collect(bytes.NewReader([]byte{1, 44}), &payload, false) != nil {
+			t.Fatal("accepted corrupt duplicate")
+		}
+	})
 }
 
 // One application connection across multiple cursor renewals. Keep the
@@ -455,7 +623,7 @@ func routeSoak(t *testing.T, ctx context.Context, apps *stack.Stack) {
 
 // Query the same private echo service over a reliable application
 // connection after the UDP window closes. No wall clock sync is needed.
-func checkReceipt(t *testing.T, ctx context.Context, apps *stack.Stack, challenge [32]byte, received uint64, inject bool) {
+func queryReceipt(t *testing.T, ctx context.Context, apps *stack.Stack, challenge [32]byte, operation uint64, replies []labtrace.Reply) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -467,21 +635,29 @@ func checkReceipt(t *testing.T, ctx context.Context, apps *stack.Stack, challeng
 	defer conn.Close()
 	deadline, _ := ctx.Deadline()
 	conn.SetDeadline(deadline)
-	query := binary.BigEndian.AppendUint64(challenge[:], labtrace.Query)
+	query := binary.BigEndian.AppendUint64(challenge[:], operation)
 	if _, err = io.Copy(conn, bytes.NewReader(query)); err != nil {
 		t.Fatal(err)
 	}
 	if err = conn.CloseWrite(); err != nil {
 		t.Fatal(err)
 	}
-	var reply labtrace.Reply
-	if _, err = io.ReadFull(conn, reply[:]); err != nil {
-		t.Fatal("missing UDP receipt", err)
+	for i := range replies {
+		if _, err = io.ReadFull(conn, replies[i][:]); err != nil {
+			t.Fatal("missing UDP receipt", err)
+		}
 	}
 	var extra [1]byte
 	if n, err := conn.Read(extra[:]); n != 0 || err != io.EOF {
 		t.Fatal("invalid receipt termination", n, err)
 	}
+}
+
+func checkReceipt(t *testing.T, ctx context.Context, apps *stack.Stack, challenge [32]byte, received uint64, inject bool) {
+	t.Helper()
+	var replies [1]labtrace.Reply
+	queryReceipt(t, ctx, apps, challenge, labtrace.Query, replies[:])
+	reply := replies[0]
 	r, err := reply.Decode(challenge, received)
 	if err != nil {
 		t.Fatal(err)
