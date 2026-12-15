@@ -39,6 +39,11 @@ type Client struct {
 	ready         [4]atomic.Bool
 	stalls        atomic.Uint64
 	frameTimeouts atomic.Uint64
+	// HedgeFrames permits a single overlapping cursor GET halfway through a
+	// partial frame timeout. Set before Connect.
+	HedgeFrames            bool
+	frameHedges, hedgeWins atomic.Uint64
+	hedgeWait, hedgeRead   atomic.Int64
 	// TraceDownload enables duration and heartbeat counters for cursor downloads.
 	TraceDownload bool
 	timings       flowTimings

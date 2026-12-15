@@ -164,6 +164,7 @@ func acceptClients(parent context.Context, l *net.TCPListener, pool *link.Pool, 
 			client.SlowDownloadKbps = config.SlowDownloadKbps
 			client.BlocksOnly = config.BlocksOnly
 			client.Stall = 4 * time.Second
+			client.HedgeFrames = true
 			begin := time.Now()
 			var initial []byte
 			var err error

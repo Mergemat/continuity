@@ -19,7 +19,7 @@ func (c *Client) Streaming() bool {
 
 // A response may outlive the ordinary request timeout. Bound the time
 // without progress, pausing the network watchdog during local writes.
-func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates chan<- uint64, buf []byte, fast bool, first *firstStream) error {
+func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates chan<- uint64, buf []byte, fast bool, first *firstStream, race *frameRace) error {
 	if first != nil {
 		defer first.response.Body.Close()
 		defer first.cancel()
@@ -57,11 +57,16 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 		}
 		defer res.Body.Close()
 	}
-	if res.TLS == nil || len(res.TLS.VerifiedChains) == 0 || (res.ProtoMajor != 2 && res.ProtoMajor != 3) || res.StatusCode != 200 || res.Header.Get(flowHeader) != flowVersion {
+	if !validFlow(res) {
 		return errRejected
 	}
 	if !fast || c.SlowSwitches() > 0 {
 		c.active.Store(int32(path))
+	}
+	if race != nil && fast && c.HedgeFrames && timer.interval < c.timeout && c.frameHedges.Load() == 0 {
+		timer.mu.Lock()
+		timer.race = race
+		timer.mu.Unlock()
 	}
 	timer.progress()
 	body := &progressReader{Reader: res.Body, timer: timer, framed: true}
@@ -168,8 +173,20 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 	}
 	for {
 		before := c.received.Load()
-		err := c.receive(ctx, path, ep, updates, buf, tried == 0, first)
+		race := frameRace{parent: ctx}
+		err := c.receive(ctx, path, ep, updates, buf, tried == 0, first, &race)
 		first = nil
+		if win := race.winner; win != nil {
+			if ctx.Err() != nil || errors.Is(err, errRejected) {
+				win.cancel()
+				win.response.Body.Close()
+			} else {
+				tried = 1 << path
+				path, first = win.path, win
+				failures = nil
+				continue
+			}
+		}
 		if err == nil {
 			return nil
 		}

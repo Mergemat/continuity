@@ -61,8 +61,16 @@ func (w *slowPage) Write(b []byte) (int, error) {
 }
 
 func TestLivePartialFrame(t *testing.T) {
-	for _, primary := range []int{3, 2} {
-		t.Run("h"+strconv.Itoa(primary), func(t *testing.T) {
+	for _, tc := range []struct {
+		primary int
+		hedge   bool
+	}{{3, false}, {2, false}, {3, true}, {2, true}} {
+		primary := tc.primary
+		name := "h" + strconv.Itoa(primary)
+		if tc.hedge {
+			name += "-hedge"
+		}
+		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 7*time.Second)
 			defer cancel()
 			dir := t.TempDir()
@@ -135,6 +143,7 @@ func TestLivePartialFrame(t *testing.T) {
 			c := pool.Client(3 * time.Second)
 			c.Stall = 350 * time.Millisecond
 			c.TraceDownload = true
+			c.HedgeFrames = tc.hedge
 			upload := []byte("exactly once")
 			app := &fixtureEndpoint{Reader: bytes.NewReader(upload)}
 			start := time.Now()
@@ -147,7 +156,14 @@ func TestLivePartialFrame(t *testing.T) {
 			if !bytes.Equal(app.dst.Bytes(), data) || !bytes.Equal(origin.dst.Bytes(), upload) {
 				t.Fatal("payload mismatch")
 			}
-			if stats["maxFrameReadMs"].(int64) < 340 || gets.Load() != 2 || cursor.Load() != 256<<10 || writes.Load() < 3 || c.Stalls() != 1 || stats["frameTimeouts"] != uint64(1) || elapsed > 3*time.Second {
+			if tc.hedge {
+				if stats["hedgeWins"] != uint64(1) || stats["frameHedges"] != uint64(1) || stats["hedgeWaitMs"].(int64) < 170 || c.Stalls() != 0 || stats["retries"] != uint64(0) {
+					t.Fatal("reserve did not win")
+				}
+			} else if stats["maxFrameReadMs"].(int64) < 340 || c.Stalls() != 1 || stats["frameTimeouts"] != uint64(1) {
+				t.Fatal("missed stall deadline")
+			}
+			if gets.Load() != 2 || cursor.Load() != 256<<10 || writes.Load() < 3 || elapsed > 3*time.Second {
 				t.Fatal("unexpected recovery")
 			}
 		})

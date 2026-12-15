@@ -133,6 +133,7 @@ func TestDownloadWaits(t *testing.T) {
 		c := NewClient([2]Path{path, path}, 12*time.Second)
 		c.Stall = 4 * time.Second
 		c.TraceDownload = true
+		c.HedgeFrames = true
 		c.streaming.Store(true)
 		c.ready[1].Store(true)
 		c.negotiated[1].Store(true)
@@ -147,11 +148,11 @@ func TestDownloadWaits(t *testing.T) {
 			case <-updates:
 			}
 		}()
-		if err := c.receive(ctx, 0, ep, updates, make([]byte, pageSize), true, nil); err != nil {
+		if err := c.receive(ctx, 0, ep, updates, make([]byte, pageSize), true, nil, &frameRace{parent: ctx}); err != nil {
 			t.Fatal(err)
 		}
 		frame, local, queue, hb := c.DownloadTimings()
-		if frame != 2000 || local != 7000 || queue != 6000 || hb != 3 || c.Stalls() != 0 || ep.dst.Len() != ackStep {
+		if frame != 2000 || local != 7000 || queue != 6000 || hb != 3 || c.frameHedges.Load() != 0 || c.Stalls() != 0 || ep.dst.Len() != ackStep {
 			t.Fatal("incorrect wait attribution", frame, local, queue, hb, c.Stalls(), ep.dst.Len())
 		}
 	})

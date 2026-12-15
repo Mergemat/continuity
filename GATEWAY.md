@@ -410,10 +410,18 @@ For streaming sessions, use these fields to distinguish where time went.
 | Field | Meaning |
 |---|---|
 | `frameTimeouts` | Early stalls with part of a frame buffered. Included in `stalls`. |
+| `frameHedges` | Extra cursor GETs started during a partial frame, at most one per session. |
+| `hedgeWins` | Complete replacement frames selected before the ordinary timeout. These count separately from retries and stalls. |
+| `hedgeWaitMs` | On a win, time from the first fragment to launching the extra GET. |
+| `hedgeReadMs` | On a win, time from launch through staging the first verified frame. Includes scheduling, response headers and payload. |
 | `maxFrameReadMs` | Longest wait for a frame, including header, body and any wait for the sender. Includes interrupted reads and heartbeats. |
 | `maxLocalWriteMs` | Longest time writing a complete data frame to the local endpoint. |
 | `maxCreditQueueMs` | Longest wait for room in the local queue of credit updates. This excludes the remote response. |
 | `heartbeats` | Complete idle frames received during this session. |
+
+Both hedge durations are zero without a win. These durations can overlap
+the main reader's wait. Do not sum them with `maxFrameReadMs`. See the
+[overlapping read policy](EXCHANGE.md#overlapping-a-cursor-read).
 
 A large frame read time alone cannot distinguish a slow origin from
 network delay. Durations are in whole milliseconds. The summary

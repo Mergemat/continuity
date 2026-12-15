@@ -115,8 +115,10 @@ The fixture waits for at least 256 KiB of framed payload on the initial
 download, then flushes one byte every 250 ms for 36 bytes before
 releasing the rest of that frame. A positive resume cursor bypasses the
 fault. The baseline must take at least nine seconds and finish without
-retrying. The recovery test requires both transports to authenticate,
-one incomplete-frame timeout and at least one retry. Both modes require
+retrying. The recovery test requires both transports to authenticate.
+It accepts one incomplete-frame timeout followed by a retry, or one
+winning overlapping read with no timeout or retry. Set
+`CONTINUITY_LAB_RECOVERY=hedge` to require the latter. All modes require
 the exact reply, matching digest, EOF and a successful core summary.
 Each download has a 20 s application deadline. Startup failures are
 separate from recovery failures. A normal probe without bulk transfers

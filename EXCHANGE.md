@@ -113,10 +113,35 @@ cursor and gives the retry its normal silence deadline. A lone path can
 continue making slow progress. A blocks-only transport cannot serve as a
 cursor reserve. This change requires no wire-format update.
 
+### Overlapping a cursor read
+
+For a stream that has already delivered data, `Client.HedgeFrames`
+allows one additional GET during the entire download. Both relay
+clients enable it. After half of the early deadline (two seconds by
+default) on an incomplete frame, the client can request the last
+committed offset on the other authenticated transport at the same
+address. This requires cursor support on both paths. Silence before
+the first byte, local writes, idle time between frames and a zero
+cursor do not qualify.
+
+The main reader keeps its stream. The extra GET can take over only if
+the response passes the ordinary TLS and cursor checks and contains a
+complete data frame at the still-current offset. The watchdog serializes
+this decision with finishing or abandoning the original read. The
+ordinary reader processes the winning frame and owns all local writes
+and acknowledgements. A heartbeat, partial frame or rejected response
+cannot win. A faster primary cancels the extra GET. If neither completes
+by the original deadline the ordinary retry policy still applies.
+
+The extra reader stages at most one 32 KiB payload plus its header.
+Transport buffers and in-flight duplicate bytes may cost more. The
+server retains the same bounded cursor window and opens no additional
+origin connection. The overlap uses the existing cursor protocol.
+
 Reproduce the partial-frame, heartbeat and backpressure cases with
 
 ```sh
-go test -race -count=20 -run '^Test(TrickleResume|DownloadWaits|CursorRetrySkipsLegacy|LivePartialFrame)$' ./exchange ./internal/link
+go test -race -count=20 -run '^Test(FrameRace|TrickleResume|DownloadWaits|CursorRetrySkipsLegacy|LivePartialFrame)$' ./exchange ./internal/link
 ```
 
 The synthetic clock test drips one byte per second into a header or

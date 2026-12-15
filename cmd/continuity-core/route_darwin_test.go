@@ -102,7 +102,7 @@ func TestLabRoute(t *testing.T) {
 	recovery := os.Getenv("CONTINUITY_LAB_RECOVERY")
 	want := 1
 	switch recovery {
-	case "baseline", "check":
+	case "baseline", "check", "hedge":
 		t.Run("recovery", func(t *testing.T) {
 			elapsed := routeTCP(t, ctx, apps, 0, 512<<10)
 			if recovery == "baseline" && elapsed < 9*time.Second {
@@ -131,10 +131,15 @@ func TestLabRoute(t *testing.T) {
 			if !*result.OK {
 				t.Error("verified payload but TCP session did not close cleanly")
 			}
-			if recovery == "check" && (result.FrameTimeouts != 1 || result.Retries < 1 || !result.H2Opened || !result.H3Opened) {
+			serial := result.FrameTimeouts == 1 && result.Retries >= 1 && result.HedgeWins == 0
+			early := result.FrameHedges == 1 && result.HedgeWins == 1 && result.FrameTimeouts == 0 && result.Retries == 0
+			if recovery == "hedge" && !early {
+				t.Error("reserve did not win before timeout")
+			}
+			if (recovery == "check" || recovery == "hedge") && (!(serial || early) || !result.H2Opened || !result.H3Opened) {
 				t.Error("missing recovery over authenticated reserve")
 			}
-			if recovery == "baseline" && (result.Retries != 0 || result.FrameTimeouts != 0) {
+			if recovery == "baseline" && (result.Retries != 0 || result.FrameTimeouts != 0 || result.FrameHedges != 0) {
 				t.Error("baseline retried")
 			}
 		case <-deadline.C:
@@ -146,6 +151,7 @@ func TestLabRoute(t *testing.T) {
 type routeResult struct {
 	OK                     *bool
 	FrameTimeouts, Retries uint64
+	FrameHedges, HedgeWins uint64
 	H2Opened, H3Opened     bool
 }
 

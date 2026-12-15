@@ -169,3 +169,54 @@ have different start points, so their difference is not a direct
 measurement of handshake latency. With the same fixture on loopback
 the longest read was 9.026 s on the baseline and 3.998 s with recovery.
 The temporary gateway and its files were removed after the trial.
+
+## Overlapping recovery on the VPS
+
+Six pairs used the same controlled partial frame, fresh processes and
+the same 512 KiB integrity check. Order alternated within each profile.
+The baseline was the signed core from before overlapping reads
+(`5a1f1dc` source tree). Both builds already had the four-second
+watchdog. The changed build could also start one overlapping GET on
+the other transport after two seconds. The server recorded 12 injected
+faults. The table follows launch order. All final paths used IPv6.
+The `dual4` and `dual6` profiles list IPv4 and IPv6 first respectively.
+
+Pause measures the longest application payload read. Total ends at
+digest receipt. Wait and read are the two parts of a winning overlap
+from the first fragment to launch and from launch through the first
+complete replacement frame. They can differ slightly from the pause
+because of application buffering. All times are in milliseconds.
+
+| Pair | Profile | Core | Initial | Final | Pause | Total | Wait | Read |
+|---:|---|---|---|---|---:|---:|---:|---:|
+| 1 | v6 | baseline | h3 | h2 | 5391 | 9590 | — | — |
+| 1 | v6 | changed | h2 | h3 | 2512 | 7402 | 2000 | 516 |
+| 2 | v6 | changed | h3 | h2 | 3342 | 11585 | 2001 | 1342 |
+| 2 | v6 | baseline | h2 | h3 | 5596 | 17579 | — | — |
+| 3 | dual4 | baseline | h2 | h3 | 4866 | 12157 | — | — |
+| 3 | dual4 | changed | h2 | h3 | 2923 | 11458 | 2000 | 925 |
+| 4 | dual4 | changed | h2 | h3 | 2870 | 12513 | 2001 | 871 |
+| 4 | dual4 | baseline | h2 | h3 | 4947 | 11675 | — | — |
+| 5 | dual6 | baseline | h3 | h2 | 4925 | 8046 | — | — |
+| 5 | dual6 | changed | h3 | h2 | 2843 | 9070 | 2000 | 845 |
+| 6 | dual6 | changed | h2 | h3 | 2910 | 8570 | 2000 | 921 |
+| 6 | dual6 | baseline | h3 | h2 | 5795 | 9758 | — | — |
+
+All twelve transfers passed. In each baseline run the watchdog expired
+and the core retried once. All six overlaps won before that deadline.
+The median pause fell from 5169 to 2890 ms. The longest read began
+after 262080 or 262144 payload bytes. The pause was shorter in all six
+pairs, including the three with the same initial transport. Median total
+time was 10716.5 ms before and 10264 ms after. Total time increased in
+pairs 4 and 5. These observations cover an injected stall on one route.
+They provide no estimate of the frequency of such stalls in ordinary use.
+
+A separate probe below the injection threshold returned 45/45 UDP
+echoes and 8192 bytes over TCP without a hedge or retry. A full local
+run without injection also reported zero overlaps for its probe, 2 MiB
+download and 512 KiB upload. The VPS fixture was removed after testing.
+
+For local reproduction, `TestLivePartialFrame` exercises a 350 ms
+deadline in both directions. In 12 runs per case with the race detector,
+median completion from HTTP/3 moved from 382 to 208 ms and from HTTP/2
+from 402 to 230 ms. All resumed at byte 262144 and preserved both payloads.

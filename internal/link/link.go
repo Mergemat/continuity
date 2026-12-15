@@ -138,6 +138,7 @@ func (p *Pool) Stats(c *exchange.Client) map[string]any {
 		"stalls": c.Stalls(), "frameTimeouts": c.FrameTimeouts(), "slowSwitches": c.SlowSwitches(),
 	}
 	if c.TraceDownload && c.Streaming() {
+		m["frameHedges"], m["hedgeWins"], m["hedgeWaitMs"], m["hedgeReadMs"] = c.FrameHedges()
 		m["maxFrameReadMs"], m["maxLocalWriteMs"], m["maxCreditQueueMs"], m["heartbeats"] = c.DownloadTimings()
 	}
 	if opened[0] || opened[1] {

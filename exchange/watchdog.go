@@ -15,6 +15,7 @@ type watchdog struct {
 	timer    *time.Timer
 	last     time.Time
 	partial  time.Time
+	race     *frameRace
 	fired    bool
 	interval time.Duration
 	client   *Client
@@ -38,12 +39,17 @@ func (w *watchdog) progress() {
 	if w.fired {
 		return
 	}
+	w.retireHedge()
 	w.partial = time.Time{}
 	w.last = time.Now()
 	if w.timer == nil {
 		w.timer = time.AfterFunc(w.interval, w.tick)
 	} else {
-		w.timer.Reset(w.interval)
+		after := w.interval
+		if w.race != nil && w.race.stop == nil && w.client.received.Load() > 0 {
+			after /= 2
+		}
+		w.timer.Reset(after)
 	}
 }
 
@@ -70,6 +76,7 @@ func (w *watchdog) fragment() {
 func (w *watchdog) pause() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.retireHedge()
 	w.last = time.Time{}
 	w.timer.Stop()
 }
@@ -92,7 +99,7 @@ func (w *watchdog) tick() {
 			w.expire(true)
 			return
 		}
-		left = min(left, frameLeft)
+		left = w.hedge(now, min(left, frameLeft))
 	}
 	// A callback that raced a reset must respect the newer timestamp.
 	if left > 0 {
