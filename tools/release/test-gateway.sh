@@ -109,6 +109,7 @@ provision() {
         printf "version='0.0.0-ci'\nsha_amd64='%s'\nsha_arm64='%s'\n" "$sha_amd64" "$sha_arm64"
         printf "port='%s'\naddress=''\ndevice_cert='%s'\ndevice='mac-1234567890abcdef'\n" "$port" "$cert"
         printf "all_ports='%s'\n" "$all_ports"
+        printf "client_time='%s'\n" "$(date +%s)"
         printf "export SSH_CONNECTION='192.0.2.1 49152 %s 22'\n" "$ip"
         cat installer.sh
     } | sudo -n /bin/sh -s

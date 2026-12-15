@@ -60,23 +60,30 @@ func parseOptions(args []string) (options, error) {
 	fs.BoolVar(&o.dry, "dry-run", false, "")
 	fs.BoolVar(&o.allPorts, "all-ports", false, "")
 	fs.BoolVar(&o.yes, "yes", false, "")
-	// Support both "setup HOST --port N" and "setup --port N HOST".
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		o.target, args = args[0], args[1:]
-	}
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return o, err
+	// Accept flags on either side of the single SSH destination.
+	for {
+		if err := fs.Parse(args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return o, err
+			}
+			return o, errors.New("check the options with continuity setup --help")
 		}
-		return o, errors.New("check the options with continuity setup --help")
+		if fs.NArg() == 0 {
+			break
+		}
+		if o.target != "" || fs.Arg(0) == "" {
+			return o, errors.New("provide one SSH destination, for example root@YOUR_VPS")
+		}
+		o.target, args = fs.Arg(0), fs.Args()[1:]
 	}
-	if fs.NArg() == 1 && o.target == "" {
-		o.target = fs.Arg(0)
-	} else if fs.NArg() != 0 {
-		return o, errors.New("provide one SSH destination, for example root@YOUR_VPS")
-	}
-	if o.port < 1024 || o.port > 65535 || o.sshPort < 0 || o.sshPort > 65535 {
-		return o, errors.New("use a gateway port from 1024 to 65535 and a valid SSH port")
+	badSSH := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "ssh-port" && (o.sshPort < 1 || o.sshPort > 65535) {
+			badSSH = true
+		}
+	})
+	if o.port < 1024 || o.port > 65535 || badSSH {
+		return o, errors.New("use a gateway port from 1024 to 65535 and an SSH port from 1 to 65535")
 	}
 	if !profileName.MatchString(o.name) || strings.TrimSpace(o.name) != o.name {
 		return o, errors.New("use a profile name of 1–48 characters with letters, digits, spaces, periods, underscores or hyphens")
@@ -118,6 +125,11 @@ func (o *options) destination() error {
 			return err
 		}
 		host = ip.String()
+		// SSH_CONNECTION sees the server's local interface. A public IP
+		// supplied by the user can be on the other side of a NAT.
+		if o.address == "" {
+			o.address = host
+		}
 		if user == "" {
 			user = "root"
 		}
@@ -188,7 +200,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, out io.Writer) err
 	if o.sshPort != 0 {
 		fmt.Fprintf(out, "  SSH port  %d\n", o.sshPort)
 	}
-	if o.address != "" {
+	if o.address != "" && !strings.HasSuffix(o.target, "@"+o.address) {
 		fmt.Fprintf(out, "  Public IP %s\n", o.address)
 	}
 	fmt.Fprintln(out, "\nInstall the Mac core and a systemd service on the VPS, then test the profile.")

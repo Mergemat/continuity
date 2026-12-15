@@ -3,7 +3,7 @@ set -eu
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 command -v python3 >/dev/null || { echo 'Continuity needs Python 3.8+ on the VPS.' >&2; exit 1; }
-exec python3 -I - "$version" "$sha_amd64" "$sha_arm64" "$port" "$address" "$device_cert" "$device" "${all_ports:-false}" <<'PY'
+exec python3 -I - "$version" "$sha_amd64" "$sha_arm64" "$port" "$address" "$device_cert" "$device" "${all_ports:-false}" "$client_time" <<'PY'
 import base64
 import grp
 import hashlib
@@ -262,7 +262,11 @@ def provision(settings, pem, ip, port, arch):
         raise
 
 
-def main(version, amd64, arm64, port, address, encoded, device, all_ports):
+def main(version, amd64, arm64, port, address, encoded, device, all_ports, client_time):
+    # Both freshly minted certificates must be usable immediately. Allow
+    # less than their one-minute backdate for clock drift and SSH login.
+    require(re.fullmatch(r'[0-9]{1,12}', client_time) and abs(time.time() - int(client_time)) < 50,
+            'Clock check failed. If login took a minute, retry. Otherwise sync the Mac and VPS clocks first.')
     require(all_ports in ("true", "false"), "Invalid destination policy.")
     require(os.geteuid() == 0, 'Run setup with a root SSH login to the VPS.')
     require(sys.platform == 'linux' and sys.version_info >= (3, 8), 'Linux and Python 3.8+ are required.')
@@ -277,6 +281,9 @@ def main(version, amd64, arm64, port, address, encoded, device, all_ports):
     pem = certificate(base64.b64decode(encoded, validate=True))
     ssh = os.environ.get('SSH_CONNECTION', '').split()
     ip = literal(ssh[2] if len(ssh) == 4 else address)
+    if not address and any(ip in ipaddress.ip_network(net) for net in
+                           ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', 'fc00::/7')):
+        raise RuntimeError('SSH reached a private address. Retry with --address and the IP reachable from your Mac.')
     address = str(literal(address) if address else ip)
     require(shutil.which('systemctl'), 'The VPS needs systemd 247+ and systemctl.')
     manager = re.match('[0-9]+', systemctl('show', '--property=Version', '--value'))

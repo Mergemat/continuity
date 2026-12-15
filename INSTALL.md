@@ -1,139 +1,81 @@
-# Install Continuity 0.1.0 with Celare 0.3.0
+# Pair a Mac with your VPS
 
-Use a Linux gateway you administer and a Mac running macOS 14 or later.
-The gateway accepts one certificate per device and the Mac pins the
-gateway certificate. Keep an independent way to reach the gateway
-while you test. The example authorizes public TCP 80/443 and UDP 443.
-See [device port grants](GATEWAY.md#device-port-grants) for additional ports.
+Run the commands on your **Mac**. You need macOS 14+, Celare 0.3.0+ and an administrator account.
+The gateway runs on Linux x86_64 or arm64 with systemd 247+, Python 3.8+, trusted CA certificates
+and HTTPS access to GitHub releases. Ubuntu 24.04 is a good starting point.
 
-## 1. Verify the downloads
+## Install and pair
 
-Download the [release](https://github.com/Mergemat/continuity/releases/tag/v0.1.0)
-archive for each machine and `checksums.txt` into a fresh directory.
-On Linux choose `linux-amd64` for x86_64 or `linux-arm64` for aarch64.
-On the Mac choose `macos-universal`.
-
-Run these commands on each machine, replacing the target on Linux.
-Stop if either checksum check fails. The checksums and downloads come
-from the same GitHub release. macOS executables have local ad hoc
-signatures and have not been notarized by Apple.
+Check that `ssh root@YOUR_VPS` works and verify the server's host key. Allow inbound **8443 on both TCP and UDP**
+in the host and provider firewalls. Use your existing SSH login. Setup doesn't edit SSH or firewall settings.
 
 ```sh
-target=macos-universal
-archive="continuity-0.1.0-$target.tar.gz"
-grep -F "  $archive" checksums.txt | shasum -a 256 -c - &&
-  mkdir unpacked && tar -xzf "$archive" -C unpacked &&
-  cd unpacked && shasum -a 256 -c SHA256SUMS &&
-  ./continuity --version
+brew install --cask mergemat/tap/celare
+brew install mergemat/tap/continuity
+continuity setup root@YOUR_VPS --all-ports
 ```
 
-For Linux without `shasum`, use `sha256sum -c` in place of both
-`shasum -a 256 -c` commands. Continue from `unpacked` on each machine.
+Already have Celare? Check `celare version`. If it is older than 0.3.0, upgrade with
+`brew upgrade --cask mergemat/tap/celare` when a brief VPN interruption is safe.
+For direct downloads, use the [manual guide](MANUAL.md#1-verify-the-downloads).
+Run `./continuity setup root@YOUR_VPS --all-ports` beside the extracted `continuity-core`.
+Mac binaries are ad hoc signed and have no Apple notarization.
 
-## 2. Create identities
+**What changes** — the Mac asks for administrator approval to install `/Library/PrivilegedHelperTools/continuity-core`.
+The VPS downloads the matching Linux archive, checks its SHA-256 against the value built into the Mac CLI
+and starts `continuity-gateway.service` with a dedicated systemd identity.
+The machines exchange public certificates through SSH. Celare saves **My VPS** and tests HTTPS through it.
+Setup does not connect the system tunnel.
 
-Replace `192.0.2.10` with the actual gateway IP everywhere. The server
-must be able to bind this address on the selected TCP and UDP port.
-Run the gateway as an unprivileged account. On Linux run
-
-```sh
-umask 077
-mkdir -m 700 state
-./continuity keygen -id state/gateway -ips 192.0.2.10 -days 90
-```
-
-On the Mac, as the person who runs Celare, run
-
-```sh
-umask 077
-device="$HOME/.config/celare/continuity/laptop"
-mkdir -p "$device"
-chmod 700 "$device"
-./continuity keygen -id "$device/device" -days 90
-```
-
-Each command prints a SHA-256 certificate fingerprint. Use a trusted
-channel to transfer **only the public certificates**.
-
-| From | To |
+| To change | Use at first setup |
 | --- | --- |
-| Linux `state/gateway.pem` | Mac `$device/gateway.pem` |
-| Mac `$device/device.pem` | Linux `state/device.pem` |
+| Profile name | `--name "Home"` |
+| Busy port | `--port 9443` and allow TCP and UDP 9443 |
+| SSH port | `--ssh-port 2222` or use a configured root SSH alias |
+| NAT | Use the public IP as your SSH host, or pass `--address PUBLIC_IP` for an alias. Forward both protocols to the same port on the VPS |
+| Traffic | Omit `--all-ports` to restrict the device to public TCP 80/443 and UDP 443 |
+| Preview | `--dry-run` prints the plan and exits before login or file changes |
 
-Keep each `.key` where it was generated. On the receiving machine run
-`openssl x509 -in FILE.pem -noout -fingerprint -sha256` with the received
-path. Compare with the original fingerprint, ignoring colons and case.
-Stop on a mismatch.
+`--all-ports` grants this device access to public TCP and UDP destinations except port 53.
+DNS uses the tunnel. The gateway still listens on one port. ICMP and private destinations are unsupported.
+Use the [manual guide](MANUAL.md) for multiple devices, custom port lists or dual-stack failover.
 
-## 3. Run the Linux gateway
+## Try it with rollback
 
-Inside the same Linux directory, save this as `state/server.json`.
-
-```json
-{
-  "listen": "192.0.2.10:8443",
-  "identity": "state/gateway",
-  "devices": [
-    {"certificate": "state/device.pem", "web": true, "udp": true, "limit": 12}
-  ]
-}
-```
-
-Run `./continuity serve state/server.json` from `unpacked`. Paths in
-the JSON are relative to the working directory. Keep the process
-running. Check that the device can reach both TCP and UDP on 8443.
-For a second address see [dual-stack setup](GATEWAY.md#configure-separate-machines).
-
-## 4. Connect the Mac
-
-Install [Celare](https://github.com/Mergemat/celare/releases/tag/v0.3.0)
-or update its Homebrew cask. Run `celare version` and
-`celare service status`. The app, CLI and service should agree on the
-version. Use `celare service install` if the service needs updating.
-Replacing a running service can interrupt a tunnel.
-
-Verify the core and install it in the protected helper directory.
-The service runs the packet process as the device owner. Celare manages
-the network routes and DNS. Keep the core installed separately from
-the app.
+In Celare, choosing a new profile while connected immediately switches your VPN. For a reversible test, run
 
 ```sh
-codesign --verify --strict --all-architectures ./continuity-core &&
-  ./continuity-core --version &&
-  sudo install -o root -g wheel -m 0755 ./continuity-core /Library/PrivilegedHelperTools/continuity-core
+celare connect "My VPS" --confirm 60s
 ```
 
-For a **new** dedicated installation, use `celare config init --continuity`
-before the first import. For an existing installation review
-[Celare's requirements](https://github.com/Mergemat/celare/blob/v0.3.0/docs/continuity.md#first-use-with-celare-030)
-first. Split rules, including the default local-network exception, are
-incompatible. Avoid changing rules that other profiles depend on.
+Check the apps you use, then run `celare confirm ID` with the ID printed by the command.
+Run `celare revert ID` or let the minute expire to roll back. Keep a separate way to reach the VPS.
+There is no kill switch.
 
-```sh
-celare nodes add 'continuity://laptop@192.0.2.10:8443?udp=1&stream=1#Lab'
-celare nodes test Lab --json
-```
+## If setup stops
 
-Check that `data.results[0].ok` is true. This isolated test leaves your
-active route in place. The next command **changes the active tunnel**
-and gives you a minute to confirm it.
+- **SSH failed.** Check the same destination with `ssh` first. The installer needs an existing root session. An SSH alias can point to a custom key and port.
+- **Clock check failed.** Retry after a slow SSH prompt. If it repeats, synchronize the clocks on both machines before pairing.
+- **Split rules.** Run `celare rules list`. Rules affect every profile. Setup can back up `config.toml` and remove just the original `local` rule with separate approval. Decline if you rely on direct LAN access. Custom rules stop setup. A new config starts without split rules.
+- **Service unavailable.** Check `celare service status`. If needed, `celare service install` installs or updates the Mac helper and may interrupt a running VPN.
+- **Profile saved but probe failed.** Run `celare nodes test "My VPS" --timeout 15s`. The check uses Google's HTTPS connectivity endpoint. To try a different site, add `--url https://example.com/`. A successful probe verifies a request through the profile. It doesn't verify every UDP path or system-wide routing.
+- **Gateway unavailable.** On the VPS run `systemctl status continuity-gateway` and `journalctl -u continuity-gateway -n 40 --no-pager`. Check firewall rules for both transports.
 
-```sh
-celare connect Lab --confirm 60s --probe https://www.gstatic.com/generate_204
-```
+Retry with the same command, options and SSH destination. A matching install reuses its keys and profile.
+Setup refuses to replace a different gateway, device certificate or existing profile.
 
-Verify the applications you need, then run `celare confirm <id>` using the
-returned ID. For rollback, run `celare revert <id>` or allow the deadline
-to expire. There is no kill switch. Keep a recovery path while testing.
+## Maintenance and removal
 
-## Maintenance
+The VPS keeps state under `/opt/continuity-gateway/state`. The Mac stores the pairing in
+`~/.config/celare/continuity/mac-…/`. Keep both directories private.
+Setup pairs one Mac per gateway for 90 days. Repeating setup does not renew certificates.
+Check dates with `openssl x509 -in FILE.pem -noout -enddate`.
+For [manual rotation](MANUAL.md#maintenance), schedule downtime and keep a verified backup of both sides.
+Changing managed files makes the automated installer stop on the next run.
 
-The examples select 90 days. Omitting `-days` gives seven days. Check both
-certificate expiry dates with `openssl x509 -in FILE.pem -noout -enddate`.
-Before expiry, generate replacements under new prefixes, exchange and
-verify their public pins, then update both sides during a planned restart.
-Key generation refuses to overwrite existing files.
-
-Use `celare status --json` to inspect recent counts under
-`data.system.continuity`. The [gateway diagnostics](GATEWAY.md#gateway-udp-timing-logs)
-can help separate socket drops from end-to-end delivery issues.
+To retire the gateway, first disconnect or switch profiles. On the VPS run
+`systemctl disable --now continuity-gateway.service`. To finish uninstalling, archive the state privately,
+remove only the installer-owned `/etc/systemd/system/continuity-gateway.service` and
+`/opt/continuity-gateway`, then run `systemctl daemon-reload`. On the Mac, remove **My VPS** from Celare.
+Keep the core if other profiles use it. Uninstalling the Homebrew formula leaves the protected core
+and private device files in place.

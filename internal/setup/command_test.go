@@ -34,7 +34,7 @@ func TestPlan(t *testing.T) {
 		}
 	}
 	for _, args := range [][]string{
-		{"--dry-run"}, {"--yes"}, {"--dry-run", "host", "host2"}, {"host", "--dry-run", "--name", "bad\nname"},
+		{"--dry-run"}, {"--yes"}, {"root@192.0.2.10", "--dry-run", "--ssh-port=0"}, {"--dry-run", "host", "host2"}, {"host", "--dry-run", "--name", "bad\nname"},
 		{"host", "--port=22", "--dry-run"}, {"host", "--ssh-port=-1", "--dry-run"}, {"root@-oProxyCommand=bad", "--dry-run"},
 		{"root@host:22", "--dry-run"}, {"root@host/path", "--dry-run"}, {"joe:password@host", "--dry-run"},
 		{"--dry-run", "--", "-V"}, {"[example]", "--dry-run"}, {"root@127.0.0.1", "--dry-run"},
@@ -113,5 +113,25 @@ func TestSetupSSH(t *testing.T) {
 	var out receiptBuffer
 	if _, err := io.Copy(&out, strings.NewReader(strings.Repeat("x", 40000))); err != nil || !out.overflow || out.data.Len() > 24<<10 {
 		t.Fatal("oversize SSH output accepted")
+	}
+}
+
+func TestPublicEndpoint(t *testing.T) {
+	for _, tt := range []struct {
+		args           []string
+		target, public string
+	}{
+		{[]string{"--dry-run", "198.51.100.7", "--all-ports"}, "root@198.51.100.7", "198.51.100.7"},
+		{[]string{"root@[2001:db8::2]"}, "root@2001:db8::2", "2001:db8::2"},
+		{[]string{"root@10.1.0.4", "--address", "203.0.113.23"}, "root@10.1.0.4", "203.0.113.23"},
+		{[]string{"my-alias"}, "my-alias", ""},
+	} {
+		o, err := parseOptions(tt.args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := o.destination(); err != nil || o.target != tt.target || o.address != tt.public {
+			t.Errorf("unexpected SSH endpoint for %q: %v", tt.args, err)
+		}
 	}
 }

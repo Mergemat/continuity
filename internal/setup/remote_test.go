@@ -129,7 +129,7 @@ func TestRemoteSetup(t *testing.T) {
 	const unit = "units/continuity-gateway.service"
 	const link = "units/multi-user.target.wants/continuity-gateway.service"
 	encode := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
-	for _, scenario := range []string{"install", "ipv6", "busy", "checksum", "foreign", "account", "daemon-reload", "start", "udp", "private"} {
+	for _, scenario := range []string{"install", "ipv6", "private-bind", "clock", "busy", "checksum", "foreign", "account", "daemon-reload", "start", "udp", "private"} {
 		t.Run(scenario, func(t *testing.T) {
 			dir := t.TempDir()
 			path := func(name string) string { return filepath.Join(dir, name) }
@@ -162,6 +162,9 @@ func TestRemoteSetup(t *testing.T) {
 			}
 			bind, advertised, override, machine := "10.0.0.5", "198.51.100.7", "198.51.100.7", "aarch64"
 			amd, arm := strings.Repeat("0", 64), digest
+			if scenario == "private-bind" {
+				override = ""
+			}
 			if scenario == "ipv6" {
 				bind, advertised, override, machine = "2001:db8::42", "2001:db8::42", "", "x86_64"
 				amd, arm = arm, amd
@@ -179,11 +182,21 @@ func TestRemoteSetup(t *testing.T) {
 				t.Helper()
 				buildinfo.Version, buildinfo.LinuxAMD64SHA256, buildinfo.LinuxARM64SHA256 = "0.1.0", amd, arm
 				o := options{port: 8443, address: override, allPorts: scenario == "ipv6", device: "mac-123456789abcdef0"}
+				if scenario == "install" {
+					o.target = "root@" + advertised
+					o.address = ""
+					if err := o.destination(); err != nil || o.address != advertised {
+						t.Fatal("lost public address when provisioning behind NAT")
+					}
+				}
 				body, err := script(o, []byte(cert))
 				if err != nil || !strings.HasSuffix(body, installer) {
 					t.Fatalf("unexpected setup script: %v", err)
 				}
 				args := strings.TrimSuffix(body, installer)
+				if scenario == "clock" {
+					args += "client_time=1\n"
+				}
 				if scenario == "private" {
 					// Simulate malformed input even though the sender would reject it.
 					args = strings.Replace(args, encode(cert), encode(cert+"-----BEGIN PRIVATE KEY-----\n"), 1)
@@ -239,7 +252,7 @@ func TestRemoteSetup(t *testing.T) {
 				return
 			}
 			want := map[string]string{
-				"busy": "UDP port 8443", "checksum": "checksum mismatch", "foreign": "conflicts",
+				"clock": "Clock check failed", "private-bind": "--address", "busy": "UDP port 8443", "checksum": "checksum mismatch", "foreign": "conflicts",
 				"account": "Existing account", "daemon-reload": "daemon-reload failed",
 				"start": "start continuity-gateway.service failed", "udp": "failed to listen",
 				"private": "public certificate",

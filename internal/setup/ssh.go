@@ -57,8 +57,8 @@ func script(o options, cert []byte) (string, error) {
 		return "", errors.New("invalid device certificate")
 	}
 	data := base64.StdEncoding.EncodeToString(cert)
-	return fmt.Sprintf("version='%s'\nsha_amd64='%s'\nsha_arm64='%s'\nport='%d'\naddress='%s'\ndevice_cert='%s'\ndevice='%s'\nall_ports='%t'\n",
-		buildinfo.Version, buildinfo.LinuxAMD64SHA256, buildinfo.LinuxARM64SHA256, o.port, o.address, data, o.device, o.allPorts) + installer, nil
+	return fmt.Sprintf("version='%s'\nsha_amd64='%s'\nsha_arm64='%s'\nport='%d'\naddress='%s'\ndevice_cert='%s'\ndevice='%s'\nall_ports='%t'\nclient_time='%d'\n",
+		buildinfo.Version, buildinfo.LinuxAMD64SHA256, buildinfo.LinuxARM64SHA256, o.port, o.address, data, o.device, o.allPorts, time.Now().Unix()) + installer, nil
 }
 
 type endpoint struct {
