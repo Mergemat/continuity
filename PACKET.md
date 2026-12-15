@@ -177,6 +177,19 @@ failure. A mismatched question, invalid ID or failed lookup returns
 SERVFAIL. Oversized UDP replies request a TCP retry. Only single-question
 IN queries of at most 4096 bytes are supported.
 
+## Universal macOS preview
+
+On a Mac, run `make macos` to create
+`dist/continuity-macos-universal.tar.gz`. Extract it into a fresh directory
+and run `shasum -a 256 -c SHA256SUMS` there. The archive contains
+`continuity`, `continuity-check`, `continuity-core` and the checksum file.
+The build also leaves the same files under `dist/macos-universal/`.
+
+The commands contain arm64 and x86_64 slices with local ad hoc signatures.
+This preview has no Developer ID signature or notarization. The bundled
+checksums detect accidental corruption. Building the archive leaves
+installed clients, network settings and services unchanged.
+
 ## Isolated verification
 
 ```sh
