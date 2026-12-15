@@ -21,57 +21,86 @@ const (
 	repairWindow  = 500 * time.Millisecond
 )
 
+type repairLane struct {
+	total, largest int
+	parity         [maxRepair]byte
+}
+
 // Serialize only protected replies. A gateway attachment can have more
 // than one peer socket. Ordinary data is sent without waiting for a group.
 type repairEncoder struct {
-	mu                    sync.Mutex
-	group                 uint32
-	index, total, largest int
-	start                 time.Time
-	frame                 [maxRepair]byte
-	parity                [maxRepair]byte
+	mu           sync.Mutex
+	group        uint32
+	count, depth int
+	start        time.Time
+	frame        [maxRepair]byte
+	lanes        [3]repairLane
 }
 
-func (e *repairEncoder) next() {
-	e.group++
-	clear(e.parity[5 : 7+e.largest])
-	e.index, e.total, e.largest = 0, 0, 0
+// End the entire batch, including partially sent groups. Never reuse their
+// sequence numbers even if SendDatagram fails halfway through a split.
+func (e *repairEncoder) reset(depth int) {
+	for i := range e.depth {
+		g := &e.lanes[i]
+		clear(g.parity[5 : 7+g.largest])
+		g.total, g.largest = 0, 0
+	}
+	e.group += uint32(e.depth)
+	e.count, e.depth = 0, depth
 }
 
 func (e *repairEncoder) send(s *packetSender, p []byte) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := time.Now()
-	if e.index > 0 && now.Sub(e.start) > repairWindow {
-		e.next()
+	if e.depth == 0 || now.Sub(e.start) > repairWindow {
+		if e.count != 0 {
+			e.reset(1)
+		} else {
+			e.depth = 1
+		}
 	}
-	if e.index == 0 {
+	if e.count == 0 {
 		e.start = now
 	}
-	e.frame[0] = repairFirst + byte(e.index)
-	binary.BigEndian.PutUint32(e.frame[1:], e.group)
+	// The first six packets and slow flows use consecutive groups. On a
+	// fast flow distribute successive losses over three independent XORs
+	// using the existing group and slot numbers. No decoder change needed.
+	lane := e.count % e.depth
+	index := e.count / e.depth
+	id := e.group + uint32(lane)
+	g := &e.lanes[lane]
+	e.frame[0] = repairFirst + byte(index)
+	binary.BigEndian.PutUint32(e.frame[1:], id)
 	copy(e.frame[5:], p)
 	if err := s.raw(e.frame[:5+len(p)]); err != nil {
-		e.next()
+		e.reset(1)
 		return err
 	}
-	e.index++
-	e.total += len(p)
-	e.largest = max(e.largest, len(p))
-	e.parity[5] ^= byte(len(p) >> 8)
-	e.parity[6] ^= byte(len(p))
-	subtle.XORBytes(e.parity[7:], e.parity[7:], p)
-	if e.index == repairCount {
-		// Skip sparse and highly uneven groups. Count the parity header
-		// against the one-third budget before transport fragmentation.
-		if (7+e.largest)*3 <= e.total && time.Since(e.start) <= repairWindow {
-			e.parity[0] = repairParity
-			binary.BigEndian.PutUint32(e.parity[1:], e.group)
-			// All six originals have already been submitted. Losing the
-			// optional parity must not tear down their association.
-			_ = s.raw(e.parity[:7+e.largest])
+	e.count++
+	g.total += len(p)
+	g.largest = max(g.largest, len(p))
+	g.parity[5] ^= byte(len(p) >> 8)
+	g.parity[6] ^= byte(len(p))
+	subtle.XORBytes(g.parity[7:], g.parity[7:], p)
+	if index == repairCount-1 {
+		// The parity header counts against the one-third budget before
+		// fragmentation. A lost parity is never fatal to the originals.
+		if (7+g.largest)*3 <= g.total && time.Since(e.start) <= repairWindow {
+			g.parity[0] = repairParity
+			binary.BigEndian.PutUint32(g.parity[1:], id)
+			_ = s.raw(g.parity[:7+g.largest])
 		}
-		e.next()
+		if e.count == repairCount*e.depth {
+			// At a steady rate of one reply every 12 ms the oldest lost
+			// original waits at most 180 ms for its parity. Slow or idle
+			// flows return to one group, with the same 500 ms hard limit.
+			next := 1
+			if time.Since(e.start) <= time.Duration(e.count-1)*12*time.Millisecond {
+				next = len(e.lanes)
+			}
+			e.reset(next)
+		}
 	}
 	return nil
 }

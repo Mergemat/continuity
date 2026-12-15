@@ -12,7 +12,7 @@ import (
 
 // Reuse frame storage so transport allocations don't mask relay allocations.
 type benchRepairWire struct {
-	frames                   [repairCount + 1][]byte
+	frames                   [repairCount + 3][]byte
 	read, written, sentBytes int
 }
 
@@ -40,17 +40,20 @@ func BenchmarkUDPRepair(b *testing.B) {
 	for _, p := range in {
 		base += len(p)
 	}
-	for _, mode := range []string{"plain", "repair"} {
+	for _, mode := range []string{"plain", "xor6", "interleaved"} {
 		b.Run(mode, func(b *testing.B) {
 			w := new(benchRepairWire)
 			s := packetSender{stream: w}
 			var a assembler
-			if mode == "repair" {
+			if mode != "plain" {
 				s.repair = new(repairEncoder)
 				a.repair = new(repairDecoder)
 			}
 			ctx := b.Context()
 			run := func(deliver func(netip.AddrPort, []byte, []byte)) {
+				if mode == "xor6" {
+					s.repair.depth = 1
+				}
 				for _, p := range in {
 					if err := s.send(p); err != nil {
 						b.Fatal(err)
