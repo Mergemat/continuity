@@ -6,10 +6,10 @@ HTTP requests across HTTP/3 and HTTP/2. The older v1 protocol uses paired
 TLS connections and a replay window.
 
 The library has no dependency on a particular VPN client, server operator,
-account or network. The HTTP/3 adapter uses quic-go. The companion command
-provides an authenticated, single-use echo server and a client for measuring
-a transfer. It does not install a service, change routes or forward traffic
-to third parties.
+account or network. The HTTP/3 adapter uses quic-go. The [continuity gateway and client](GATEWAY.md) carry concurrent TCP
+sessions for individually authorized devices. The separate
+`continuity-check` command provides a single-use echo server for measurements.
+Neither program installs a service or changes system routes.
 
 This is a lab prototype. It does not provide a VPN, UDP forwarding,
 traffic concealment, endpoint discovery, or persistence after either process

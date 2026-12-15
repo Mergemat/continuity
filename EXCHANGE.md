@@ -78,6 +78,7 @@ patterns. The test performs no cover traffic or browser impersonation.
 The server can read requests and data. Keep access logs private and
 avoid recording session URLs, identity files, headers or payloads.
 
-No TUN, general UDP forwarding, multi-user session broker, system routing,
-or client application integration is included. Network filtering resistance
+The separate [gateway](GATEWAY.md) manages concurrent Exchange sessions
+and offers application access over TCP or SOCKS5. There is no TUN,
+general UDP forwarding or system routing. Network filtering resistance
 has not been measured. Use the component only in a controlled test.

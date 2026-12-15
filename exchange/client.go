@@ -23,9 +23,15 @@ type Path struct {
 }
 
 type Client struct {
+	// Stall is an optional first-attempt progress timeout. Set it before
+	// Connect. It only applies when the alternate has already authenticated.
+	Stall    time.Duration
+	ready    [2]atomic.Bool
+	stalls   atomic.Uint64
 	paths    [2]Path
 	timeout  time.Duration
 	id       string
+	target   string
 	active   atomic.Int32
 	lost     [2]atomic.Bool
 	drops    [2]chan struct{}
@@ -39,6 +45,7 @@ func NewClient(paths [2]Path, timeout time.Duration) *Client {
 	rand.Read(token[:])
 	return &Client{paths: paths, timeout: timeout, id: hex.EncodeToString(token[:]), drops: [2]chan struct{}{make(chan struct{}), make(chan struct{})}}
 }
+func (c *Client) Stalls() uint64           { return c.stalls.Load() }
 func (c *Client) Active() int              { return int(c.active.Load()) }
 func (c *Client) Counts() (uint64, uint64) { return c.attempts.Load(), c.retries.Load() }
 
@@ -50,7 +57,7 @@ func (c *Client) DropActive() {
 	}
 }
 
-func (c *Client) request(parent context.Context, i int, method, key string, b []byte) ([]byte, int, error) {
+func (c *Client) request(parent context.Context, i int, method, key string, b []byte, fast bool) ([]byte, int, error) {
 	if c.lost[i].Load() {
 		return nil, 0, errors.New("path removed")
 	}
@@ -68,11 +75,21 @@ func (c *Client) request(parent context.Context, i int, method, key string, b []
 	if err != nil {
 		return nil, 0, err
 	}
+	if method == "HEAD" && c.target != "" {
+		req.Header.Set("Exchange-Target", c.target)
+	}
 	req.Header.Set("Cache-Control", "no-store")
 	if method == "PUT" {
 		req.Header.Set("Content-Type", "application/octet-stream")
 	}
 	c.attempts.Add(1)
+	// A slow upload can legitimately take the full deadline. Short writes
+	// and reads can move sooner when a second authenticated path is ready.
+	var stall *time.Timer
+	if fast && c.Stall > 0 && c.Stall < c.timeout && c.ready[i^1].Load() && !c.lost[i^1].Load() && (method == "GET" || method == "PUT" && len(b) <= 8192) {
+		stall = time.AfterFunc(c.Stall, func() { c.stalls.Add(1); cancel() })
+		defer stall.Stop()
+	}
 	res, err := path.Transport.RoundTrip(req)
 	if err != nil {
 		return nil, 0, err
@@ -83,10 +100,19 @@ func (c *Client) request(parent context.Context, i int, method, key string, b []
 	}
 	status := res.StatusCode
 	if method == "HEAD" && status == 200 {
+		if c.target != "" && res.Header.Get("Exchange-Connected") != "1" {
+			return nil, status, errRejected
+		}
+		c.ready[i].Store(true)
 		return nil, status, nil
 	}
 	if method == "GET" && status == 200 {
-		d, err := io.ReadAll(io.LimitReader(res.Body, chunk+1))
+		var body io.Reader = res.Body
+		if stall != nil {
+			stall.Reset(c.Stall)
+			body = &progressReader{res.Body, stall, c.Stall}
+		}
+		d, err := io.ReadAll(io.LimitReader(body, chunk+1))
 		if err != nil {
 			return nil, 0, err
 		}
@@ -101,6 +127,20 @@ func (c *Client) request(parent context.Context, i int, method, key string, b []
 	return nil, status, fmt.Errorf("%w: %s status %d", errRejected, method, status)
 }
 
+type progressReader struct {
+	io.Reader
+	timer    *time.Timer
+	duration time.Duration
+}
+
+func (p *progressReader) Read(b []byte) (int, error) {
+	n, err := p.Reader.Read(b)
+	if n > 0 {
+		p.timer.Reset(p.duration)
+	}
+	return n, err
+}
+
 func (c *Client) open(ctx context.Context) error {
 	type trial struct {
 		i   int
@@ -108,7 +148,7 @@ func (c *Client) open(ctx context.Context) error {
 	}
 	done := make(chan trial, 2)
 	for i := range c.paths {
-		go func() { _, _, err := c.request(ctx, i, "HEAD", "", nil); done <- trial{i, err} }()
+		go func() { _, _, err := c.request(ctx, i, "HEAD", "", nil, false); done <- trial{i, err} }()
 	}
 	var failures error
 	for range c.paths {
@@ -127,7 +167,7 @@ func (c *Client) do(ctx context.Context, method, key string, b []byte) ([]byte, 
 	var failures error
 	for attempt := range 2 {
 		i := first ^ attempt
-		d, status, err := c.request(ctx, i, method, key, b)
+		d, status, err := c.request(ctx, i, method, key, b, attempt == 0)
 		if err == nil {
 			if attempt == 1 {
 				c.active.CompareAndSwap(int32(first), int32(i))
@@ -262,6 +302,13 @@ func (c *Client) download(parent context.Context, ep Endpoint) error {
 // Run owns ep. Requests may complete out of order. The receiver commits a
 // contiguous prefix, and the client retains at most a window per direction.
 func (c *Client) Run(parent context.Context, ep Endpoint) error {
+	return c.Connect(parent, ep, "", nil)
+}
+
+// Connect optionally requests a destination from a policy-aware gateway.
+// The callback runs before relaying bytes, after the destination has opened.
+// It receives the opening error, if any, so an adapter can reply locally.
+func (c *Client) Connect(parent context.Context, ep Endpoint, target string, ready func(error) error) error {
 	if !c.once.CompareAndSwap(false, true) {
 		return errors.New("client already used")
 	}
@@ -269,7 +316,12 @@ func (c *Client) Run(parent context.Context, ep Endpoint) error {
 	closeEP := sync.OnceFunc(func() { ep.Close() })
 	stop := context.AfterFunc(ctx, closeEP)
 	defer func() { cancel(nil); stop(); closeEP() }()
-	if err := c.open(ctx); err != nil {
+	c.target = target
+	err := c.open(ctx)
+	if ready != nil {
+		err = errors.Join(err, ready(err))
+	}
+	if err != nil {
 		return err
 	}
 	done := make(chan error, 2)
@@ -285,6 +337,6 @@ func (c *Client) Run(parent context.Context, ep Endpoint) error {
 	if failure != nil {
 		return failure
 	}
-	_, _, err := c.do(ctx, "DELETE", "", nil)
+	_, _, err = c.do(ctx, "DELETE", "", nil)
 	return err
 }

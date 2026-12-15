@@ -150,3 +150,24 @@ func TestReject(t *testing.T) {
 		}
 	}
 }
+
+// A path can be silent after both successful handshakes. Avoid waiting
+// through the entire transport deadline to resume a short exchange.
+func TestSilentPath(t *testing.T) {
+	broken := roundTrip(func(req *http.Request) (*http.Response, error) {
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	})
+	other := roundTrip(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, TLS: testState(), ProtoMajor: 2, ContentLength: 3, Body: io.NopCloser(bytes.NewReader([]byte("abc")))}, nil
+	})
+	c := NewClient([2]Path{{Address: "localhost", Transport: broken}, {Address: "localhost", Transport: other}}, time.Second*5)
+	c.Stall = 40 * time.Millisecond
+	c.ready[1].Store(true)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	data, status, err := c.do(ctx, "GET", "/0", nil)
+	if err != nil || status != 200 || string(data) != "abc" || c.Stalls() != 1 || c.Active() != 1 {
+		t.Fatalf("bad recovery: %q %d %v, %d stalls", data, status, err, c.Stalls())
+	}
+}

@@ -1,0 +1,129 @@
+# Continuity gateway and local client
+
+The `continuity` command runs a foreground server or client. It uses
+[Exchange v2](EXCHANGE.md) for independent TCP sessions over HTTP/2 and
+HTTP/3. Each device has a certificate and one server-side policy. The
+server can support a mix of policies. A device gets one of these modes.
+
+* **Fixed TCP service.** All local connections go to the specific
+  upstream IP and port configured by the operator, including a service
+  listening on the server's loopback address.
+* **Web proxy.** The local listener handles SOCKS5 CONNECT for ports
+  80 and 443. The server resolves hostnames and connects only to
+  validated public unicast addresses. HTTP/3 here carries the tunnel.
+  SOCKS UDP ASSOCIATE and BIND are unsupported.
+
+This is an experimental application proxy. It does not change routes,
+handle system DNS, intercept UDP, install a privileged helper or integrate
+with a system VPN. Apps must explicitly select the local listener. Treat
+the machine running the local client as trusted. Any local process with
+access to that port can use the device's permissions.
+
+## Try a fixed service locally
+
+Run `make build` in the repository. All commands below use the working
+directory containing the repository's Makefile. Choose an empty lab
+directory for each set of identities. Private keys stay on the host
+where they were created.
+
+```sh
+mkdir -p .local/demo/content
+printf 'service reached\n' > .local/demo/content/test.txt
+./dist/continuity keygen -id .local/demo/server
+./dist/continuity keygen -id .local/demo/client
+cat > .local/demo/server.json <<'JSON'
+{
+  "listen": "127.0.0.1:18443",
+  "identity": ".local/demo/server",
+  "devices": [
+    {"certificate": ".local/demo/client.pem", "upstream": "127.0.0.1:18080", "limit": 8}
+  ]
+}
+JSON
+cat > .local/demo/client.json <<'JSON'
+{
+  "listen": "127.0.0.1:18081",
+  "remote": "127.0.0.1:18443",
+  "identity": ".local/demo/client",
+  "server_certificate": ".local/demo/server.pem",
+  "stats": true
+}
+JSON
+python3 -m http.server 18080 --bind 127.0.0.1 --directory .local/demo/content
+```
+
+In two more terminals start the server and the client respectively.
+
+```sh
+./dist/continuity serve .local/demo/server.json
+```
+
+```sh
+./dist/continuity connect .local/demo/client.json
+```
+
+In a fourth terminal run the check. The response should say
+`service reached`. Stop each foreground process with Ctrl-C.
+
+```sh
+curl -q --noproxy '*' --fail http://127.0.0.1:18081/test.txt
+```
+
+## Configure separate machines
+
+1. Use the Linux binary for the server architecture. Run the gateway
+   as an unprivileged user with explicit access to its own keys.
+   Use a free port reachable over both TCP and UDP. Ensure existing
+   port forwarding rules leave it available. The sample listens on
+   loopback. For a remote trial choose a specific, reachable server IP.
+2. Create the server identity on that host with `keygen -id server
+   -ips 192.0.2.1,2001:db8::1`. Replace the example addresses with the
+   actual server addresses. Use brackets for IPv6 in the JSON host and
+   port strings. The configured client remote must be an IP on the
+   certificate. A single remote accepts both transports.
+3. Generate a unique device identity on each client. Exchange only
+   public `.pem` files over an authenticated channel. Compare the printed
+   certificate hashes using `openssl x509 -in peer.pem -noout
+   -fingerprint -sha256`. Keep private `.key` files local. The generated
+   test identities expire after seven days. Renewal requires a new
+   identity, public pin distribution and a restart.
+4. Add a separate entry to the server's `devices` array per device.
+   To authorize web access use `{"certificate":"device.pem","web":true}`.
+   In that device's client JSON set `"socks": true`. Choose the local
+   listener as the browser's SOCKS5 proxy and enable proxy-side DNS.
+   Outside this mode, applications can still look up names locally.
+   A client cannot replace a fixed upstream with a chosen destination.
+5. To revoke access remove the device from the server configuration
+   and restart the server. Restarting interrupts all live streams.
+   Configuration paths are relative to the process working directory.
+   The program never stores credentials in URLs.
+
+## Operational behavior
+
+The client shares its HTTP pools across streams using the same identity.
+The first successful HEAD binds the session to the verified certificate
+and opens the destination. Racing requests reuse one pending dial.
+Web destinations are sent inside TLS in the opening request only. A
+successful response must acknowledge the upstream connection before
+the client reports SOCKS success. The service keeps closed session IDs
+in memory for 90 seconds to reject late reopens.
+
+Per-device and local connection limits default to 12 and accept 1 to 64.
+The server allows up to 128 active streams in total. Unattended sessions
+expire after 90 seconds without requests, checked every ten seconds.
+Local connections have a four-minute inactivity deadline. The gateway
+uses a 12-second request deadline. If both paths have authenticated,
+reads and small writes that stop progressing for four seconds can retry
+early. The alternate attempt gets the regular deadline.
+
+With `"stats": true`, the client writes one JSON summary per attempted
+Exchange session to standard error. It records elapsed time including
+shutdown, final transport, request, retry and stall counts, and success.
+It omits names, destinations, session IDs, payloads and keys. Outside
+these summaries the OS and server TLS stack can still report errors
+that include addresses. Keep diagnostic files private.
+
+The operator can observe destinations, timing and traffic volume. The
+network can see peer addresses, ports and traffic patterns. A single
+server IP is a common point of failure. No independent review has
+established security or resistance to traffic classification.

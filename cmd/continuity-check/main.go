@@ -5,25 +5,21 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"net/netip"
 	"os"
-	"strings"
 	"time"
 
 	"continuity.local/continuity"
+	"continuity.local/continuity/internal/identity"
 )
 
 func main() {
@@ -112,93 +108,10 @@ func run() error {
 	return check(ctx, pair, *size<<20, *cut, *h2)
 }
 
-// The two endpoints generate different identities. Each peer receives
-// only the other endpoint's public certificate through a trusted channel.
-func keygen(id, ips string) error {
-	var addresses []net.IP
-	for _, text := range strings.Split(ips, ",") {
-		ip, err := literalIP(strings.TrimSpace(text))
-		if err != nil {
-			return err
-		}
-		addresses = append(addresses, net.IP(ip.AsSlice()))
-	}
-	pub, key, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return err
-	}
-	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
-	if err != nil {
-		return err
-	}
-	cert := &x509.Certificate{SerialNumber: serial, IPAddresses: addresses,
-		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(7 * 24 * time.Hour),
-		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}}
-	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, key)
-	if err != nil {
-		return err
-	}
-	raw, err := x509.MarshalPKCS8PrivateKey(key)
-	if err != nil {
-		return err
-	}
-	save := func(path, kind string, data []byte) error {
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err != nil {
-			return err
-		}
-		err = pem.Encode(f, &pem.Block{Type: kind, Bytes: data})
-		return errors.Join(err, f.Close())
-	}
-	if err := save(id+".key", "PRIVATE KEY", raw); err != nil {
-		return err
-	}
-	if err := save(id+".pem", "CERTIFICATE", der); err != nil {
-		return err
-	}
-	fmt.Printf("public certificate SHA-256 %x\n", sha256.Sum256(der))
-	return nil
-}
-
+func keygen(id, ips string) error { return identity.Generate(id, ips) }
 func credentials(id, peer string, server bool) (*tls.Config, error) {
-	cert, err := tls.LoadX509KeyPair(id+".pem", id+".key")
-	if err != nil {
-		return nil, err
-	}
-	raw, err := os.ReadFile(peer)
-	if err != nil {
-		return nil, err
-	}
-	block, rest := pem.Decode(raw)
-	if block == nil || block.Type != "CERTIFICATE" || len(rest) != 0 {
-		return nil, errors.New("expected one peer certificate")
-	}
-	leaf, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		return nil, err
-	}
-	if leaf.IsCA || bytes.Equal(leaf.Raw, cert.Certificate[0]) {
-		return nil, errors.New("expected a distinct peer leaf certificate")
-	}
-	roots := x509.NewCertPool()
-	roots.AddCert(leaf)
-	cfg := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, SessionTicketsDisabled: true,
-		VerifyConnection: func(state tls.ConnectionState) error {
-			if len(state.PeerCertificates) == 0 || !leaf.Equal(state.PeerCertificates[0]) {
-				return errors.New("peer certificate changed")
-			}
-			return nil
-		}}
-	if server {
-		cfg.ClientAuth = tls.RequireAndVerifyClientCert
-		cfg.ClientCAs = roots
-	} else {
-		if len(leaf.IPAddresses) == 0 {
-			return nil, errors.New("server certificate requires IP SANs, regenerate with -ips")
-		}
-		cfg.RootCAs = roots
-	}
-	return cfg, nil
+	cfg, _, err := identity.Load(id, []string{peer}, server)
+	return cfg, err
 }
 
 // Use two listeners so a client can use two independently routed addresses.
@@ -239,13 +152,7 @@ func paths(ctx context.Context, cfg *tls.Config, serve bool, addr [2]string, opt
 	return continuity.Pair{Primary: conns[0], Standby: conns[1]}, nil
 }
 
-func literalIP(text string) (netip.Addr, error) {
-	ip, err := netip.ParseAddr(text)
-	if err != nil || ip.Zone() != "" || ip.Unmap().IsUnspecified() || ip.Unmap().IsMulticast() {
-		return netip.Addr{}, errors.New("expected a unicast IP literal")
-	}
-	return ip.Unmap(), nil
-}
+func literalIP(text string) (netip.Addr, error) { return identity.LiteralIP(text) }
 
 func handshake(ctx context.Context, cfg *tls.Config, serve bool, addr string, opts dialOptions) (*tls.Conn, error) {
 	var c *tls.Conn

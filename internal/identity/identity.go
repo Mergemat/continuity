@@ -1,0 +1,129 @@
+// Package identity loads explicit, device-specific mutual TLS pins.
+package identity
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"net/netip"
+	"os"
+	"strings"
+	"time"
+)
+
+func LiteralIP(text string) (netip.Addr, error) {
+	ip, err := netip.ParseAddr(text)
+	if err != nil || ip.Zone() != "" || ip.Unmap().IsUnspecified() || ip.Unmap().IsMulticast() {
+		return netip.Addr{}, errors.New("expected a unicast IP literal")
+	}
+	return ip.Unmap(), nil
+}
+
+// The two endpoints generate different identities. Each peer receives
+// only the other endpoint's public certificate through a trusted channel.
+func Generate(id, ips string) error {
+	var addresses []net.IP
+	for _, text := range strings.Split(ips, ",") {
+		ip, err := LiteralIP(strings.TrimSpace(text))
+		if err != nil {
+			return err
+		}
+		addresses = append(addresses, net.IP(ip.AsSlice()))
+	}
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return err
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return err
+	}
+	cert := &x509.Certificate{SerialNumber: serial, IPAddresses: addresses,
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(7 * 24 * time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}}
+	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, key)
+	if err != nil {
+		return err
+	}
+	raw, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return err
+	}
+	save := func(path, kind string, data []byte) error {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		err = pem.Encode(f, &pem.Block{Type: kind, Bytes: data})
+		return errors.Join(err, f.Close())
+	}
+	if err := save(id+".key", "PRIVATE KEY", raw); err != nil {
+		return err
+	}
+	if err := save(id+".pem", "CERTIFICATE", der); err != nil {
+		return err
+	}
+	fmt.Printf("public certificate SHA-256 %x\n", sha256.Sum256(der))
+	return nil
+}
+
+type Pin = [sha256.Size]byte
+
+func Load(id string, files []string, server bool) (*tls.Config, []Pin, error) {
+	if len(files) == 0 || (!server && len(files) != 1) {
+		return nil, nil, errors.New("invalid peer count")
+	}
+	cert, err := tls.LoadX509KeyPair(id+".pem", id+".key")
+	if err != nil {
+		return nil, nil, err
+	}
+	roots := x509.NewCertPool()
+	trusted := make(map[Pin]bool)
+	var pins []Pin
+	for _, file := range files {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			return nil, nil, err
+		}
+		block, rest := pem.Decode(raw)
+		if block == nil || block.Type != "CERTIFICATE" || len(bytes.TrimSpace(rest)) != 0 {
+			return nil, nil, errors.New("expected one peer certificate")
+		}
+		leaf, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, nil, err
+		}
+		pin := sha256.Sum256(leaf.Raw)
+		if leaf.IsCA || trusted[pin] || bytes.Equal(leaf.Raw, cert.Certificate[0]) {
+			return nil, nil, errors.New("expected a distinct peer leaf certificate")
+		}
+		if !server && len(leaf.IPAddresses) == 0 {
+			return nil, nil, errors.New("server certificate requires IP SANs")
+		}
+		roots.AddCert(leaf)
+		pins = append(pins, pin)
+		trusted[pin] = true
+	}
+	cfg := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, SessionTicketsDisabled: true,
+		VerifyConnection: func(state tls.ConnectionState) error {
+			if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 || !trusted[sha256.Sum256(state.PeerCertificates[0].Raw)] {
+				return errors.New("unexpected peer certificate")
+			}
+			return nil
+		}}
+	if server {
+		cfg.ClientAuth = tls.RequireAndVerifyClientCert
+		cfg.ClientCAs = roots
+	} else {
+		cfg.RootCAs = roots
+	}
+	return cfg, pins, nil
+}

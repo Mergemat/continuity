@@ -1,6 +1,6 @@
 GO ?= go
 DIST ?= dist
-CMD := ./cmd/continuity-check
+COMMANDS := continuity continuity-check
 FLAGS := -trimpath -buildvcs=false -ldflags="-s -w"
 
 .PHONY: test build linux
@@ -11,9 +11,14 @@ test:
 
 build:
 	mkdir -p $(DIST)
-	CGO_ENABLED=0 $(GO) build $(FLAGS) -o $(DIST)/continuity-check $(CMD)
+	set -e; for bin in $(COMMANDS); do \
+		CGO_ENABLED=0 $(GO) build $(FLAGS) -o $(DIST)/$$bin ./cmd/$$bin; \
+	done
 
 linux:
 	mkdir -p $(DIST)
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build $(FLAGS) -o $(DIST)/continuity-check-linux-amd64 $(CMD)
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build $(FLAGS) -o $(DIST)/continuity-check-linux-arm64 $(CMD)
+	set -e; for arch in amd64 arm64; do \
+		for bin in $(COMMANDS); do \
+			CGO_ENABLED=0 GOOS=linux GOARCH=$$arch $(GO) build $(FLAGS) -o $(DIST)/$$bin-linux-$$arch ./cmd/$$bin; \
+		done; \
+	done
