@@ -42,6 +42,7 @@ type Client struct {
 	drops    [2]chan struct{}
 	attempts atomic.Uint64
 	retries  atomic.Uint64
+	redials  atomic.Uint64
 	once     atomic.Bool
 }
 
@@ -50,6 +51,11 @@ func NewClient(paths [2]Path, timeout time.Duration) *Client {
 	rand.Read(token[:])
 	return &Client{paths: paths, timeout: timeout, id: hex.EncodeToString(token[:]), drops: [2]chan struct{}{make(chan struct{}), make(chan struct{})}}
 }
+
+// Opened returns which path handshakes completed successfully. It does
+// not guarantee that a previously working transport is still reachable.
+func (c *Client) Opened() [2]bool { return [2]bool{c.ready[0].Load(), c.ready[1].Load()} }
+
 func (c *Client) Stalls() uint64           { return c.stalls.Load() }
 func (c *Client) Active() int              { return int(c.active.Load()) }
 func (c *Client) Counts() (uint64, uint64) { return c.attempts.Load(), c.retries.Load() }
@@ -172,11 +178,29 @@ func (c *Client) open(ctx context.Context) error {
 	return failures
 }
 
+// A socket failure need not mean the protocol has failed. When the
+// alternate never authenticated, give the working transport a chance to
+// reconnect. An explicitly disabled path must never be reused.
+func (c *Client) retryPath(i int) int {
+	if !c.lost[i].Load() && c.ready[i].Load() && (!c.ready[i^1].Load() || c.lost[i^1].Load()) {
+		c.redials.Add(1)
+		return i
+	}
+	return i ^ 1
+}
+
+// SamePathRetries counts attempts on the previously working transport.
+// The transport decides whether a fresh socket is required.
+func (c *Client) SamePathRetries() uint64 { return c.redials.Load() }
+
 func (c *Client) do(ctx context.Context, method, key string, b []byte) ([]byte, int, error) {
 	first := c.Active()
 	var failures error
 	for attempt := range 2 {
-		i := first ^ attempt
+		i := first
+		if attempt == 1 {
+			i = c.retryPath(first)
+		}
 		d, status, err := c.request(ctx, i, method, key, b, attempt == 0)
 		if err == nil {
 			if attempt == 1 {

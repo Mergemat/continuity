@@ -47,8 +47,10 @@ carry application bytes directly. There is no embedded v1 connection.
    be outstanding in either direction. Client reads start at 32 KiB,
    double on a full read acknowledged in under 500 ms and halve after
    two seconds, down to 16 KiB. These thresholds are experimental.
-5. On a network error the client retries the affected request once on
-   the other transport. A successful retry updates the preferred path.
+5. On a network error the client retries the affected request once.
+   It prefers a confirmed alternate path. If only the current transport
+   authenticated, it can reconnect on that transport unless the test
+   explicitly disabled it. A successful switch updates the preferred path.
    Rejected HTTP requests fail the transfer. Both transports require
    certificate verification on every new connection.
 6. After both directions finish, DELETE at `/{id}` completes the trial.
@@ -84,8 +86,8 @@ each 256 KiB boundary with up to four updates in flight.
 
 The client advances the cursor only after writing a whole frame to the
 local endpoint. A truncated frame can be discarded and fetched again on
-the second path. A failed local write terminates the stream because a
-partial write cannot be replayed safely. An alternate path must deliver
+the selected retry path. A failed local write terminates the stream because a
+partial write cannot be replayed safely. A resumed download must deliver
 progress before another recovery attempt is possible. The idle watchdog
 pauses during local writes. The stream survives transport failure only
 while the original server session remains available.
@@ -113,9 +115,14 @@ by a requested 1 ms pause. OS scheduling can increase this pause.
 round trip in v2. `transferMs` includes the subsequent verified echo and
 session completion. `echoMbps` divides one copy of the useful bits by
 that interval. It is not a download speed test. `requests` counts HTTP
-attempts passed to the transports. `retries` counts switches attempted
-for individual requests, including simulated failures. They do not count
-TCP retransmissions or QUIC recovery.
+attempts passed to the transports. `retries` counts retry decisions, including
+simulated failures. `samePathRetries` counts the subset that reused a
+transport. Neither counts TCP retransmissions or QUIC recovery.
+`h3Opened` and `h2Opened` record successful opening requests. With
+`-cut`, `standbyOpenedAtCut` records whether the other transport had
+opened when the test disabled the active one. These historical flags do
+not establish ongoing availability. If the exercise fails the checker
+also emits a JSON summary on stderr before the ordinary diagnostic.
 
 `-cut` disables whichever path is active after the first echo and cancels
 its pending requests. A black hole without an explicit error will take

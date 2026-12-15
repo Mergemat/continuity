@@ -129,10 +129,16 @@ func acceptClients(parent context.Context, l *net.TCPListener, paths [2]exchange
 			if config.Stats {
 				count, retries := client.Counts()
 				// Never emit destinations, addresses, session IDs, raw errors or keys.
+				opened := client.Opened()
+				last := ""
+				if opened[0] || opened[1] {
+					last = [2]string{"h3", "h2"}[client.Active()]
+				}
 				json.NewEncoder(os.Stderr).Encode(map[string]any{
 					"ok": err == nil, "durationMs": time.Since(begin).Milliseconds(),
-					"streaming": client.Streaming(), "requests": count, "retries": retries, "stalls": client.Stalls(),
-					"lastPath": [2]string{"h3", "h2"}[client.Active()],
+					"h3Opened": opened[0], "h2Opened": opened[1], "lastPath": last,
+					"samePathRetries": client.SamePathRetries(), "streaming": client.Streaming(),
+					"requests": count, "retries": retries, "stalls": client.Stalls(),
 				})
 			}
 		})

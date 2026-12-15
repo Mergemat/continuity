@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -106,6 +107,7 @@ func TestResumeFlow(t *testing.T) {
 	srv.EnableHTTP2 = true
 	srv.StartTLS()
 	defer srv.Close()
+	var c *Client
 	tr := srv.Client().Transport
 	var paths [2]Path
 	var gets, posts, first, second atomic.Int32
@@ -121,6 +123,14 @@ func TestResumeFlow(t *testing.T) {
 				switch gets.Add(1) {
 				case 1:
 					first.Store(int32(i))
+					for !c.ready[i^1].Load() {
+						select {
+						case <-ctx.Done():
+							resp.Body.Close()
+							return nil, ctx.Err()
+						case <-time.After(time.Millisecond):
+						}
+					}
 					resp.Body = limitedBody{io.LimitReader(resp.Body, pageSize+4+115), resp.Body}
 				case 2:
 					second.Store(int32(i))
@@ -137,7 +147,7 @@ func TestResumeFlow(t *testing.T) {
 			return resp, nil
 		})}
 	}
-	c := NewClient(paths, 4*time.Second)
+	c = NewClient(paths, 4*time.Second)
 	ep := &memory{src: bytes.NewReader(nil)}
 	if err := c.Run(ctx, ep); err != nil {
 		t.Fatal(err)
@@ -214,3 +224,50 @@ func TestFlowErrors(t *testing.T) {
 		})
 	}
 }
+
+// Drop a real TLS connection while the first frame is in flight. There is
+// no UDP listener. The session and its delivery cursor must outlive TCP.
+func TestSingleTransportReset(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	payload := make([]byte, 2*flowCredit+31)
+	rand.Read(payload)
+	source := &memory{src: bytes.NewReader(payload)}
+	s := NewSession(ctx, source)
+	defer s.Close()
+	var first atomic.Bool
+	var sockets atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.TLS = testState()
+		if r.Method == "GET" && first.CompareAndSwap(false, true) {
+			w.Header().Set(flowHeader, flowVersion)
+			w.WriteHeader(200)
+			w.Write([]byte{0, 0, 0, 5, 'a'})
+			w.(http.Flusher).Flush()
+			// Close the underlying socket, not just one HTTP/2 stream.
+			r.Context().Value(connKey{}).(net.Conn).Close()
+			return
+		}
+		s.ServeHTTP(w, r)
+	}))
+	server.Config.ConnContext = func(ctx context.Context, conn net.Conn) context.Context {
+		sockets.Add(1)
+		return context.WithValue(ctx, connKey{}, conn)
+	}
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	var fallback atomic.Int32
+	dead := roundTrip(func(req *http.Request) (*http.Response, error) { fallback.Add(1); return nil, io.ErrClosedPipe })
+	addr := server.Listener.Addr().String()
+	c := NewClient([2]Path{{Address: addr, Transport: dead}, {Address: addr, Transport: server.Client().Transport}}, 3*time.Second)
+	ep := &memory{src: bytes.NewReader([]byte("test upload"))}
+	if err := c.Run(ctx, ep); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(ep.dst.Bytes(), payload) || source.dst.String() != "test upload" || c.SamePathRetries() == 0 || sockets.Load() < 2 || fallback.Load() != 1 {
+		t.Fatalf("received=%d sockets=%d same path retries=%d fallback attempts=%d", ep.dst.Len(), sockets.Load(), c.SamePathRetries(), fallback.Load())
+	}
+}
+
+type connKey struct{}

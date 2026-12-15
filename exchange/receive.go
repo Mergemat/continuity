@@ -135,7 +135,7 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 		}
 		c.retries.Add(1)
 		firstErr = err
-		path ^= 1
+		path = c.retryPath(path)
 	}
 }
 

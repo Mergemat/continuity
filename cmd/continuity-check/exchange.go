@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"time"
 
 	"continuity.local/continuity/exchange"
@@ -105,7 +107,23 @@ func checkExchange(ctx context.Context, creds *tls.Config, udp, tcp string, opts
 	c.BlocksOnly = opts.blocks
 	labels := [2]string{"h3", "h2"}
 	first := ""
-	return exercise(ctx, n, cut, func(ctx context.Context, ep pipeEnd) error { return c.Run(ctx, ep) }, func() {
+	var standbyAtCut bool
+	stats := func() map[string]any {
+		count, retries := c.Counts()
+		opened := c.Opened()
+		result := map[string]any{
+			"version": 2, "dropped": first, "finalTransport": labels[c.Active()],
+			"h3Opened": opened[0], "h2Opened": opened[1],
+			"samePathRetries": c.SamePathRetries(), "streaming": c.Streaming(),
+			"requests": count, "retries": retries,
+		}
+		if first != "" {
+			result["standbyOpenedAtCut"] = standbyAtCut
+		}
+		return result
+	}
+	err := exercise(ctx, n, cut, func(ctx context.Context, ep pipeEnd) error { return c.Run(ctx, ep) }, func() {
+		standbyAtCut = c.Opened()[c.Active()^1]
 		first = labels[c.Active()]
 		c.DropActive()
 		if first == "h3" {
@@ -113,8 +131,14 @@ func checkExchange(ctx context.Context, creds *tls.Config, udp, tcp string, opts
 		} else {
 			h2.CloseIdleConnections()
 		}
-	}, func() map[string]any {
-		count, retries := c.Counts()
-		return map[string]any{"version": 2, "dropped": first, "finalTransport": labels[c.Active()], "streaming": c.Streaming(), "requests": count, "retries": retries}
-	})
+	}, stats)
+	if err != nil {
+		failure := stats()
+		failure["ok"] = false
+		if !c.Opened()[0] && !c.Opened()[1] {
+			delete(failure, "finalTransport")
+		}
+		json.NewEncoder(os.Stderr).Encode(failure)
+	}
+	return err
 }
