@@ -5,11 +5,11 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,6 +20,8 @@ import (
 )
 
 type udpLink struct {
+	h2     *h2Pipe
+	h2Path *http.Transport
 	repair bool
 	pool   *udpPool
 	path   *udpTransport
@@ -106,15 +108,7 @@ func (p *udpPool) attach(ctx context.Context, path *udpTransport, remote, handle
 	if p != nil && p.repair {
 		req.Header.Set(repairHeader, repairVersion)
 	}
-	if handle != "" {
-		req.Header.Set(sessionHeader, handle)
-	}
-	if openID != "" {
-		req.Header.Set(openHeader, openID)
-	}
-	if epoch != 0 {
-		req.Header.Set(epochHeader, strconv.FormatUint(epoch, 10))
-	}
+	setUDPResume(req.Header, handle, epoch, openID)
 	if err = s.SendRequestHeader(req); err != nil {
 		return nil, err
 	}
@@ -138,7 +132,7 @@ func (p *udpPool) attach(ctx context.Context, path *udpTransport, remote, handle
 		link.repair = true
 	}
 	got := res.Header.Get(sessionHeader)
-	if len(res.Header.Values(sessionHeader)) > 1 || (got != "" && !validHandle(got)) || (epoch != 0 && got != handle) || (handle == "" && got != "") {
+	if (ordered && handle != "" && got == "") || len(res.Header.Values(sessionHeader)) > 1 || (got != "" && !validHandle(got)) || (epoch != 0 && got != handle) || (handle == "" && got != "") {
 		return nil, ErrDenied
 	}
 	if !stop() {
@@ -149,6 +143,7 @@ func (p *udpPool) attach(ctx context.Context, path *udpTransport, remote, handle
 		p.mu.Lock()
 		if p.paths[remote] == path {
 			p.preferred = remote
+			p.preferH2 = false
 		}
 		p.mu.Unlock()
 	}
@@ -159,7 +154,7 @@ func (p *udpPool) attach(ctx context.Context, path *udpTransport, remote, handle
 }
 
 type udpClient struct {
-	ordered, protected            bool
+	ordered, protected, h2Used    bool
 	parity, recovered, extraBytes uint64
 	pool                          *udpPool
 	extra                         ports.Set
@@ -294,15 +289,20 @@ func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled b
 		})
 	} else {
 		c.ordered = true
+		c.h2Used = c.h2Used || l.h2 != nil
 	}
 	pong := make(chan struct{}, 1)
 	ended := make(chan struct{})
 	workers.Go(func() {
 		defer close(ended)
 		var b [maxPacket]byte
+		var reader io.Reader = l.stream
+		if l.h2 != nil {
+			reader = l.h2
+		}
 		for {
 			if l.sender.records != nil {
-				kind, packet, err := readRecord(l.stream, b[:])
+				kind, packet, err := readRecord(reader, b[:])
 				if err != nil {
 					return
 				}
@@ -347,11 +347,21 @@ func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled b
 	}()
 	var tick <-chan time.Time
 	if l.handle != "" {
-		t := time.NewTicker(150 * time.Millisecond)
+		interval := 150 * time.Millisecond
+		if l.h2 != nil {
+			interval = time.Second
+		}
+		t := time.NewTicker(interval)
 		defer t.Stop()
 		tick = t.C
 	}
-	rx := l.conn.ConnectionStats().PacketsReceived
+	activity := func() uint64 {
+		if l.h2 != nil {
+			return c.received.Load()
+		}
+		return uint64(l.conn.ConnectionStats().PacketsReceived)
+	}
+	rx := activity()
 	var timeout <-chan time.Time
 	for {
 		select {
@@ -369,16 +379,26 @@ func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled b
 			}
 			timeout = nil
 		case <-tick:
-			stats := l.conn.ConnectionStats()
+			received := activity()
 			now := c.sent.Load()
-			if timeout == nil && now != sent && stats.PacketsReceived == rx {
-				wait := udpProbeTimeout(l.path)
+			if timeout == nil && now != sent && received == rx {
+				wait := 3 * time.Second
+				if l.h2 == nil {
+					wait = udpProbeTimeout(l.path)
+				}
 				if l.control(recordProbe, wait) != nil {
 					return true
 				}
 				timeout = time.After(wait)
+				sent = now
 			}
-			sent, rx = now, stats.PacketsReceived
+			// On H2 a datagram reply may precede a later lost write
+			// in the very same tick. Keep those writes pending until
+			// probed, including writes made while a probe is in flight.
+			if l.h2 == nil {
+				sent = now
+			}
+			rx = received
 		}
 	}
 }
@@ -454,7 +474,7 @@ func (s *udpStats) log(c *udpClient) {
 		"setupMs": s.setup.Milliseconds(), "initialAlternate": s.initialAlternate, "openRetry": s.openRetry,
 		"durationMs": time.Since(s.started).Milliseconds(), "sent": c.sent.Load(),
 		"received": c.received.Load(), "localDrops": c.dropped.Load(),
-		"udpStream": c.ordered, "udpRepair": c.protected, "parityReceived": c.parity, "recovered": c.recovered, "repairBytesReceived": c.extraBytes,
+		"udpStreamH2": c.h2Used, "udpStream": c.ordered, "udpRepair": c.protected, "parityReceived": c.parity, "recovered": c.recovered, "repairBytesReceived": c.extraBytes,
 		"splitSent": c.split.Load(), "reassembled": c.joined, "unpairedFragments": c.unpaired,
 		"resumes": s.resumes, "stalls": s.stalls, "resumable": s.resumable,
 	})

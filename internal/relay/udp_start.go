@@ -96,6 +96,9 @@ func (p *udpPool) openSession(parent context.Context, c ClientConfig, previous *
 		}
 		handle, epoch = previous.handle, previous.epoch+1
 	}
+	if p.ordered && p.pinned != nil {
+		return p.openRecords(ctx, primary, other, handle, epoch, opening, previous, stats)
+	}
 	path, remote, err := p.choose(ctx, primary, other)
 	// Retain the recovery window for a short outage affecting both IP
 	// families. No CONNECT has been sent if both handshakes timed out.

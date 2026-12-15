@@ -132,13 +132,17 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		stream, valid := requestedDelivery(r.Header)
-		if !valid || stream && (r.ProtoMajor != 3 || len(r.Header.Values("Continuity-UDP")) != 1 || r.Header.Get("Continuity-UDP") != "1") {
+		version := deliveryVersion
+		if r.ProtoMajor == 2 {
+			version = deliveryH2
+		}
+		stream, valid := checkDelivery(r.Header, version)
+		if !valid || stream && (len(r.Header.Values("Continuity-UDP")) != 1 || r.Header.Get("Continuity-UDP") != "1") {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		if stream {
-			w.Header().Set(deliveryHeader, deliveryVersion)
+			w.Header().Set(deliveryHeader, version)
 		}
 		if r.Header.Get("Continuity-Ports") == "1" {
 			w.Header().Set("Continuity-Ports", "1")
@@ -151,6 +155,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Continuity-Packet", "1")
 		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if r.Method == http.MethodPost && r.URL.Path == udpPath {
+		g.serveH2UDP(w, r, device, policy)
 		return
 	}
 	if r.Method == http.MethodConnect {

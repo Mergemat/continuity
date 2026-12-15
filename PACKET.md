@@ -38,7 +38,7 @@ remote address and the uplink name for the test network.
 The alternate address is optional and must reach the same gateway process
 with a matching certificate. The interface is the physical uplink. The
 core accepts TCP to public IPs on 80 and 443 by default. UDP to public IPs on 443
-requires permission at both ends. UDP flows on the same gateway
+requires permission at both ends. Default UDP flows on a given gateway
 address share one HTTP/3 connection within this instance. Each flow keeps
 a separate request stream, destination socket, quota slot and recovery
 state. A connection failure can affect all streams on it. Each resumable
@@ -66,15 +66,19 @@ defaults to off.
 
 With UDP enabled, `"udp_stream": true` selects
 [ordered delivery](GATEWAY.md#ordered-udp-delivery) in both directions.
-This requires a matching HTTP/3 gateway and an authenticated packet
-check, even in standalone mode. A lost record can hold up later
-traffic on that flow. The destination leg is still ordinary UDP.
+The core requires an authenticated packet check even in standalone
+mode. It gives HTTP/3 a 150 ms head start and accepts HTTP/2 when
+that returns a matching grant first. A session can change carriers
+while keeping its destination socket. A lost record can hold up later
+traffic on that flow. HTTP/2 can also delay other flows sharing the TCP
+connection. The destination leg is still ordinary UDP.
 This option defaults to off and cannot be combined with repair.
 
 Multiple TCP sessions share an [upload allowance](EXCHANGE.md#upload-pacing).
 With statistics enabled, `maxUploadQueueMs` separates waiting for
 that allowance from time spent on network requests. UDP summaries
 report `udpRepair` and `udpStream` for the negotiated delivery mode.
+`udpStreamH2` is true if any ordered attachment used HTTP/2.
 
 ## Additional ports
 

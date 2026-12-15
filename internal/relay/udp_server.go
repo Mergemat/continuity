@@ -67,7 +67,7 @@ func (g *Gateway) serveUDP(w http.ResponseWriter, r *http.Request, device identi
 	if ordered {
 		a.sender.records = &recordWriter{stream: s}
 		a.ready.Store(true)
-		keep = u.readRecords(ctx, s, a, policy.Extra.UDP, keep)
+		keep = u.readRecords(ctx, s, a, policy.Extra.UDP, keep, func() { s.CancelRead(0) })
 		return
 	}
 	a.ready.Store(true)

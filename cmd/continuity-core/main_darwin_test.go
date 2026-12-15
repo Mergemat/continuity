@@ -127,7 +127,7 @@ func testPacketProcess(t *testing.T, extended, failover bool) {
 	defer srv.Close()
 	defer pc.Close()
 	serverCtx, stopServer := context.WithCancel(ctx)
-	fault := &interruptDownload{Gateway: gateway, repeat: os.Getenv("CONTINUITY_PACKET_REPEAT") == "1"}
+	fault := &interruptDownload{Gateway: gateway, h2Only: os.Getenv("CONTINUITY_PACKET_H2") == "1", repeat: os.Getenv("CONTINUITY_PACKET_REPEAT") == "1"}
 	serving := make(chan error, 1)
 	go func() { serving <- (link.Bindings{{TCP: srv, UDP: pc}}).Serve(serverCtx, cfg, fault, nil) }()
 	defer func() {
@@ -302,6 +302,9 @@ func testPacketProcess(t *testing.T, extended, failover bool) {
 	if n := fault.streams.Load(); n != wantStreams {
 		t.Fatalf("ordered delivery requested on %d flows, want %d", n, wantStreams)
 	}
+	if ordered && fault.h2Only && fault.h2Count.Load() != wantStreams {
+		t.Fatalf("ordered HTTP/2 used on %d flows, want %d", fault.h2Count.Load(), wantStreams)
+	}
 	if peers != 1 || fault.connects.Load() != int64(len(cases)*2) {
 		t.Fatal("unexpected UDP session count")
 	}
@@ -373,6 +376,8 @@ type interruptDownload struct {
 	connects atomic.Int64
 	repairs  atomic.Int64
 	streams  atomic.Int64
+	h2Only   bool
+	h2Count  atomic.Int64
 	repeat   bool
 	gets     atomic.Int32
 	hangs    atomic.Int32
@@ -380,12 +385,20 @@ type interruptDownload struct {
 }
 
 func (g *interruptDownload) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodConnect {
+	if g.h2Only && r.Method == http.MethodHead && r.URL.Path == "/packet" && r.ProtoMajor == 3 {
+		// UDP handshake succeeds, but this carrier has no packet grant.
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if r.Method == http.MethodConnect || r.Method == http.MethodPost && r.URL.Path == "/udp" {
+		if r.ProtoMajor == 2 {
+			g.h2Count.Add(1)
+		}
 		g.peers.Store(r.RemoteAddr, true)
 		if r.Header.Get("Continuity-UDP-Repair") == "xor6-1" {
 			g.repairs.Add(1)
 		}
-		if r.Header.Get("Continuity-UDP-Delivery") == "stream-1" {
+		if v := r.Header.Get("Continuity-UDP-Delivery"); v == "stream-1" || v == "stream-h2-1" {
 			g.streams.Add(1)
 		}
 		g.connects.Add(1)

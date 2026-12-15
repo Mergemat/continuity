@@ -62,6 +62,14 @@ func TestUDPDeliveryEcho(t *testing.T) {
 	}()
 	pool := newUDPPool(ctx, cfg, "")
 	defer pool.close()
+	pool.ordered = true
+	responses <- http.Header{deliveryHeader: []string{deliveryVersion}}
+	if l, err := pool.open(ctx, cfg, remote.LocalAddr().String(), "new", 0, ""); !errors.Is(err, ErrDenied) || l != nil {
+		if l != nil {
+			l.close(false)
+		}
+		t.Fatal("accepted ordered opening without a resumable handle")
+	}
 	for _, tc := range []struct {
 		name            string
 		ordered, repair bool

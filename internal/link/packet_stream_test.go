@@ -1,10 +1,13 @@
 package link
 
 import (
+	"crypto/tls"
 	"io"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"continuity.local/continuity/exchange"
 )
@@ -53,18 +56,32 @@ func TestCheckStreamPacket(t *testing.T) {
 				}
 				return &http.Response{ProtoMajor: tc.proto, StatusCode: 204, Header: h, Body: http.NoBody}, nil
 			})
-			g, err := p.CheckStreamPacket(t.Context(), true, h3)
+			g, _, err := p.CheckStreamPacket(t.Context(), true, h3)
 			if (err == nil) != tc.success || g.UDP.Has(3478) != tc.success {
 				t.Fatalf("wrong grant, err %v", err)
 			}
 		})
 	}
 	blocked := packetTransport(func(*http.Request) (*http.Response, error) { return nil, io.ErrClosedPipe })
-	if _, err := p.CheckStreamPacket(t.Context(), false, blocked); err == nil || h2Calls.Load() != 0 {
-		t.Fatal("stream probe attempted HTTP/2 fallback")
+	if _, _, err := p.CheckStreamPacket(t.Context(), false, blocked); err == nil {
+		t.Fatal("ordinary HTTP/2 grant accepted as ordered delivery")
 	}
-	if _, err := p.CheckPacket(t.Context(), true, false, blocked); err != nil || h2Calls.Load() != 1 {
+	before := h2Calls.Load()
+	if _, err := p.CheckPacket(t.Context(), true, false, blocked); err != nil || h2Calls.Load() <= before {
 		t.Fatal("ordinary probe lost HTTP/2 fallback", err)
+	}
+	p.paths[0][1].Transport = packetTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get(UDPDeliveryHeader) != UDPDeliveryH2 {
+			t.Error("incorrect stream transport")
+		}
+		h := http.Header{}
+		h.Set("Continuity-Packet", "1")
+		h.Set(UDPDeliveryHeader, UDPDeliveryH2)
+		return &http.Response{ProtoMajor: 2, StatusCode: 204, Header: h, Body: http.NoBody}, nil
+	})
+	_, path, err := p.CheckStreamPacket(t.Context(), false, blocked)
+	if err != nil || !path.H2 || path.Address != "127.0.0.1:444" || p.H2Transport(path.Address) == nil || p.H2Transport("127.0.0.1:443") != nil {
+		t.Fatal("missing pinned fallback", err)
 	}
 }
 
@@ -76,5 +93,45 @@ func TestPacketRejectsUnsolicitedDelivery(t *testing.T) {
 		if parseGrant(r, true, false) != nil || parseGrant(r, false, false) != nil {
 			t.Fatal("accepted unsolicited delivery")
 		}
+	}
+}
+
+func TestRecordCarrierRotation(t *testing.T) {
+	const remote = "127.0.0.1:444"
+	base := &http.Transport{TLSClientConfig: &tls.Config{ServerName: "127.0.0.1", MinVersion: tls.VersionTLS13}, Protocols: http2Only()}
+	p := &Pool{paths: [][2]exchange.Path{{{Address: remote}, {Address: remote, Transport: base}}}}
+	stale := base
+	for round := range 3 {
+		var wg sync.WaitGroup
+		var seen [16]http.RoundTripper
+		for i := range seen {
+			wg.Go(func() {
+				p.RetirePacketH2(remote, stale)
+				seen[i] = p.H2Transport(remote)
+			})
+		}
+		wg.Wait()
+		next, ok := seen[0].(*http.Transport)
+		if !ok || next == base || next == stale || next.TLSClientConfig == base.TLSClientConfig || next.TLSClientConfig.MinVersion != tls.VersionTLS13 || next.TLSClientConfig.ServerName != "127.0.0.1" || next.IdleConnTimeout != 15*time.Second || !next.Protocols.HTTP2() || next.Protocols.HTTP1() {
+			t.Fatalf("round %d: lost pin or wrong protocol", round)
+		}
+		for _, got := range seen {
+			if got != next {
+				t.Fatal("concurrent stalls rotated twice")
+			}
+		}
+		if p.paths[0][1].Transport != base {
+			t.Fatal("interfered with normal HTTP/2 exchanges")
+		}
+		p.RetirePacketH2("127.0.0.1:445", stale)
+		if p.H2Transport("127.0.0.1:445") != nil {
+			t.Fatal("unconfigured address accepted")
+		}
+		stale = next
+	}
+	p.Close()
+	p.RetirePacketH2(remote, stale)
+	if p.H2Transport(remote) != nil {
+		t.Fatal("reopened a closed pool")
 	}
 }

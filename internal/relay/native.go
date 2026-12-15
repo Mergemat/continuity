@@ -71,6 +71,9 @@ func NewNative(ctx context.Context, config NativeConfig) (*Native, error) {
 		n.udp = newUDPPool(ctx, cfg, c.Interface)
 		n.udp.repair = config.UDPRepair
 		n.udp.ordered = config.UDPStream
+		if config.UDPStream {
+			n.udp.pinned = pool
+		}
 	}
 	return n, nil
 }
@@ -204,9 +207,11 @@ func (n *Native) ports() ports.Grant {
 }
 func (n *Native) Check(ctx context.Context) error {
 	var g ports.Grant
+	var path link.PacketPath
 	var err error
-	if n.udp != nil && n.udp.ordered {
-		g, err = n.pool.CheckStreamPacket(ctx, n.extended, n.udp)
+	ordered := n.udp != nil && n.udp.ordered
+	if ordered {
+		g, path, err = n.pool.CheckStreamPacket(ctx, n.extended, n.udp)
 	} else {
 		g, err = n.pool.CheckPacket(ctx, n.config.UDP, n.extended, n.udp)
 	}
@@ -218,6 +223,11 @@ func (n *Native) Check(ctx context.Context) error {
 		if old.TCP.String() != g.TCP.String() || old.UDP.String() != g.UDP.String() {
 			return errors.New("gateway changed port policy during startup")
 		}
+	}
+	if ordered {
+		n.udp.mu.Lock()
+		n.udp.preferred, n.udp.preferH2 = path.Address, path.H2
+		n.udp.mu.Unlock()
 	}
 	return nil
 }

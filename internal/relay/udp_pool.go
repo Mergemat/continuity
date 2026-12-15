@@ -8,15 +8,19 @@ import (
 	"sync"
 	"time"
 
+	"continuity.local/continuity/internal/link"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 )
 
 // A pool belongs exclusively to one Native instance and uplink. Each
 // destination flow gets its own CONNECT stream, reassembly and epoch.
-// Sharing stops at the authenticated QUIC transport.
+// Sharing stops at the authenticated outer transport.
 type udpPool struct {
-	ordered   bool
+	ordered bool
+	pinned  *link.Pool
+
+	preferH2  bool // protected by mu, like preferred
 	repair    bool
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -213,6 +217,13 @@ func (p *udpPool) retire(remote string, path *udpTransport) {
 }
 
 func (l *udpLink) close(stalled bool) {
+	if l.h2 != nil {
+		if stalled && l.pool != nil {
+			l.pool.pinned.RetirePacketH2(l.remote, l.h2Path)
+		}
+		l.h2.Close()
+		return
+	}
 	if l.pool == nil {
 		l.conn.CloseWithError(0, "")
 		return

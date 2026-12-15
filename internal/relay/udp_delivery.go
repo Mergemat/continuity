@@ -9,22 +9,26 @@ import (
 
 	"continuity.local/continuity/internal/link"
 	"continuity.local/continuity/internal/ports"
-	"github.com/quic-go/quic-go/http3"
 )
 
 const (
 	deliveryHeader  = link.UDPDeliveryHeader
 	deliveryVersion = link.UDPDeliveryStream
+	deliveryH2      = link.UDPDeliveryH2
 )
 
 // Datagram repair and ordered delivery use different readers. Require
 // exactly one matching identifier for the latter on every attachment.
 func requestedDelivery(h http.Header) (stream, valid bool) {
+	return checkDelivery(h, deliveryVersion)
+}
+
+func checkDelivery(h http.Header, want string) (stream, valid bool) {
 	values := h.Values(deliveryHeader)
 	if len(values) == 0 {
 		return false, true
 	}
-	if len(values) != 1 || values[0] != deliveryVersion || len(h.Values(repairHeader)) != 0 {
+	if len(values) != 1 || values[0] != want || len(h.Values(repairHeader)) != 0 {
 		return false, false
 	}
 	return true, true
@@ -32,20 +36,22 @@ func requestedDelivery(h http.Header) (stream, valid bool) {
 
 // Only transport failures can retain a resumable socket. A release or a
 // malformed packet ends this association. Never replay a partial record.
-func (u *udpSession) readRecords(ctx context.Context, s *http3.Stream, a *udpAttachment, extra ports.Set, resumable bool) bool {
-	interrupt := context.AfterFunc(ctx, func() { s.CancelRead(0); s.CancelWrite(0) })
+func (u *udpSession) readRecords(ctx context.Context, s io.Reader, a *udpAttachment, extra ports.Set, resumable bool, interruptRead func()) bool {
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() { interruptRead(); close(interrupted) })
 	w := a.sender.records
 	defer func() {
-		interrupt()
+		if stop() {
+			interruptRead()
+		} else {
+			<-interrupted
+		}
 		a.ready.Store(false)
-		s.CancelRead(0)
 		// A reply from a peer can be writing while the request ends.
 		// Retire the writer before the HTTP handler closes the stream.
 		w.closed.Store(true)
-		if !w.mu.TryLock() {
-			s.CancelWrite(0)
-			w.mu.Lock()
-		}
+		// Record writes have a finite deadline on both transports.
+		w.mu.Lock()
 		w.mu.Unlock()
 	}()
 	var buf [maxPacket]byte

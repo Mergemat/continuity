@@ -1,0 +1,122 @@
+package relay
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"net/http"
+	"strconv"
+	"time"
+)
+
+func setUDPResume(h http.Header, handle string, epoch uint64, opening string) {
+	if handle != "" {
+		h.Set(sessionHeader, handle)
+	}
+	if opening != "" {
+		h.Set(openHeader, opening)
+	}
+	if epoch != 0 {
+		h.Set(epochHeader, strconv.FormatUint(epoch, 10))
+	}
+}
+
+// The H2 POST is available only over a transport from this device's
+// pinned, interface-bound pool. The pipe lifetime spans the whole flow.
+func (p *udpPool) attachH2(ctx context.Context, remote, handle string, epoch uint64, opening string) (*udpLink, error) {
+	if !p.ordered || p.repair || p.pinned == nil {
+		return nil, ErrDenied
+	}
+	tr, _ := p.pinned.H2Transport(remote).(*http.Transport)
+	if tr == nil {
+		return nil, ErrDenied
+	}
+	r, err := http.NewRequest(http.MethodPost, "https://"+remote+udpPath, nil)
+	if err != nil {
+		return nil, err
+	}
+	r.Header.Set(deliveryHeader, deliveryH2)
+	r.Header.Set("Content-Type", "application/octet-stream")
+	r.Header.Set("Cache-Control", "no-store")
+	setUDPResume(r.Header, handle, epoch, opening)
+	pipe, res, err := openH2Pipe(ctx, p.ctx, tr, r)
+	if err != nil {
+		if !errors.Is(err, ErrDenied) && !errors.Is(err, context.Canceled) {
+			p.pinned.RetirePacketH2(remote, tr)
+		}
+		return nil, err
+	}
+	ordered, valid := checkDelivery(res.Header, deliveryH2)
+	got := res.Header.Get(sessionHeader)
+	if !ordered || !valid || len(res.Header.Values(sessionHeader)) != 1 || !validHandle(got) ||
+		(epoch != 0 && got != handle) || res.TLS == nil || res.TLS.Version != tls.VersionTLS13 || len(res.TLS.VerifiedChains) == 0 {
+		pipe.Close()
+		return nil, ErrDenied
+	}
+	p.mu.Lock()
+	p.preferred, p.preferH2 = remote, true
+	p.mu.Unlock()
+	return &udpLink{pool: p, remote: remote, handle: got, epoch: epoch, h2: pipe, h2Path: tr, failed: make(chan struct{}, 1), sender: packetSender{records: &recordWriter{stream: pipe}}}, nil
+}
+
+// Only transport failures can try a second carrier. Never race two
+// attachments. Reuse an opening ID for the one permitted initial retry
+// and strictly increase the epoch for every attempt to resume.
+func (p *udpPool) openRecords(ctx context.Context, primary, other, handle string, epoch uint64, opening [2]string, previous *udpLink, stats *udpStats) (*udpLink, error) {
+	p.mu.Lock()
+	useH2 := p.preferH2
+	p.mu.Unlock()
+	if previous != nil {
+		// Move away from a failed carrier, preserving the socket at the
+		// gateway. A single-address profile can recover this way too.
+		useH2 = previous.h2 == nil
+		if previous.h2 != nil && previous.h2Path != p.pinned.H2Transport(previous.remote) {
+			// After a silent H2 outage, race an authenticated check on
+			// the fresh connection against H3. Do not spend the entire
+			// first attempt on an unavailable QUIC handshake. Neither
+			// check allocates a session or advances the epoch.
+			probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+			_, route, err := p.pinned.CheckStreamPacket(probe, false, p)
+			cancel()
+			if err == nil {
+				useH2 = route.H2
+				if other != "" && route.Address == other {
+					primary, other = other, primary
+				}
+			}
+		}
+	}
+	var l *udpLink
+	var err error
+	for i := range 2 {
+		attempt, stop := context.WithTimeout(ctx, 3*time.Second)
+		if useH2 {
+			l, err = p.attachH2(attempt, primary, handle, epoch, opening[i])
+		} else {
+			var path *udpTransport
+			var remote string
+			path, remote, err = p.choose(attempt, primary, other)
+			if err == nil {
+				l, err = p.attach(attempt, path, remote, handle, epoch, opening[i])
+				if err != nil && !errors.Is(err, ErrDenied) && ctx.Err() == nil {
+					p.retire(remote, path)
+				}
+				primary = remote
+			}
+		}
+		stop()
+		if err == nil || errors.Is(err, ErrDenied) || ctx.Err() != nil || i != 0 {
+			return l, err
+		}
+		if previous == nil {
+			if stats != nil {
+				stats.openRetry = true
+				stats.retryCause = udpFailure(err)
+			}
+		} else {
+			epoch++
+		}
+		useH2 = !useH2
+	}
+	return nil, err
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"sync"
 	"time"
 
 	"continuity.local/continuity/internal/ports"
@@ -12,81 +13,178 @@ import (
 const (
 	UDPDeliveryHeader = "Continuity-UDP-Delivery"
 	UDPDeliveryStream = "stream-1"
+	UDPDeliveryH2     = "stream-h2-1"
 )
 
-// CheckPacket asks the pinned gateway to confirm device permissions. A
-// response comes from the same bound pool that will carry application data.
-func (p *Pool) CheckPacket(parent context.Context, udp, extended bool, datagrams http.RoundTripper) (ports.Grant, error) {
-	return p.checkPacket(parent, udp, extended, false, datagrams)
+// PacketPath is a hint from the last authenticated grant. A new
+// association must still negotiate the selected mode for itself.
+type PacketPath struct {
+	Address string
+	H2      bool
 }
 
-// CheckStreamPacket requires explicit support for ordered UDP delivery on
-// an authenticated HTTP/3 path. HTTP/2 cannot carry this association.
-func (p *Pool) CheckStreamPacket(parent context.Context, extended bool, datagrams http.RoundTripper) (ports.Grant, error) {
+// The packet client starts on the same H2 transport as regular exchanges.
+// After a stall, give it its own replacement per configured address.
+type packetConnections struct {
+	mu     sync.Mutex
+	fresh  map[string]*http.Transport
+	closed bool
+}
+
+func (pc *packetConnections) close() {
+	pc.mu.Lock()
+	pc.closed = true
+	old := pc.fresh
+	pc.fresh = nil
+	pc.mu.Unlock()
+	for _, tr := range old {
+		tr.CloseIdleConnections()
+	}
+}
+
+// H2Transport only returns a transport pinned to a configured address.
+func (p *Pool) H2Transport(remote string) http.RoundTripper {
+	pc := &p.packets
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	if pc.closed {
+		return nil
+	}
+	if tr := pc.fresh[remote]; tr != nil {
+		return tr
+	}
+	return p.h2Base(remote)
+}
+
+func (p *Pool) h2Base(remote string) http.RoundTripper {
+	for _, pair := range p.paths {
+		if pair[1].Address == remote {
+			return pair[1].Transport
+		}
+	}
+	return nil
+}
+
+// RetirePacketH2 isolates a silent connection without interrupting
+// active exchanges or sibling associations. Several concurrent probes
+// can time out on the same connection. Only the first rotates the pool.
+func (p *Pool) RetirePacketH2(remote string, failed *http.Transport) {
+	if p == nil || failed == nil {
+		return
+	}
+	original, ok := p.h2Base(remote).(*http.Transport)
+	if !ok {
+		return
+	}
+	pc := &p.packets
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	if pc.closed {
+		return
+	}
+	cur := pc.fresh[remote]
+	if cur == nil {
+		cur = original
+	}
+	if cur != failed {
+		return
+	}
+	tr := original.Clone()
+	tr.IdleConnTimeout = 15 * time.Second
+	if pc.fresh == nil {
+		pc.fresh = make(map[string]*http.Transport)
+	}
+	pc.fresh[remote] = tr
+	if cur != original {
+		cur.CloseIdleConnections()
+	}
+}
+
+// CheckPacket asks the pinned gateway to confirm device permissions.
+func (p *Pool) CheckPacket(parent context.Context, udp, extended bool, datagrams http.RoundTripper) (ports.Grant, error) {
+	g, _, err := p.checkPacket(parent, udp, extended, false, datagrams)
+	return g, err
+}
+
+// CheckStreamPacket requires a matching version on its negotiated
+// transport. A plain UDP grant cannot silently select ordered records.
+func (p *Pool) CheckStreamPacket(parent context.Context, extended bool, datagrams http.RoundTripper) (ports.Grant, PacketPath, error) {
 	return p.checkPacket(parent, true, extended, true, datagrams)
 }
 
-func (p *Pool) checkPacket(parent context.Context, udp, extended, stream bool, datagrams http.RoundTripper) (ports.Grant, error) {
+func (p *Pool) checkPacket(parent context.Context, udp, extended, stream bool, datagrams http.RoundTripper) (ports.Grant, PacketPath, error) {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
-	candidates := 2
-	if stream {
-		candidates = 1
+	type result struct {
+		grant *ports.Grant
+		path  PacketPath
 	}
-	count := candidates * len(p.paths)
-	answers := make(chan *ports.Grant, count)
+	count := 2 * len(p.paths)
+	answers := make(chan result, count)
 	for _, pair := range p.paths {
-		for index, path := range pair[:candidates] {
-			// The HTTP/3 check can share the native UDP transport. HTTP/2
-			// stays independent so a blocked QUIC path cannot delay startup.
+		for i, path := range pair {
 			transport := path.Transport
-			if udp && index == 0 && datagrams != nil {
+			if udp && i == 0 && datagrams != nil {
 				transport = datagrams
-			}
-			if transport == nil {
-				answers <- nil
-				continue
+			} else if stream && i == 1 {
+				transport = p.H2Transport(path.Address)
 			}
 			go func() {
-				req, err := http.NewRequestWithContext(ctx, http.MethodHead, "https://"+path.Address+"/packet", nil)
-				if err != nil {
-					answers <- nil
-					return
-				}
-				if udp {
-					req.Header.Set("Continuity-UDP", "1")
-				}
-				if stream {
-					req.Header.Set(UDPDeliveryHeader, UDPDeliveryStream)
-				}
-				if extended {
-					req.Header.Set("Continuity-Ports", "1")
-				}
-				resp, err := transport.RoundTrip(req)
-				if err != nil {
-					answers <- nil
-					return
-				}
-				resp.Body.Close()
-				if stream {
-					answers <- parseStreamGrant(resp, extended)
-				} else {
-					answers <- parseGrant(resp, udp, extended)
-				}
+				route := PacketPath{path.Address, i == 1}
+				answers <- result{checkRoute(ctx, transport, route, udp, extended, stream), route}
 			}()
 		}
 	}
 	for range count {
 		select {
-		case g := <-answers:
-			if g != nil {
-				return *g, nil
+		case result := <-answers:
+			if result.grant != nil {
+				return *result.grant, result.path, nil
 			}
 		case <-ctx.Done():
-			return ports.Grant{}, ctx.Err()
+			return ports.Grant{}, PacketPath{}, ctx.Err()
 		}
 	}
-	return ports.Grant{}, errors.New("no authenticated gateway granted requested packet access")
+	return ports.Grant{}, PacketPath{}, errors.New("no authenticated gateway granted requested packet access")
+}
+
+func checkRoute(ctx context.Context, transport http.RoundTripper, path PacketPath, udp, extended, stream bool) *ports.Grant {
+	if transport == nil {
+		return nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, "https://"+path.Address+"/packet", nil)
+	if err != nil {
+		return nil
+	}
+	if udp {
+		req.Header.Set("Continuity-UDP", "1")
+	}
+	if extended {
+		req.Header.Set("Continuity-Ports", "1")
+	}
+	if stream {
+		version := UDPDeliveryStream
+		if path.H2 {
+			// Give independently delivered QUIC streams a head start.
+			// Only capability checks race. They allocate no flow slots.
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(150 * time.Millisecond):
+			}
+			version = UDPDeliveryH2
+		}
+		req.Header.Set(UDPDeliveryHeader, version)
+	}
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		return nil
+	}
+	resp.Body.Close()
+	if stream {
+		return parseStreamGrant(resp, extended, path.H2)
+	}
+	return parseGrant(resp, udp, extended)
 }
 
 func parseGrant(r *http.Response, udp, extended bool) *ports.Grant {
@@ -96,9 +194,13 @@ func parseGrant(r *http.Response, udp, extended bool) *ports.Grant {
 	return packetPermissions(r, udp, extended)
 }
 
-func parseStreamGrant(r *http.Response, extended bool) *ports.Grant {
+func parseStreamGrant(r *http.Response, extended, h2 bool) *ports.Grant {
 	v := r.Header.Values(UDPDeliveryHeader)
-	if r.ProtoMajor != 3 || len(v) != 1 || v[0] != UDPDeliveryStream {
+	want, version := 3, UDPDeliveryStream
+	if h2 {
+		want, version = 2, UDPDeliveryH2
+	}
+	if r.ProtoMajor != want || len(v) != 1 || v[0] != version || len(r.Header.Values("Continuity-UDP-Repair")) != 0 {
 		return nil
 	}
 	return packetPermissions(r, true, extended)

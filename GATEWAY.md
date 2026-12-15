@@ -237,9 +237,9 @@ local program could win that race. Closing TCP releases the association.
 * With `"stats": true`, UDP summaries include `established`, `setupMs`,
   `initialAlternate`, `openRetry`, `alternate`, `durationMs`, `sent`,
   `received`, `localDrops`, `resumable`, `resumes` and `stalls`.
-  Setup ends at CONNECT acceptance or failure. For successful sessions
+  Setup ends when the attachment succeeds or fails. For successful sessions
   the two address flags describe the first and last attachments.
-  `openRetry` records a second CONNECT attempt after a transport error.
+  `openRetry` records another opening attempt after a transport error.
   `setupFailure` and `retryCause` are empty on an uneventful start.
   Otherwise they classify a failed setup or the reason for an opening
   retry as `canceled`, `timeout`, `denied` or `transport`. The categories
@@ -265,7 +265,7 @@ attachment it uses the alternate when only that handshake has completed.
 The HTTP/3 permission check and the first UDP flow can use the same
 authenticated transport. The check consumes no session slot.
 
-The first CONNECT response timeout scales with the measured round-trip
+For datagrams, the first CONNECT response timeout scales with the measured round-trip
 time and variation, bounded between 550 ms and three seconds. One
 transport-level retry is allowed within a six-second overall budget.
 It uses the other address when available. A native packet profile with
@@ -399,14 +399,28 @@ These are loopback fault tests. They do not measure Internet performance.
 
 A native packet client can opt in with `"udp_stream": true` and
 `"udp": true`. This feature is incompatible with reply repair.
-The authenticated HTTP/3 packet check requests `Continuity-UDP: 1`
-and `Continuity-UDP-Delivery: stream-1`. Both the check and every
-subsequent CONNECT, including a resume, require an exact delivery
-echo. A missing, repeated or conflicting confirmation is fatal.
-There is no automatic switch to unreliable datagrams.
+The client checks the pinned server using authenticated `HEAD /packet`
+with `Continuity-UDP: 1` and a carrier-specific delivery identifier.
+HTTP/3 gets a 150 ms head start. Permission checks can run in parallel
+without allocating a session. The first matching grant supplies the
+initial transport and address.
 
-Each direction uses one record sequence on the association's
-bidirectional HTTP/3 stream. Record types are single bytes.
+| Outer link | Delivery header value | Attachment |
+|---|---|---|
+| HTTP/3 over QUIC | `stream-1` | Extended CONNECT to `/udp` |
+| HTTP/2 over TCP | `stream-h2-1` | Duplex POST to `/udp` with unknown body length |
+
+The header name is `Continuity-UDP-Delivery`. Both the selected check
+and every attachment require an exact echo. Missing, repeated or
+conflicting confirmations fail. A native ordered opening also requires
+the server's session handle. A transport error allows one serial retry
+on the other carrier. The two attempts share six seconds. An explicit
+attachment rejection ends setup. There is no downgrade to datagrams.
+
+Both carriers use the same device quota, opening IDs, epoch rules,
+destination policy and upstream sockets. This allows recovery on one
+address even when one outer transport stops working. Each direction
+uses one sequence of records. Record types are single bytes.
 
 | Type | Body | Purpose |
 |---|---|---|
@@ -422,13 +436,33 @@ the affected association. Writers serialize records and abandon
 the attachment after a partial write. A resumed attachment can
 reuse upstream sockets but never replays an interrupted packet.
 
-QUIC can recover missing bytes while the stream is alive. A lost
-packet can therefore delay later data and probes for the same flow.
-Other flows have their own streams and share congestion control.
-Loss outside this connection, session expiry and local overload
-can still lose UDP packets. The `udpStream` statistic records actual
-negotiation. The [packet lab](tools/packet-lab/README.md) measures
-the difference between late and missing echo replies.
+While HTTP/2 is active the client samples application activity once
+per second. It sends a probe after a quiet sample if any submitted
+packets remain unprobed. Receiving a reply and then losing a write
+in the same sample still triggers this check. The probe reply deadline
+is three seconds. Idle connections generate no periodic probes.
+A stalled HTTP/2 pool is replaced for new packet attachments only.
+Authenticated checks on fresh HTTP/2 and HTTP/3 can run together for
+up to two seconds within the recovery budget. Existing TCP sessions
+continue independently.
+
+Both transports recover missing stream bytes while the attachment
+survives. Loss can delay later records and probes. HTTP/3 streams
+share congestion control. HTTP/2 also shares TCP ordering across
+flows on the same connection. Loss on the destination leg, session
+expiry and local overload can still lose UDP packets. `udpStream`
+records actual negotiation. `udpStreamH2` means at least one attachment
+used HTTP/2, including sessions that changed carrier. A false value
+on a plain datagram session says nothing about availability of HTTP/2.
+
+The [packet lab](tools/packet-lab/README.md) measures late and missing
+replies. The following loopback tests exercise a carrier change and a
+silent TCP outage without changing network settings.
+
+```sh
+go test -race -run '^Test(NativeUDPCarrier|RecordCarrierRotation)$' ./internal/relay ./internal/link
+CONTINUITY_UDP_BLACKHOLE=1 go test -race -v -run '^TestUDPH2Blackhole$' ./internal/relay
+```
 
 ## TCP operational behavior
 

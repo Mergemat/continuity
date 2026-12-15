@@ -54,6 +54,7 @@ func http2Only() *http.Protocols {
 // Pool is scoped to one device and one pinned server. Each address gets
 // distinct TCP and QUIC pools and a matching TLS IP verification name.
 type Pool struct {
+	packets packetConnections
 	history exchange.PathHistory
 	paths   [][2]exchange.Path
 	close   []func()
@@ -99,6 +100,7 @@ func NewPool(ctx context.Context, cfg *tls.Config, d *net.Dialer, udp, tcp, alte
 }
 
 func (p *Pool) Close() {
+	p.packets.close()
 	for i := len(p.close) - 1; i >= 0; i-- {
 		p.close[i]()
 	}

@@ -77,7 +77,7 @@ func TestStreamPacketPreflight(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer paths.Close()
-	if _, err := paths.CheckStreamPacket(t.Context(), false, p); err != nil {
+	if _, _, err := paths.CheckStreamPacket(t.Context(), false, p); err != nil {
 		t.Fatal(err)
 	}
 	p.mu.Lock()
