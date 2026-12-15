@@ -34,7 +34,7 @@ carry application bytes directly. There is no embedded v1 connection.
    local write. An empty body half-closes that direction. A repeat with
    the same SHA-256 digest receives the same status. A conflicting repeat
    gets 409. The previous eight digests are retained.
-3. The opposite direction uses GET at the same indexes, starting at zero.
+3. Without a negotiated extension the opposite direction uses GET at the same indexes, starting at zero.
    A 200 response carries one nonempty body with an explicit length.
    202 means no data yet after two seconds. 204 signals end of stream.
    The client requests index N only after locally delivering N minus eight.
@@ -55,6 +55,57 @@ carry application bytes directly. There is no embedded v1 connection.
    Server shutdown or loss of the final response can leave completion
    uncertain. Restarting a process discards the replay window. This is
    not a transaction protocol for external side effects.
+
+## Continuous downloads
+
+The client offers `Exchange-Download: cursor-1` on both opening HEADs.
+The first authorized HEAD fixes the mode for that session. The server
+echoes the selected value. A missing response header selects the original
+block mode, including with older peers. Uploads and DELETE are unchanged.
+Use `-blocks` together with `-v2 -mode check` to exercise the original
+download path. The output field `streaming` reports the negotiated mode.
+
+In cursor mode a GET to `/{id}/flow/{offset}` starts at the number of
+bytes already written locally. The server sends an ordered series of
+four-byte big-endian lengths and payloads of 1 to 32768 bytes. A zero
+length is an idle heartbeat after two seconds. The reserved values
+`0xffffffff` and `0xfffffffe` signal a clean half-close and a request
+renewal respectively. The server requests renewal after approximately
+30 seconds to maintain the gateway lease. A response ending without
+either marker is a transport error.
+
+A POST to the same path cumulatively acknowledges the committed prefix.
+The sender accepts out-of-order acknowledgements and rejects offsets
+beyond produced data. A GET also acknowledges its offset and may only
+start within the retained range. No more than 1 MiB of outstanding
+output is buffered per stream, allocated in 32 KiB pages. The producer
+blocks at that limit. The receiver sends a credit update when crossing
+each 256 KiB boundary with up to four updates in flight.
+
+The client advances the cursor only after writing a whole frame to the
+local endpoint. A truncated frame can be discarded and fetched again on
+the second path. A failed local write terminates the stream because a
+partial write cannot be replayed safely. An alternate path must deliver
+progress before another recovery attempt is possible. The idle watchdog
+pauses during local writes. The stream survives transport failure only
+while the original server session remains available.
+
+## Repeatable loopback comparison
+
+Run `python3 tools/latency.py dist/continuity` after building. Pass
+multiple binary paths to use the same random input for each version.
+The test uses disposable credentials and a loopback TCP bridge to
+delay each direction by half the requested RTT. The bridge only passes
+TCP, so each verified result must use HTTP/2. It does not model network
+congestion, traffic filtering, UDP performance or a real Internet link.
+
+Each JSON line contains an operation code. W warms the connection, P
+measures a single-byte exchange, D receives a payload and U uploads it
+for SHA-256 verification. The measured interval runs from opening the
+local socket to receiving EOF. The separate client duration also covers
+session teardown. Use `--size 8388608 --fragment 65536 --gap-ms 0` for
+a large unpaced transfer. The default case uses 4 KiB writes separated
+by a requested 1 ms pause. OS scheduling can increase this pause.
 
 ## What the measurements mean
 

@@ -35,6 +35,8 @@ type part struct {
 // Session serves one authenticated peer and one stream, across any number
 // of dedicated HTTP connections. Require mutual TLS with a pinned peer.
 type Session struct {
+	selected                 chan struct{}
+	flow                     *flowBuffer
 	ctx                      context.Context
 	cancel                   context.CancelFunc
 	ep                       Endpoint
@@ -53,7 +55,7 @@ type Session struct {
 
 func NewSession(parent context.Context, ep Endpoint) *Session {
 	ctx, cancel := context.WithCancel(parent)
-	s := &Session{ctx: ctx, cancel: cancel, ep: ep, changed: make(chan struct{}), in: make(map[uint64]*part), out: make(map[uint64]*part), done: make(chan struct{})}
+	s := &Session{selected: make(chan struct{}), ctx: ctx, cancel: cancel, ep: ep, changed: make(chan struct{}), in: make(map[uint64]*part), out: make(map[uint64]*part), done: make(chan struct{})}
 	s.workers.Go(s.deliver)
 	s.workers.Go(s.produce)
 	s.workers.Go(func() { <-ctx.Done(); ep.Close() })
@@ -130,6 +132,15 @@ func (s *Session) deliver() {
 }
 
 func (s *Session) produce() {
+	select {
+	case <-s.ctx.Done():
+		return
+	case <-s.selected:
+	}
+	if s.flow != nil {
+		s.produceFlow()
+		return
+	}
 	var buf []byte
 	for s.ctx.Err() == nil {
 		s.mu.Lock()
@@ -196,6 +207,10 @@ func (s *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.id == "" && r.Method == "HEAD" && key == "" {
 		s.id = id
 		s.peer = fingerprint
+		if r.Header.Get(flowHeader) == flowVersion {
+			s.flow = new(flowBuffer)
+		}
+		close(s.selected)
 	}
 	match := s.id == id && s.peer == fingerprint
 	complete := s.inEOF && s.outEOF
@@ -207,6 +222,9 @@ func (s *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if key == "" {
 		switch r.Method {
 		case "HEAD":
+			if s.flow != nil {
+				w.Header().Set(flowHeader, flowVersion)
+			}
 			w.WriteHeader(200)
 		case "DELETE":
 			if !complete {
@@ -218,6 +236,14 @@ func (s *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		default:
 			w.WriteHeader(405)
 		}
+		return
+	}
+	if strings.HasPrefix(key, "flow/") {
+		s.serveFlow(w, r, key)
+		return
+	}
+	if s.flow != nil && r.Method == "GET" {
+		w.WriteHeader(409)
 		return
 	}
 	seq, err := strconv.ParseUint(key, 10, 63)

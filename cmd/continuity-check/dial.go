@@ -9,6 +9,7 @@ import (
 )
 
 type dialOptions struct {
+	blocks   bool
 	device   string
 	fallback netip.Addr
 }

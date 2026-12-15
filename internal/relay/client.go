@@ -17,6 +17,7 @@ import (
 )
 
 type ClientConfig struct {
+	BlocksOnly        bool   `json:"blocks_only,omitempty"`
 	Identity          string `json:"identity"`
 	ServerCertificate string `json:"server_certificate"`
 	Remote            string `json:"remote"`
@@ -66,7 +67,7 @@ func connect(ctx context.Context, config ClientConfig, l *net.TCPListener) error
 	defer h2.CloseIdleConnections()
 	defer h3.Close()
 	paths := [2]exchange.Path{{Address: config.Remote, Transport: h3}, {Address: config.Remote, Transport: h2}}
-	return acceptClients(ctx, l, paths, config.Limit, config.SOCKS, config.Stats)
+	return acceptClients(ctx, l, paths, config)
 }
 
 type idleTCP struct{ *net.TCPConn }
@@ -80,12 +81,12 @@ func (c idleTCP) Write(b []byte) (int, error) {
 	return c.TCPConn.Write(b)
 }
 
-func acceptClients(parent context.Context, l *net.TCPListener, paths [2]exchange.Path, limit int, socks, stats bool) error {
+func acceptClients(parent context.Context, l *net.TCPListener, paths [2]exchange.Path, config ClientConfig) error {
 	ctx, cancel := context.WithCancel(parent)
 	var clients sync.WaitGroup
 	stop := context.AfterFunc(ctx, func() { l.Close() })
 	defer func() { cancel(); stop(); clients.Wait() }()
-	slots := make(chan struct{}, limit)
+	slots := make(chan struct{}, config.Limit)
 	for {
 		local, err := l.AcceptTCP()
 		if err != nil {
@@ -107,7 +108,7 @@ func acceptClients(parent context.Context, l *net.TCPListener, paths [2]exchange
 			defer local.Close()
 			var target string
 			var reply func(error) error
-			if socks {
+			if config.SOCKS {
 				name, err := socksRequest(local)
 				if err != nil {
 					return
@@ -121,15 +122,16 @@ func acceptClients(parent context.Context, l *net.TCPListener, paths [2]exchange
 				}
 			}
 			client := exchange.NewClient(paths, 12*time.Second)
+			client.BlocksOnly = config.BlocksOnly
 			client.Stall = 4 * time.Second
 			begin := time.Now()
 			err := client.Connect(ctx, idleTCP{local}, target, reply)
-			if stats {
+			if config.Stats {
 				count, retries := client.Counts()
 				// Never emit destinations, addresses, session IDs, raw errors or keys.
 				json.NewEncoder(os.Stderr).Encode(map[string]any{
 					"ok": err == nil, "durationMs": time.Since(begin).Milliseconds(),
-					"requests": count, "retries": retries, "stalls": client.Stalls(),
+					"streaming": client.Streaming(), "requests": count, "retries": retries, "stalls": client.Stalls(),
 					"lastPath": [2]string{"h3", "h2"}[client.Active()],
 				})
 			}

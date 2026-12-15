@@ -102,6 +102,7 @@ func checkExchange(ctx context.Context, creds *tls.Config, udp, tcp string, opts
 	}
 	defer h3.Close()
 	c := exchange.NewClient([2]exchange.Path{{Address: udp, Transport: h3}, {Address: tcp, Transport: h2}}, timeout)
+	c.BlocksOnly = opts.blocks
 	labels := [2]string{"h3", "h2"}
 	first := ""
 	return exercise(ctx, n, cut, func(ctx context.Context, ep pipeEnd) error { return c.Run(ctx, ep) }, func() {
@@ -114,6 +115,6 @@ func checkExchange(ctx context.Context, creds *tls.Config, udp, tcp string, opts
 		}
 	}, func() map[string]any {
 		count, retries := c.Counts()
-		return map[string]any{"version": 2, "dropped": first, "finalTransport": labels[c.Active()], "requests": count, "retries": retries}
+		return map[string]any{"version": 2, "dropped": first, "finalTransport": labels[c.Active()], "streaming": c.Streaming(), "requests": count, "retries": retries}
 	})
 }

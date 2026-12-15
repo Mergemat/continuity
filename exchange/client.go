@@ -23,6 +23,11 @@ type Path struct {
 }
 
 type Client struct {
+	// BlocksOnly selects the original v2 download mode for comparisons.
+	BlocksOnly bool
+	negotiated [2]atomic.Bool
+	streaming  atomic.Bool
+	received   atomic.Uint64
 	// Stall is an optional first-attempt progress timeout. Set it before
 	// Connect. It only applies when the alternate has already authenticated.
 	Stall    time.Duration
@@ -75,6 +80,9 @@ func (c *Client) request(parent context.Context, i int, method, key string, b []
 	if err != nil {
 		return nil, 0, err
 	}
+	if method == "HEAD" && !c.BlocksOnly {
+		req.Header.Set(flowHeader, flowVersion)
+	}
 	if method == "HEAD" && c.target != "" {
 		req.Header.Set("Exchange-Target", c.target)
 	}
@@ -86,7 +94,7 @@ func (c *Client) request(parent context.Context, i int, method, key string, b []
 	// A slow upload can legitimately take the full deadline. Short writes
 	// and reads can move sooner when a second authenticated path is ready.
 	var stall *time.Timer
-	if fast && c.Stall > 0 && c.Stall < c.timeout && c.ready[i^1].Load() && !c.lost[i^1].Load() && (method == "GET" || method == "PUT" && len(b) <= 8192) {
+	if fast && c.Stall > 0 && c.Stall < c.timeout && c.ready[i^1].Load() && !c.lost[i^1].Load() && (method == "GET" || method == "POST" || method == "PUT" && len(b) <= 8192) {
 		stall = time.AfterFunc(c.Stall, func() { c.stalls.Add(1); cancel() })
 		defer stall.Stop()
 	}
@@ -103,6 +111,7 @@ func (c *Client) request(parent context.Context, i int, method, key string, b []
 		if c.target != "" && res.Header.Get("Exchange-Connected") != "1" {
 			return nil, status, errRejected
 		}
+		c.negotiated[i].Store(res.Header.Get(flowHeader) == flowVersion)
 		c.ready[i].Store(true)
 		return nil, status, nil
 	}
@@ -155,6 +164,7 @@ func (c *Client) open(ctx context.Context) error {
 		r := <-done
 		if r.err == nil {
 			c.active.Store(int32(r.i))
+			c.streaming.Store(!c.BlocksOnly && c.negotiated[r.i].Load())
 			return nil
 		}
 		failures = errors.Join(failures, r.err)
@@ -328,8 +338,13 @@ func (c *Client) Connect(parent context.Context, ep Endpoint, target string, rea
 		return err
 	}
 	done := make(chan error, 2)
+	streaming := c.Streaming()
 	go func() { done <- c.upload(ctx, ep, cancel) }()
-	go func() { done <- c.download(ctx, ep) }()
+	if streaming {
+		go func() { done <- c.downloadFlow(ctx, ep) }()
+	} else {
+		go func() { done <- c.download(ctx, ep) }()
+	}
 	var failure error
 	for range 2 {
 		if err := <-done; err != nil && failure == nil {

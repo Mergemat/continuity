@@ -1,13 +1,14 @@
 # Continuity
 
 Continuity experiments with keeping an interactive byte stream alive when
-a connection fails. [Exchange v2](EXCHANGE.md) uses independently retryable
-HTTP requests across HTTP/3 and HTTP/2. The older v1 protocol uses paired
-TLS connections and a replay window.
+a connection fails. [Exchange v2](EXCHANGE.md) combines retryable uploads
+with resumable downloads over HTTP/3 and HTTP/2. The older v1 protocol uses
+paired TLS connections and a replay window.
 
 The library has no dependency on a particular VPN client, server operator,
-account or network. The HTTP/3 adapter uses quic-go. The [continuity gateway and client](GATEWAY.md) carry concurrent TCP
-sessions for individually authorized devices. The separate
+account or network. The HTTP/3 adapter uses quic-go. The
+[gateway and client](GATEWAY.md) carry concurrent TCP sessions for
+individually authorized devices. The separate
 `continuity-check` command provides a single-use echo server for measurements.
 Neither program installs a service or changes system routes.
 
@@ -67,6 +68,12 @@ share a port number in v2. Use the same mapping at both ends. Repeat
 without `-cut` for an uninterrupted trial. The v2 client accepts
 `-interface` on macOS and requires a request timeout above two seconds.
 The flags `-h2`, `-pad` and `-fallback-ip` apply only to v1.
+
+Compatible peers use a continuous response by default. The output field
+`streaming` confirms negotiation. Repeat with `-blocks` on the checking
+side to compare with the original v2 block mode. The
+[latency harness](EXCHANGE.md#repeatable-loopback-comparison) runs the
+gateway and client over a delayed loopback TCP connection.
 
 See [the wire protocol, retry rules and limitations](EXCHANGE.md) for
 implementation details. The remaining transport examples refer to v1.

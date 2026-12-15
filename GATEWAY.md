@@ -112,13 +112,20 @@ Per-device and local connection limits default to 12 and accept 1 to 64.
 The server allows up to 128 active streams in total. Unattended sessions
 expire after 90 seconds without requests, checked every ten seconds.
 Local connections have a four-minute inactivity deadline. The gateway
-uses a 12-second request deadline. If both paths have authenticated,
+uses a 12-second request deadline for discrete requests and a progress
+deadline for continuous downloads. If both paths have authenticated,
 reads and small writes that stop progressing for four seconds can retry
 early. The alternate attempt gets the regular deadline.
 
+A compatible client and server automatically negotiate continuous
+downloads with byte-level resume. Use `"blocks_only": true` in the client
+JSON to force legacy downloads during a comparison. See
+[the download specification](EXCHANGE.md#continuous-downloads).
+
 With `"stats": true`, the client writes one JSON summary per attempted
 Exchange session to standard error. It records elapsed time including
-shutdown, final transport, request, retry and stall counts, and success.
+shutdown, final transport, negotiated download mode, request count,
+retries, detected stalls and success.
 It omits names, destinations, session IDs, payloads and keys. Outside
 these summaries the OS and server TLS stack can still report errors
 that include addresses. Keep diagnostic files private.

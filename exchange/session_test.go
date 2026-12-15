@@ -84,6 +84,7 @@ func TestExchange(t *testing.T) {
 			rand.Read(b)
 			ep := &memory{src: bytes.NewReader(b)}
 			client := NewClient(paths, 3*time.Second)
+			client.BlocksOnly = true
 			err := client.Run(ctx, ep)
 			if scenario == "both failed" {
 				if err == nil {

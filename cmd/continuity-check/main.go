@@ -33,6 +33,7 @@ func run() error {
 	fallback := flag.String("fallback-ip", "", "check only, retry TCP on this IP of the other family")
 	device := flag.String("interface", "", "check only, bind test sockets to this macOS interface")
 	ips := flag.String("ips", "127.0.0.1,::1", "comma-separated server IPs for keygen")
+	blocks := flag.Bool("blocks", false, "v2 check only, force original block downloads")
 	v2 := flag.Bool("v2", false, "race HTTP/3 and HTTP/2 with independently retryable parts")
 	h2 := flag.Bool("h2", false, "use HTTP/2 on both paths")
 	pad := flag.Bool("pad", false, "pad interactive messages (enable on both ends)")
@@ -63,7 +64,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	opts := dialOptions{device: *device}
+	if *blocks && (!*v2 || serve) {
+		return errors.New("-blocks requires -v2 -mode check")
+	}
+	opts := dialOptions{device: *device, blocks: *blocks}
 	if serve && (*device != "" || *fallback != "") {
 		return errors.New("dial options apply to check mode only")
 	}
