@@ -6,7 +6,7 @@ import (
 	"net"
 	"time"
 
-	"continuity.local/continuity/exchange"
+	"github.com/Mergemat/continuity/exchange"
 )
 
 // This local-only ALPN changes the CONNECT acknowledgement for TCP/443:

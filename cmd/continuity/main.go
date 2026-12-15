@@ -12,11 +12,15 @@ import (
 	"os/signal"
 	"syscall"
 
-	"continuity.local/continuity/internal/identity"
-	"continuity.local/continuity/internal/relay"
+	"github.com/Mergemat/continuity/internal/buildinfo"
+	"github.com/Mergemat/continuity/internal/identity"
+	"github.com/Mergemat/continuity/internal/relay"
 )
 
 func main() {
+	if buildinfo.PrintVersion("continuity", os.Args[1:]) {
+		return
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, os.Args[1:]); err != nil {
@@ -43,19 +47,20 @@ func load(file string, dst any) error {
 }
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: continuity keygen -id PREFIX [-ips IP,IP] | serve SERVER.json | connect CLIENT.json | local-link CLIENT.json")
+		return errors.New("usage: continuity keygen -id PREFIX [-ips IP,IP] [-days N] | serve SERVER.json | connect CLIENT.json | local-link CLIENT.json")
 	}
 	if args[0] == "keygen" {
 		flags := flag.NewFlagSet("keygen", flag.ContinueOnError)
 		id := flags.String("id", "", "identity file prefix")
 		ips := flags.String("ips", "127.0.0.1,::1", "server IPs for certificate verification")
+		days := flags.Int("days", identity.DefaultDays, "certificate lifetime in days (1-365)")
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
 		}
 		if *id == "" || flags.NArg() != 0 {
 			return errors.New("expected -id PREFIX")
 		}
-		return identity.Generate(*id, *ips)
+		return identity.GenerateForDays(*id, *ips, *days)
 	}
 	if len(args) != 2 {
 		return errors.New("provide one JSON config file")

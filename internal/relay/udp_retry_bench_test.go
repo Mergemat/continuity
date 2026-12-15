@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"continuity.local/continuity/internal/ports"
+	"github.com/Mergemat/continuity/internal/ports"
 )
 
 var retryBenchSizes = [...]int{64, 512, 960, 1350, maxPacket}

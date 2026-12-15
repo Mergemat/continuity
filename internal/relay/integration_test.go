@@ -19,8 +19,8 @@ import (
 	"testing"
 	"time"
 
-	"continuity.local/continuity/internal/identity"
-	"continuity.local/continuity/internal/link"
+	"github.com/Mergemat/continuity/internal/identity"
+	"github.com/Mergemat/continuity/internal/link"
 )
 
 func listener(t *testing.T) *net.TCPListener {

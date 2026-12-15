@@ -8,7 +8,7 @@ import (
 	"runtime"
 	"time"
 
-	"continuity.local/continuity/internal/packet"
+	"github.com/Mergemat/continuity/internal/packet"
 	"golang.org/x/sys/unix"
 )
 

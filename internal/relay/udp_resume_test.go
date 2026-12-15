@@ -2,13 +2,14 @@ package relay
 
 import (
 	"bytes"
-	"continuity.local/continuity/internal/identity"
 	"errors"
+	"github.com/Mergemat/continuity/internal/identity"
 	"net"
 	"net/http"
 	"net/netip"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +18,8 @@ import (
 // Drop packets in both directions without returning socket errors.
 type udpSwitch struct {
 	net.PacketConn
+	writeMu     sync.Mutex
+	sentBytes   uint64 // bytes admitted before a synchronized mute, including delayed writes
 	mute        atomic.Bool
 	dropReplies atomic.Bool
 	writes      atomic.Int64
@@ -32,9 +35,13 @@ func (s *udpSwitch) ReadFrom(p []byte) (int, net.Addr, error) {
 	}
 }
 func (s *udpSwitch) WriteTo(p []byte, dst net.Addr) (int, error) {
+	s.writeMu.Lock()
 	if s.mute.Load() || s.dropReplies.Load() {
+		s.writeMu.Unlock()
 		return len(p), nil
 	}
+	s.sentBytes += uint64(len(p))
+	s.writeMu.Unlock()
 	s.writes.Add(1)
 	if d := time.Duration(s.delay.Load()); d > 0 {
 		data := bytes.Clone(p)

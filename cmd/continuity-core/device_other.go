@@ -3,8 +3,8 @@
 package main
 
 import (
-	"continuity.local/continuity/internal/packet"
 	"errors"
+	"github.com/Mergemat/continuity/internal/packet"
 )
 
 func inherited() (packet.Device, error) { return nil, errors.New("inherited utun requires macOS") }

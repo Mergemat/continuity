@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
-	"continuity.local/continuity/exchange"
-	"continuity.local/continuity/internal/identity"
+	"github.com/Mergemat/continuity/exchange"
+	"github.com/Mergemat/continuity/internal/identity"
 )
 
 // The packet-lab fixture returns the challenge, the upload digest and the

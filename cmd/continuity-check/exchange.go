@@ -9,8 +9,8 @@ import (
 	"os"
 	"time"
 
-	"continuity.local/continuity/exchange"
-	"continuity.local/continuity/internal/link"
+	"github.com/Mergemat/continuity/exchange"
+	"github.com/Mergemat/continuity/internal/link"
 )
 
 func serveExchange(ctx context.Context, creds *tls.Config, udp, tcp, alternate string) error {

@@ -8,8 +8,8 @@ import (
 	"net/netip"
 	"time"
 
-	"continuity.local/continuity/internal/identity"
-	"continuity.local/continuity/internal/ports"
+	"github.com/Mergemat/continuity/internal/identity"
+	"github.com/Mergemat/continuity/internal/ports"
 	"github.com/quic-go/quic-go/http3"
 )
 

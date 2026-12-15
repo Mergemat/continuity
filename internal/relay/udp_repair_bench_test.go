@@ -7,7 +7,7 @@ import (
 	"net/netip"
 	"testing"
 
-	"continuity.local/continuity/internal/ports"
+	"github.com/Mergemat/continuity/internal/ports"
 )
 
 // Reuse frame storage so transport allocations don't mask relay allocations.

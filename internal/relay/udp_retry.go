@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"continuity.local/continuity/internal/ports"
+	"github.com/Mergemat/continuity/internal/ports"
 )
 
 // Each direction delivers independent datagrams immediately. A small

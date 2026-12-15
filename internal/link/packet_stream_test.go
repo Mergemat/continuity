@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"continuity.local/continuity/exchange"
+	"github.com/Mergemat/continuity/exchange"
 )
 
 type packetTransport func(*http.Request) (*http.Response, error)

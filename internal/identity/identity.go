@@ -30,6 +30,16 @@ func LiteralIP(text string) (netip.Addr, error) {
 // The two endpoints generate different identities. Each peer receives
 // only the other endpoint's public certificate through a trusted channel.
 func Generate(id, ips string) error {
+	return GenerateForDays(id, ips, DefaultDays)
+}
+
+const DefaultDays = 7
+
+// GenerateForDays creates a fresh pinned identity with an explicit lifetime.
+func GenerateForDays(id, ips string, days int) error {
+	if days < 1 || days > 365 {
+		return errors.New("certificate validity must be between 1 and 365 days")
+	}
 	var addresses []net.IP
 	for _, text := range strings.Split(ips, ",") {
 		ip, err := LiteralIP(strings.TrimSpace(text))
@@ -47,7 +57,7 @@ func Generate(id, ips string) error {
 		return err
 	}
 	cert := &x509.Certificate{SerialNumber: serial, IPAddresses: addresses,
-		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(7 * 24 * time.Hour),
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Duration(days) * 24 * time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}}
 	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, key)
 	if err != nil {

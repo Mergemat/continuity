@@ -15,7 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"continuity.local/continuity/internal/labtrace"
+	"github.com/Mergemat/continuity/internal/labtrace"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"

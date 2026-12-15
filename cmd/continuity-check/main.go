@@ -18,11 +18,15 @@ import (
 	"os"
 	"time"
 
-	"continuity.local/continuity"
-	"continuity.local/continuity/internal/identity"
+	"github.com/Mergemat/continuity"
+	"github.com/Mergemat/continuity/internal/buildinfo"
+	"github.com/Mergemat/continuity/internal/identity"
 )
 
 func main() {
+	if buildinfo.PrintVersion("continuity-check", os.Args[1:]) {
+		return
+	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

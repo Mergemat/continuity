@@ -2,11 +2,11 @@ package relay
 
 import (
 	"context"
-	"continuity.local/continuity/exchange"
-	"continuity.local/continuity/internal/identity"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"github.com/Mergemat/continuity/exchange"
+	"github.com/Mergemat/continuity/internal/identity"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"

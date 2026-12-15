@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"continuity.local/continuity/internal/relay"
+	"github.com/Mergemat/continuity/internal/relay"
 )
 
 // Only the disposable fixture may inject this fault. Keep the gateway's

@@ -12,9 +12,9 @@ import (
 	"sync"
 	"time"
 
-	"continuity.local/continuity/exchange"
-	"continuity.local/continuity/internal/identity"
-	"continuity.local/continuity/internal/ports"
+	"github.com/Mergemat/continuity/exchange"
+	"github.com/Mergemat/continuity/internal/identity"
+	"github.com/Mergemat/continuity/internal/ports"
 )
 
 type Dial func(context.Context, string) (exchange.Endpoint, error)

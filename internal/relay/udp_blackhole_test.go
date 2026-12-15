@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"continuity.local/continuity/internal/link"
+	"github.com/Mergemat/continuity/internal/link"
 )
 
 // Drop writes after the handshake, without EOF, reset, or backpressure.

@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"continuity.local/continuity/internal/link"
+	"github.com/Mergemat/continuity/internal/link"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 )

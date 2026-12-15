@@ -11,7 +11,7 @@ import (
 	"net/netip"
 	"time"
 
-	"continuity.local/continuity/exchange"
+	"github.com/Mergemat/continuity/exchange"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 )

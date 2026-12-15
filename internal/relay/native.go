@@ -12,9 +12,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"continuity.local/continuity/internal/identity"
-	"continuity.local/continuity/internal/link"
-	"continuity.local/continuity/internal/ports"
+	"github.com/Mergemat/continuity/internal/identity"
+	"github.com/Mergemat/continuity/internal/link"
+	"github.com/Mergemat/continuity/internal/ports"
 )
 
 // Native consumes connections created by the packet stack. There is no

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"continuity.local/continuity/internal/identity"
+	"github.com/Mergemat/continuity/internal/identity"
 )
 
 // Holding the transport itself must not let a succession of resumes

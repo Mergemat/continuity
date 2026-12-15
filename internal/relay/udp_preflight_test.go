@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"continuity.local/continuity/internal/link"
+	"github.com/Mergemat/continuity/internal/link"
 )
 
 // Force the packet grant over HTTP/3, then prove that the first CONNECT

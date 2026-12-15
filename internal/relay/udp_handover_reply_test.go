@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"continuity.local/continuity/internal/identity"
+	"github.com/Mergemat/continuity/internal/identity"
 )
 
 // A send already waiting in QUIC's connection-wide datagram queue can

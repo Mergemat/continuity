@@ -12,8 +12,8 @@ import (
 	"net/netip"
 	"slices"
 
-	"continuity.local/continuity/internal/identity"
-	"continuity.local/continuity/internal/link"
+	"github.com/Mergemat/continuity/internal/identity"
+	"github.com/Mergemat/continuity/internal/link"
 	"github.com/quic-go/quic-go"
 )
 

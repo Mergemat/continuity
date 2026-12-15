@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"time"
 
-	"continuity.local/continuity/internal/identity"
+	"github.com/Mergemat/continuity/internal/identity"
 )
 
 // Each association has its own HTTP/2 request body and response. A record

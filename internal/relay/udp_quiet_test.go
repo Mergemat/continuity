@@ -101,7 +101,20 @@ func testUDPQuietRecovery(t *testing.T, saturate bool) {
 		case <-time.After(time.Second):
 			t.Fatal("missing initial reply")
 		}
+		// An ACK already in flight can arrive after mute and legitimately
+		// clear the final write. Drain the admitted bytes before submitting
+		// it. One UDP datagram can contain several QUIC packets.
+		l.v4.writeMu.Lock()
 		l.v4.mute.Store(true)
+		sent := l.v4.sentBytes
+		l.v4.writeMu.Unlock()
+		deadline := time.Now().Add(time.Second)
+		for initial.conn.ConnectionStats().BytesReceived < sent {
+			if time.Now().After(deadline) {
+				t.Fatalf("gateway traffic still in flight: received %d of %d bytes", initial.conn.ConnectionStats().BytesReceived, sent)
+			}
+			time.Sleep(time.Millisecond)
+		}
 	}
 	start := time.Now()
 	writersDone := make(chan struct{})

@@ -13,7 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"continuity.local/continuity/internal/ports"
+	"github.com/Mergemat/continuity/internal/ports"
 )
 
 func retryLossPackets() [][]byte {

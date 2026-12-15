@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"continuity.local/continuity/exchange"
-	"continuity.local/continuity/internal/ports"
+	"github.com/Mergemat/continuity/exchange"
+	"github.com/Mergemat/continuity/internal/ports"
 )
 
 // Device grants a single named TCP service or public egress with optional extra ports.

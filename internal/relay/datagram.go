@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"continuity.local/continuity/internal/ports"
+	"github.com/Mergemat/continuity/internal/ports"
 	"github.com/quic-go/quic-go"
 )
 

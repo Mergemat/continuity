@@ -18,8 +18,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	"continuity.local/continuity/internal/labtrace"
-	"continuity.local/continuity/internal/relay"
+	"github.com/Mergemat/continuity/internal/labtrace"
+	"github.com/Mergemat/continuity/internal/relay"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"

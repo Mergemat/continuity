@@ -3,7 +3,7 @@ package main
 import (
 	"sync"
 
-	"continuity.local/continuity/internal/labtrace"
+	"github.com/Mergemat/continuity/internal/labtrace"
 )
 
 // A single-device lab lives at most 15 minutes. Bound storage even if

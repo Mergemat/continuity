@@ -11,7 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"continuity.local/continuity/internal/ports"
+	"github.com/Mergemat/continuity/internal/ports"
 )
 
 // Drive the real worker and packet codec. Drain each direction explicitly

@@ -1,4 +1,4 @@
-module continuity.local/continuity
+module github.com/Mergemat/continuity
 
 go 1.27.5
 

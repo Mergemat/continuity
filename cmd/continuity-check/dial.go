@@ -7,7 +7,7 @@ import (
 	"net/netip"
 	"time"
 
-	"continuity.local/continuity/internal/link"
+	"github.com/Mergemat/continuity/internal/link"
 )
 
 type dialOptions struct {

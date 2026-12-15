@@ -7,8 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"continuity.local/continuity/exchange"
-	"continuity.local/continuity/internal/ports"
+	"github.com/Mergemat/continuity/exchange"
+	"github.com/Mergemat/continuity/internal/ports"
 )
 
 func TestCheckRetryPacket(t *testing.T) {

@@ -14,11 +14,15 @@ import (
 	"os/signal"
 	"syscall"
 
-	"continuity.local/continuity/internal/packet"
-	"continuity.local/continuity/internal/relay"
+	"github.com/Mergemat/continuity/internal/buildinfo"
+	"github.com/Mergemat/continuity/internal/packet"
+	"github.com/Mergemat/continuity/internal/relay"
 )
 
 func main() {
+	if buildinfo.PrintVersion("continuity-core", os.Args[1:]) {
+		return
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, os.Args[1:]); err != nil {

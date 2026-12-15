@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"continuity.local/continuity/internal/identity"
-	"continuity.local/continuity/internal/link"
-	"continuity.local/continuity/internal/relay"
+	"github.com/Mergemat/continuity/internal/identity"
+	"github.com/Mergemat/continuity/internal/link"
+	"github.com/Mergemat/continuity/internal/relay"
 	"github.com/quic-go/quic-go/http3"
 )
 

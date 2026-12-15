@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"time"
 
-	"continuity.local/continuity/internal/link"
-	"continuity.local/continuity/internal/ports"
+	"github.com/Mergemat/continuity/internal/link"
+	"github.com/Mergemat/continuity/internal/ports"
 )
 
 const (

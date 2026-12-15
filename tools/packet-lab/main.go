@@ -19,12 +19,12 @@ import (
 	"syscall"
 	"time"
 
-	"continuity.local/continuity/exchange"
-	"continuity.local/continuity/internal/identity"
-	"continuity.local/continuity/internal/labtrace"
-	"continuity.local/continuity/internal/link"
-	"continuity.local/continuity/internal/ports"
-	"continuity.local/continuity/internal/relay"
+	"github.com/Mergemat/continuity/exchange"
+	"github.com/Mergemat/continuity/internal/identity"
+	"github.com/Mergemat/continuity/internal/labtrace"
+	"github.com/Mergemat/continuity/internal/link"
+	"github.com/Mergemat/continuity/internal/ports"
+	"github.com/Mergemat/continuity/internal/relay"
 )
 
 func main() {

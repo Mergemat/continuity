@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"continuity.local/continuity/internal/link"
+	"github.com/Mergemat/continuity/internal/link"
 )
 
 // Start both real HTTP stacks on loopback and exercise a transport loss.

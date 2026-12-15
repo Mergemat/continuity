@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"continuity.local/continuity/internal/labtrace"
+	"github.com/Mergemat/continuity/internal/labtrace"
 )
 
 func TestTimedUDPEcho(t *testing.T) {

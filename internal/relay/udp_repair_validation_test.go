@@ -6,7 +6,7 @@ import (
 	"net/netip"
 	"testing"
 
-	"continuity.local/continuity/internal/ports"
+	"github.com/Mergemat/continuity/internal/ports"
 )
 
 func TestUDPRepairMalformedOriginal(t *testing.T) {

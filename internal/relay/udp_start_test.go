@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"continuity.local/continuity/internal/identity"
+	"github.com/Mergemat/continuity/internal/identity"
 )
 
 func startLab(t *testing.T, primary string, limit int) (*udpLab, *udpPool, *tls.Config, *net.UDPConn) {

@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"continuity.local/continuity/exchange"
-	"continuity.local/continuity/internal/identity"
+	"github.com/Mergemat/continuity/exchange"
+	"github.com/Mergemat/continuity/internal/identity"
 )
 
 // Only the experiment disables a transport. Never modify the shared

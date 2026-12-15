@@ -6,8 +6,8 @@ import (
 	"sync"
 	"time"
 
-	"continuity.local/continuity/internal/link"
-	"continuity.local/continuity/internal/ports"
+	"github.com/Mergemat/continuity/internal/link"
+	"github.com/Mergemat/continuity/internal/ports"
 )
 
 // This extension is limited to replies on one negotiated CONNECT

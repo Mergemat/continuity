@@ -1,7 +1,7 @@
 package main
 
 import (
-	"continuity.local/continuity/internal/relay"
+	"github.com/Mergemat/continuity/internal/relay"
 	"os"
 	"path/filepath"
 	"testing"

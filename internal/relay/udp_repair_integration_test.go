@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"continuity.local/continuity/internal/identity"
+	"github.com/Mergemat/continuity/internal/identity"
 )
 
 func TestUDPRepairNegotiation(t *testing.T) {
