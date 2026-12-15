@@ -128,6 +128,10 @@ func newUDPLab(t *testing.T, upstream *net.UDPAddr, options ...func(*ClientConfi
 
 func setupUDP(t *testing.T, upstream *net.UDPAddr, primary string, options ...func(*ClientConfig)) *udpLab {
 	t.Helper()
+	return setupUDPLimit(t, upstream, primary, 1, options...)
+}
+func setupUDPLimit(t *testing.T, upstream *net.UDPAddr, primary string, limit int, options ...func(*ClientConfig)) *udpLab {
+	t.Helper()
 	dir := t.TempDir()
 	server, device, other := filepath.Join(dir, "server"), filepath.Join(dir, "device"), filepath.Join(dir, "other")
 	for _, id := range []string{server, device, other, filepath.Join(dir, "unknown"), filepath.Join(dir, "allowed")} {
@@ -140,7 +144,7 @@ func setupUDP(t *testing.T, upstream *net.UDPAddr, primary string, options ...fu
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
-	p, _ := (Device{Web: true, UDP: true, Limit: 1}).policy()
+	p, _ := (Device{Web: true, UDP: true, Limit: limit}).policy()
 	disabled, _ := (Device{Web: true}).policy()
 	l := &udpLab{}
 	// All egress is redirected to the test socket. Never contact the example IP.

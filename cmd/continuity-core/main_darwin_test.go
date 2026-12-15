@@ -23,6 +23,7 @@ import (
 	"continuity.local/continuity/internal/identity"
 	"continuity.local/continuity/internal/link"
 	"continuity.local/continuity/internal/packet"
+	"continuity.local/continuity/internal/ports"
 	"continuity.local/continuity/internal/relay"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -48,7 +49,10 @@ func TestCoreChild(t *testing.T) {
 
 // Two distinct IP stacks communicate over real datagram descriptors.
 // Only the two loopback echo fixtures ever receive a network dial.
-func TestPacketProcess(t *testing.T) {
+func TestPacketProcess(t *testing.T)         { testPacketProcess(t, false) }
+func TestExtendedPacketProcess(t *testing.T) { testPacketProcess(t, true) }
+
+func testPacketProcess(t *testing.T, extended bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	tmp := t.TempDir()
@@ -92,8 +96,18 @@ func TestPacketProcess(t *testing.T) {
 		}
 	}()
 	allowed := map[string]bool{"1.1.1.1:443": true, "[2606:4700:4700::1111]:443": true}
+	var grant ports.Grant
+	if extended {
+		grant, err = ports.Parse("22,8443", "3478-3481")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, target := range []string{"1.1.1.1:22", "[2606:4700:4700::1111]:8443", "1.1.1.1:3478", "[2606:4700:4700::1111]:3481"} {
+			allowed[target] = true
+		}
+	}
 	var dials atomic.Int64
-	policy := relay.Policy{Web: true, Limit: 12, Dial: func(ctx context.Context, dst string) (exchange.Endpoint, error) {
+	policy := relay.Policy{Extra: grant, Web: true, Limit: 12, Dial: func(ctx context.Context, dst string) (exchange.Endpoint, error) {
 		if !allowed[dst] {
 			return nil, relay.ErrDenied
 		}
@@ -120,7 +134,7 @@ func TestPacketProcess(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	raw, _ := json.Marshal(relay.ClientConfig{Interface: "lo0", Identity: client, ServerCertificate: server + ".pem", Remote: srv.Addr().String(), UDP: true, QueueStart: true, Stats: true})
+	raw, _ := json.Marshal(relay.NativeConfig{Extended: extended, ClientConfig: relay.ClientConfig{Interface: "lo0", Identity: client, ServerCertificate: server + ".pem", Remote: srv.Addr().String(), UDP: true, QueueStart: true, Stats: true}})
 	file := filepath.Join(tmp, "core.json")
 	if err = os.WriteFile(file, raw, 0600); err != nil {
 		t.Fatal(err)
@@ -161,12 +175,21 @@ func TestPacketProcess(t *testing.T) {
 		}
 	}()
 	apps := appStack(t, ctx, wire)
-	for i, host := range []string{"1.1.1.1", "2606:4700:4700::1111"} {
+	type testCase struct {
+		host     string
+		tcp, udp uint16
+	}
+	cases := []testCase{{"1.1.1.1", 443, 443}, {"2606:4700:4700::1111", 443, 443}}
+	if extended {
+		cases = append(cases, testCase{"1.1.1.1", 22, 3478}, testCase{"2606:4700:4700::1111", 8443, 3481})
+	}
+	for run, tc := range cases {
+		i := run % 2
 		proto := ipv4.ProtocolNumber
 		if i == 1 {
 			proto = ipv6.ProtocolNumber
 		}
-		dst := tcpip.FullAddress{Addr: netip.MustParseAddr(host), Port: 443, NIC: 1}
+		dst := tcpip.FullAddress{Addr: netip.MustParseAddr(tc.host), Port: tc.tcp, NIC: 1}
 		c, err := gonet.DialContextTCP(ctx, apps, dst, proto)
 		if err != nil {
 			t.Fatal(err)
@@ -189,10 +212,11 @@ func TestPacketProcess(t *testing.T) {
 			t.Logf("app rx %d tx %d errors %d", s.ValidSegmentsReceived.Value(), s.SegmentsSent.Value(), s.SegmentSendErrors.Value())
 			t.Fatalf("TCP family %d %d bytes, %v %v", i, len(got), err, e)
 		}
-		if !fault.cut.Load() || dials.Load() != int64(i+1) {
+		if !fault.cut.Load() || dials.Load() != int64(run+1) {
 			t.Fatal("interruption skipped or target reconnected")
 		}
-		t.Logf("TCP %s verified %d bytes", protoName(i), len(got))
+		t.Logf("TCP %s port %d verified %d bytes", protoName(i), tc.tcp, len(got))
+		dst.Port = tc.udp
 		var conns []*gonet.UDPConn
 		for range 2 {
 			conn, err := gonet.DialUDP(apps, nil, &dst, proto)
@@ -219,7 +243,13 @@ func TestPacketProcess(t *testing.T) {
 		for _, conn := range conns {
 			conn.Close()
 		}
-		t.Logf("UDP %s verified two simultaneous flows", protoName(i))
+		t.Logf("UDP %s port %d verified two simultaneous flows", protoName(i), tc.udp)
+	}
+	peers := 0
+	fault.peers.Range(func(_, _ any) bool { peers++; return true })
+	t.Logf("UDP connections %d, independent flows %d", peers, fault.connects.Load())
+	if peers != 1 || fault.connects.Load() != int64(len(cases)*2) {
+		t.Fatal("unexpected UDP session count")
 	}
 }
 
@@ -285,11 +315,17 @@ func protoName(i int) string { return []string{"IPv4", "IPv6"}[i] }
 
 type interruptDownload struct {
 	*relay.Gateway
-	armed atomic.Bool
-	cut   atomic.Bool
+	peers    sync.Map
+	connects atomic.Int64
+	armed    atomic.Bool
+	cut      atomic.Bool
 }
 
 func (g *interruptDownload) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodConnect {
+		g.peers.Store(r.RemoteAddr, true)
+		g.connects.Add(1)
+	}
 	if r.Method == http.MethodGet && g.armed.CompareAndSwap(false, true) {
 		w = &partialFrame{ResponseWriter: w, cut: &g.cut}
 	}

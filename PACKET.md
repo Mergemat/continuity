@@ -37,8 +37,13 @@ remote address and the uplink name for the test network.
 
 The alternate address is optional and must reach the same gateway process
 with a matching certificate. The interface is the physical uplink. The
-core accepts TCP to public IPs on 80 and 443. UDP to public IPs on 443
-requires permission at both ends. Each UDP flow has its own attachment.
+core accepts TCP to public IPs on 80 and 443 by default. UDP to public IPs on 443
+requires permission at both ends. UDP flows on the same gateway
+address share one HTTP/3 connection within this instance. Each flow keeps
+a separate request stream, destination socket, quota slot and recovery
+state. A connection failure can affect all streams on it. With a working
+alternate address, each resumable flow can reattach independently.
+Packets sent during an interruption can be lost.
 The shared admission limit is 1–64 flows, default 12. Budget gateway slots
 for DNS too. Unsupported destinations have no direct forwarding path.
 The host can still send traffic outside the device if routing is incomplete.
@@ -48,6 +53,31 @@ path for TCP/443. `slow_download_kbps` is optional. Both default to off.
 With `stats` enabled, completed sessions emit JSON on standard error.
 The counters describe local handling and retries. They do not measure
 delivery to the final application.
+
+## Additional ports
+
+Set `"extended_ports": true` to request the gateway's
+[device port grants](GATEWAY.md#device-port-grants). This also requires
+an authenticated preflight in standalone mode. The client sends
+`Continuity-Ports: 1` on the packet check. A supporting server echoes it
+and returns `Continuity-TCP-Ports` and/or `Continuity-UDP-Ports`. The
+UDP list requires `"udp": true` on both ends. Missing, conflicting or
+malformed grants fail startup. The check after a route change must
+return the same lists. A legacy client keeps the default ports.
+
+Port 53 remains reserved for the virtual DNS service. ICMP and other
+IP protocols are unsupported.
+
+## UDP setup timing
+
+```sh
+CONTINUITY_MEASURE_UDP=1 go test -count=1 -v -run '^TestUDPSetupTime$' ./internal/relay
+```
+
+The loopback experiment delays server packets by 40 ms. It alternates
+40 fresh connections with 40 new streams on a warm connection and logs
+the initial cold start separately. It measures through CONNECT acceptance.
+It excludes the application round trip and payload transfer time.
 
 ## Optional DNS
 
@@ -69,7 +99,7 @@ IN queries of at most 4096 bytes are supported.
 ```sh
 make build
 CONTINUITY_CORE_BINARY="$PWD/dist/continuity-core" \
-  go test -count=30 -run '^TestPacketProcess$' ./cmd/continuity-core
+  go test -count=30 -run '^Test(Extended)?PacketProcess$' ./cmd/continuity-core
 go test -race -run '^TestNativeDNS$' ./internal/relay
 ```
 

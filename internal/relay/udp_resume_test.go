@@ -19,6 +19,7 @@ type udpSwitch struct {
 	net.PacketConn
 	mute   atomic.Bool
 	writes atomic.Int64
+	delay  atomic.Int64
 }
 
 func (s *udpSwitch) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -34,6 +35,11 @@ func (s *udpSwitch) WriteTo(p []byte, dst net.Addr) (int, error) {
 		return len(p), nil
 	}
 	s.writes.Add(1)
+	if d := time.Duration(s.delay.Load()); d > 0 {
+		data := bytes.Clone(p)
+		time.AfterFunc(d, func() { s.PacketConn.WriteTo(data, dst) })
+		return len(p), nil
+	}
 	return s.PacketConn.WriteTo(p, dst)
 }
 

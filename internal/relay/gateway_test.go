@@ -73,13 +73,21 @@ func TestPacketCapability(t *testing.T) {
 		web, allowUDP, askUDP, known bool
 		want                         int
 	}{
-		{true, true, true, true, 204}, {true, false, false, true, 204},
+		{true, true, true, true, 204}, {true, true, false, true, 204}, {true, false, false, true, 204},
 		{true, false, true, true, 403}, {false, false, false, true, 403}, {true, true, false, false, 403},
 	} {
 		cert := &x509.Certificate{Raw: []byte("device")}
 		p := Policy{Web: tc.web, Limit: 1}
-		if tc.allowUDP {
-			p.DialUDP = dialPublicUDP
+		if tc.web {
+			d := Device{Web: true, TCPPorts: "22", UDP: tc.allowUDP}
+			if tc.allowUDP {
+				d.UDPPorts = "3478"
+			}
+			var err error
+			p, err = d.policy()
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
 		policies := map[identity.Pin]Policy{}
 		if tc.known {
@@ -94,6 +102,16 @@ func TestPacketCapability(t *testing.T) {
 		}
 		w := httptest.NewRecorder()
 		g.ServeHTTP(w, r)
+		if w.Header().Get("Continuity-TCP-Ports") != "" || w.Header().Get("Continuity-UDP-Ports") != "" {
+			t.Fatal("unsolicited permissions")
+		}
+		r.Header.Set("Continuity-Ports", "1")
+		requested := httptest.NewRecorder()
+		g.ServeHTTP(requested, r)
+		h := requested.Header()
+		if requested.Code != tc.want || (h.Get("Continuity-TCP-Ports") == "22") != (tc.want == 204) || (h.Get("Continuity-UDP-Ports") == "3478") != (tc.want == 204 && tc.askUDP) {
+			t.Errorf("wrong permissions for %+v: %v", tc, h)
+		}
 		g.Close()
 		if w.Code != tc.want || (w.Header().Get("Continuity-Packet") == "1") != (tc.want == 204) || len(g.active) != 0 || len(g.udp) != 0 {
 			t.Errorf("bad admission %+v, got %d", tc, w.Code)

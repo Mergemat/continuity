@@ -9,26 +9,32 @@ import (
 	"net/netip"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"continuity.local/continuity/internal/identity"
 	"continuity.local/continuity/internal/link"
+	"continuity.local/continuity/internal/ports"
 )
 
 // Native consumes connections created by the packet stack. There is no
 // listener, user-supplied executable or direct-dial fallback.
 type NativeConfig struct {
 	ClientConfig
+	Extended     bool   `json:"extended_ports,omitempty"`
 	DNSLinkLocal bool   `json:"dns_link_local,omitempty"`
 	DNSHTTPSIP   string `json:"dns_https_ip,omitempty"`
 }
 
 type Native struct {
-	dns     *resolver
-	linkDNS bool
-	config  ClientConfig
-	tls     *tls.Config
-	pool    *link.Pool
+	udp      *udpPool
+	extended bool
+	grant    atomic.Pointer[ports.Grant]
+	dns      *resolver
+	linkDNS  bool
+	config   ClientConfig
+	tls      *tls.Config
+	pool     *link.Pool
 }
 
 func NewNative(ctx context.Context, config NativeConfig) (*Native, error) {
@@ -48,14 +54,20 @@ func NewNative(ctx context.Context, config NativeConfig) (*Native, error) {
 	if err != nil {
 		return nil, err
 	}
-	n := &Native{linkDNS: config.DNSLinkLocal, config: c, tls: cfg, pool: pool}
+	n := &Native{extended: config.Extended, linkDNS: config.DNSLinkLocal, config: c, tls: cfg, pool: pool}
 	if err := n.setupDNS(ctx, config.DNSHTTPSIP); err != nil {
 		pool.Close()
 		return nil, err
 	}
+	if c.UDP {
+		n.udp = newUDPPool(ctx, cfg, c.Interface)
+	}
 	return n, nil
 }
 func (n *Native) Close() {
+	if n.udp != nil {
+		n.udp.close()
+	}
 	if n.dns != nil {
 		n.dns.close()
 	}
@@ -70,9 +82,9 @@ func (n *Native) Allow(dst netip.AddrPort, udp bool) bool {
 		return false
 	}
 	if udp {
-		return n.config.UDP && dst.Port() == 443
+		return n.config.UDP && n.ports().UDP.AllowsUDP(dst.Port())
 	}
-	return dst.Port() == 443 || dst.Port() == 80
+	return n.ports().TCP.AllowsTCP(dst.Port())
 }
 
 func (n *Native) TCP(ctx context.Context, conn net.Conn, dst netip.AddrPort) {
@@ -120,7 +132,7 @@ func (n *Native) UDP(parent context.Context, conn net.Conn, dst netip.AddrPort) 
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	cfg := n.config
-	c := &udpClient{receive: func(src netip.AddrPort, b []byte) error {
+	c := &udpClient{pool: n.udp, extra: n.ports().UDP, receive: func(src netip.AddrPort, b []byte) error {
 		if src != dst {
 			return ErrDenied
 		}
@@ -132,7 +144,7 @@ func (n *Native) UDP(parent context.Context, conn net.Conn, dst netip.AddrPort) 
 	if cfg.Stats {
 		defer session.log(c)
 	}
-	l, err := session.open(ctx, n.tls, cfg)
+	l, err := session.open(ctx, n.tls, cfg, n.udp)
 	if err != nil {
 		return
 	}
@@ -172,4 +184,22 @@ func (n *Native) UDP(parent context.Context, conn net.Conn, dst netip.AddrPort) 
 	readers.Wait()
 }
 
-func (n *Native) Check(ctx context.Context) error { return n.pool.CheckPacket(ctx, n.config.UDP) }
+func (n *Native) ports() ports.Grant {
+	if grant := n.grant.Load(); grant != nil {
+		return *grant
+	}
+	return ports.Grant{}
+}
+func (n *Native) Check(ctx context.Context) error {
+	g, err := n.pool.CheckPacket(ctx, n.config.UDP, n.extended)
+	if err != nil {
+		return err
+	}
+	if !n.grant.CompareAndSwap(nil, &g) {
+		old := n.grant.Load()
+		if old.TCP.String() != g.TCP.String() || old.UDP.String() != g.UDP.String() {
+			return errors.New("gateway changed port policy during startup")
+		}
+	}
+	return nil
+}

@@ -14,10 +14,12 @@ import (
 
 	"continuity.local/continuity/exchange"
 	"continuity.local/continuity/internal/identity"
+	"continuity.local/continuity/internal/ports"
 )
 
 type Dial func(context.Context, string) (exchange.Endpoint, error)
 type Policy struct {
+	Extra   ports.Grant
 	Web     bool
 	DialUDP udpDial
 	Dial    Dial
@@ -129,6 +131,15 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !policy.Web || r.Header.Get("Continuity-UDP") != "" && policy.DialUDP == nil {
 			w.WriteHeader(http.StatusForbidden)
 			return
+		}
+		if r.Header.Get("Continuity-Ports") == "1" {
+			w.Header().Set("Continuity-Ports", "1")
+			if t := policy.Extra.TCP.String(); t != "" {
+				w.Header().Set("Continuity-TCP-Ports", t)
+			}
+			if u := policy.Extra.UDP.String(); u != "" && r.Header.Get("Continuity-UDP") == "1" && policy.DialUDP != nil {
+				w.Header().Set("Continuity-UDP-Ports", u)
+			}
 		}
 		w.Header().Set("Continuity-Packet", "1")
 		w.WriteHeader(http.StatusNoContent)

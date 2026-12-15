@@ -15,7 +15,8 @@ retaining the gateway's destination sockets. The optional
 a pinned TLS endpoint to desktop clients. The separate
 `continuity-check` command provides a single-use echo test for measurements.
 The [native macOS packet core](PACKET.md) accepts an inherited IP device
-and can send DNS over HTTPS through Exchange. These commands run in the
+and can send DNS over HTTPS through Exchange. It multiplexes UDP flows
+and supports [per-device port grants](GATEWAY.md#device-port-grants). These commands run in the
 foreground and leave system routes to the parent application.
 
 This is a lab prototype. It does not provide system-wide VPN routing,

@@ -9,13 +9,17 @@ import (
 	"time"
 
 	"continuity.local/continuity/internal/identity"
+	"continuity.local/continuity/internal/ports"
 	"github.com/quic-go/quic-go/http3"
 )
 
 type udpDial func(netip.AddrPort) (*net.UDPConn, error)
 
 func dialPublicUDP(dst netip.AddrPort) (*net.UDPConn, error) {
-	if dst.Port() != 443 || !public(dst.Addr()) {
+	return dialAllowedUDP(dst, ports.Set{})
+}
+func dialAllowedUDP(dst netip.AddrPort, extra ports.Set) (*net.UDPConn, error) {
+	if !extra.AllowsUDP(dst.Port()) || dst.Addr().Is4In6() || !public(dst.Addr()) {
 		return nil, ErrDenied
 	}
 	return net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(dst))
@@ -54,7 +58,7 @@ func (g *Gateway) serveUDP(w http.ResponseWriter, r *http.Request, device identi
 		closed <- readControl(s, id != "")
 		cancel()
 	}()
-	receivePackets(ctx, s, func(dst netip.AddrPort, _, payload []byte) {
+	receivePackets(ctx, s, policy.Extra.UDP, func(dst netip.AddrPort, _, payload []byte) {
 		u.forward(a, dst, payload)
 	})
 	s.CancelRead(0)

@@ -13,11 +13,15 @@ import (
 	"sync/atomic"
 	"time"
 
+	"continuity.local/continuity/internal/ports"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 )
 
 type udpLink struct {
+	pool   *udpPool
+	path   *udpTransport
+	remote string
 	conn   *quic.Conn
 	stream *http3.RequestStream
 	handle string
@@ -32,43 +36,44 @@ func (l *udpLink) fail() {
 	}
 }
 func openUDP(parent context.Context, cfg *tls.Config, remote, handle string, epoch uint64, device string) (*udpLink, error) {
+	return (*udpPool)(nil).open(parent, cfg, remote, handle, epoch, device)
+}
+
+func (p *udpPool) open(parent context.Context, cfg *tls.Config, remote, handle string, epoch uint64, device string) (*udpLink, error) {
 	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
-	addr, err := netip.ParseAddrPort(remote)
+	var path *udpTransport
+	var err error
+	if p == nil {
+		path = &udpTransport{}
+		path.conn, path.h3, err = dialUDPPath(ctx, cfg, remote, device)
+	} else {
+		if cfg != p.cfg || device != p.device {
+			return nil, ErrDenied
+		}
+		path, err = p.acquire(ctx, remote)
+	}
 	if err != nil {
 		return nil, err
 	}
-	tlsConfig := cfg.Clone()
-	tlsConfig.ServerName = addr.Addr().Unmap().String()
-	tlsConfig.NextProtos = []string{http3.NextProtoH3}
-	conn, err := dialUDPLink(ctx, addr, tlsConfig, device)
+	s, err := path.h3.OpenRequestStream(ctx)
 	if err != nil {
+		if p == nil {
+			path.conn.CloseWithError(0, "")
+		} else if ctx.Err() == nil {
+			p.retire(remote, path)
+		}
 		return nil, err
 	}
+	link := &udpLink{conn: path.conn, stream: s, pool: p, path: path, remote: remote, sender: packetSender{stream: s}, failed: make(chan struct{}, 1)}
+	stop := context.AfterFunc(ctx, func() { s.CancelRead(0); s.CancelWrite(0) })
 	ok := false
 	defer func() {
+		stop()
 		if !ok {
-			conn.CloseWithError(0, "")
+			link.close(false)
 		}
 	}()
-	tr := http3.Transport{EnableDatagrams: true, DisableCompression: true, MaxResponseHeaderBytes: 8192}
-	h := tr.NewClientConn(conn)
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-h.Context().Done():
-		return nil, h.Context().Err()
-	case <-h.ReceivedSettings():
-	}
-	if !h.Settings().EnableExtendedConnect || !h.Settings().EnableDatagrams {
-		return nil, ErrDenied
-	}
-	s, err := h.OpenRequestStream(ctx)
-	if err != nil {
-		return nil, err
-	}
-	stop := context.AfterFunc(parent, func() { conn.CloseWithError(0, "") })
-	defer stop()
 	deadline, _ := ctx.Deadline()
 	s.SetDeadline(deadline)
 	req, err := http.NewRequest(http.MethodConnect, "https://"+remote+udpPath, nil)
@@ -96,12 +101,18 @@ func openUDP(parent context.Context, cfg *tls.Config, remote, handle string, epo
 	if len(res.Header.Values(sessionHeader)) > 1 || (got != "" && !validHandle(got)) || (epoch != 0 && got != handle) || (handle == "" && got != "") {
 		return nil, ErrDenied
 	}
+	if !stop() {
+		return nil, ctx.Err()
+	}
 	s.SetDeadline(time.Time{})
+	link.handle = got
 	ok = true
-	return &udpLink{conn: conn, stream: s, handle: got, sender: packetSender{stream: s}, failed: make(chan struct{}, 1)}, nil
+	return link, nil
 }
 
 type udpClient struct {
+	pool                    *udpPool
+	extra                   ports.Set
 	receive                 func(netip.AddrPort, []byte) error
 	local                   *net.UDPConn
 	peer                    atomic.Pointer[netip.AddrPort]
@@ -123,7 +134,7 @@ func associate(parent context.Context, control net.Conn, expected netip.AddrPort
 	if config.Stats {
 		defer session.log(&c)
 	}
-	link, err := session.open(ctx, cfg, config)
+	link, err := session.open(ctx, cfg, config, c.pool)
 	if err != nil {
 		socksReply(control, 5)
 		return
@@ -131,7 +142,7 @@ func associate(parent context.Context, control net.Conn, expected netip.AddrPort
 	response := udpHeader(nil, local.LocalAddr().(*net.UDPAddr).AddrPort())
 	response[0] = 5
 	if _, err = control.Write(response); err != nil {
-		link.conn.CloseWithError(0, "")
+		link.close(false)
 		return
 	}
 	session.established = true
@@ -206,7 +217,8 @@ func (c *udpClient) deliver(src netip.AddrPort, packet, payload []byte) {
 // the outer connection went quiet. A silent destination alone is normal.
 func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled bool) {
 	var workers sync.WaitGroup
-	workers.Go(func() { receivePackets(ctx, l.stream, c.deliver); l.fail() })
+	rxCtx, cancelRX := context.WithCancel(ctx)
+	workers.Go(func() { receivePackets(rxCtx, l.stream, c.extra, c.deliver); l.fail() })
 	pong := make(chan struct{}, 1)
 	ended := make(chan struct{})
 	workers.Go(func() {
@@ -236,7 +248,8 @@ func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled b
 				}
 			}
 		}
-		l.conn.CloseWithError(0, "")
+		cancelRX()
+		l.close(stalled)
 		workers.Wait()
 	}()
 	var tick <-chan time.Time
@@ -316,7 +329,7 @@ func (c *udpClient) maintain(ctx context.Context, cfg *tls.Config, config Client
 			if alternate {
 				remote = config.AlternateRemote
 			}
-			link, err = openUDP(ctx, cfg, remote, handle, epoch, config.Interface)
+			link, err = c.pool.open(ctx, cfg, remote, handle, epoch, config.Interface)
 			if err == nil || err == ErrDenied || ctx.Err() != nil {
 				break
 			}
@@ -343,15 +356,15 @@ func (s *udpStats) log(c *udpClient) {
 		"resumes": s.resumes, "stalls": s.stalls, "resumable": s.resumable,
 	})
 }
-func (s *udpStats) open(ctx context.Context, cfg *tls.Config, config ClientConfig) (*udpLink, error) {
+func (s *udpStats) open(ctx context.Context, cfg *tls.Config, config ClientConfig, pool *udpPool) (*udpLink, error) {
 	handle := ""
 	if config.AlternateRemote != "" {
 		handle = "new"
 	}
-	l, err := openUDP(ctx, cfg, config.Remote, handle, 0, config.Interface)
+	l, err := pool.open(ctx, cfg, config.Remote, handle, 0, config.Interface)
 	if err != nil && err != ErrDenied && handle != "" && ctx.Err() == nil {
 		s.alternate = true
-		l, err = openUDP(ctx, cfg, config.AlternateRemote, handle, 0, config.Interface)
+		l, err = pool.open(ctx, cfg, config.AlternateRemote, handle, 0, config.Interface)
 	}
 	if err == nil {
 		s.resumable = validHandle(l.handle)

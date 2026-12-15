@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"continuity.local/continuity/internal/ports"
 	"github.com/quic-go/quic-go"
 )
 
@@ -32,6 +33,9 @@ func udpHeader(dst []byte, addr netip.AddrPort) []byte {
 
 // Only numeric destinations. Do not resolve names or accept SOCKS fragments.
 func parseUDP(packet []byte) (netip.AddrPort, []byte, bool) {
+	return parseGrantedUDP(packet, ports.Set{})
+}
+func parseGrantedUDP(packet []byte, extra ports.Set) (netip.AddrPort, []byte, bool) {
 	var zero netip.AddrPort
 	if len(packet) < 10 || packet[0] != 0 || packet[1] != 0 || packet[2] != 0 {
 		return zero, nil, false
@@ -49,7 +53,7 @@ func parseUDP(packet []byte) (netip.AddrPort, []byte, bool) {
 	}
 	ip, _ := netip.AddrFromSlice(packet[4:end])
 	port := binary.BigEndian.Uint16(packet[end : end+2])
-	if port != 443 || ip.Is4In6() || !public(ip) {
+	if !extra.AllowsUDP(port) || ip.Is4In6() || !public(ip) {
 		return zero, nil, false
 	}
 	return netip.AddrPortFrom(ip, port), packet[end+2:], true
@@ -126,7 +130,7 @@ func (a *assembler) accept(b []byte, now time.Time) []byte {
 	return append(first, last...)
 }
 
-func receivePackets(ctx context.Context, stream datagrams, deliver func(netip.AddrPort, []byte, []byte)) {
+func receivePackets(ctx context.Context, stream datagrams, extra ports.Set, deliver func(netip.AddrPort, []byte, []byte)) {
 	var a assembler
 	for ctx.Err() == nil {
 		b, err := stream.ReceiveDatagram(ctx)
@@ -134,7 +138,7 @@ func receivePackets(ctx context.Context, stream datagrams, deliver func(netip.Ad
 			return
 		}
 		packet := a.accept(b, time.Now())
-		if dst, payload, ok := parseUDP(packet); ok {
+		if dst, payload, ok := parseGrantedUDP(packet, extra); ok {
 			deliver(dst, packet, payload)
 		}
 	}

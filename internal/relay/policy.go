@@ -5,14 +5,18 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 
 	"continuity.local/continuity/exchange"
+	"continuity.local/continuity/internal/ports"
 )
 
-// Device grants a single named TCP service or outbound web access.
+// Device grants a single named TCP service or public egress with optional extra ports.
 type Device struct {
+	TCPPorts    string `json:"tcp_ports,omitempty"`
+	UDPPorts    string `json:"udp_ports,omitempty"`
 	Certificate string `json:"certificate"`
 	Upstream    string `json:"upstream,omitempty"`
 	UDP         bool   `json:"udp,omitempty"`
@@ -27,10 +31,19 @@ func (d Device) policy() (Policy, error) {
 	if d.Limit < 1 || d.Limit > 64 || d.Web == (d.Upstream != "") {
 		return Policy{}, errors.New("choose one of upstream or web, with limit 1..64")
 	}
+	if !d.Web && (d.TCPPorts != "" || d.UDPPorts != "") || !d.UDP && d.UDPPorts != "" {
+		return Policy{}, errors.New("additional ports require web access and the corresponding transport")
+	}
 	if d.Web {
-		p := Policy{Web: true, Dial: webDial, Limit: d.Limit}
+		extra, err := ports.Parse(d.TCPPorts, d.UDPPorts)
+		if err != nil {
+			return Policy{}, err
+		}
+		p := Policy{Web: true, Extra: extra, Limit: d.Limit, Dial: func(ctx context.Context, target string) (exchange.Endpoint, error) {
+			return dialAllowedTCP(ctx, target, extra.TCP)
+		}}
 		if d.UDP {
-			p.DialUDP = dialPublicUDP
+			p.DialUDP = func(dst netip.AddrPort) (*net.UDPConn, error) { return dialAllowedUDP(dst, extra.UDP) }
 		}
 		return p, nil
 	}
@@ -99,12 +112,19 @@ func validName(name string) bool {
 	return true
 }
 func webDial(ctx context.Context, target string) (exchange.Endpoint, error) {
+	return dialAllowedTCP(ctx, target, ports.Set{})
+}
+func dialAllowedTCP(ctx context.Context, target string, extra ports.Set) (exchange.Endpoint, error) {
 	host, port, err := net.SplitHostPort(target)
-	if err != nil || port != "443" && port != "80" {
+	n, parseErr := strconv.ParseUint(port, 10, 16)
+	if err != nil || parseErr != nil || strconv.FormatUint(n, 10) != port || !extra.AllowsTCP(uint16(n)) {
 		return nil, ErrDenied
 	}
 	var ips []netip.Addr
 	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip.Is4In6() {
+			return nil, ErrDenied
+		}
 		ips = []netip.Addr{ip}
 	} else {
 		if !validName(host) {

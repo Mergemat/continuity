@@ -76,6 +76,12 @@ func run(ctx context.Context, args []string) error {
 	}
 	defer n.Close()
 	if control == nil {
+		if cfg.Extended {
+			if err := n.Check(ctx); err != nil {
+				dev.Close()
+				return err
+			}
+		}
 		return packet.Serve(ctx, dev, n, cfg.Limit)
 	}
 	return manage(ctx, cancel, control, dev, n, cfg.Limit)

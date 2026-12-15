@@ -98,6 +98,28 @@ curl -q --noproxy '*' --fail http://127.0.0.1:18081/test.txt
    Configuration paths are relative to the process working directory.
    The program never stores credentials in URLs.
 
+## Device port grants
+
+For a device using the [packet core](PACKET.md), optional server-side
+lists extend public egress beyond TCP 80/443 and optional UDP 443.
+For example, this policy adds two TCP ports and four UDP ports.
+
+```json
+{"certificate":"device.pem","web":true,"udp":true,"tcp_ports":"22,8443","udp_ports":"3478-3481","limit":12}
+```
+
+Use comma-separated decimal ports or inclusive ranges from 1 to 65535,
+with at most 1024 bytes per list. Omit whitespace, leading zeros and
+overlapping entries. Port 53 is reserved, including inside ranges.
+Both lists require `web`. The UDP list also requires `udp`. These are
+destination ports. The gateway still listens on its configured address.
+
+The grant belongs to the device certificate. A custom client with that
+identity can exercise the full grant. Issue separate identities for
+different privileges. The gateway checks each TCP destination and UDP
+packet. Public address checks and session quotas still apply. The
+bundled local SOCKS client retains its original port restrictions.
+
 ## Use both IP families
 
 For a server with IPv4 and IPv6, generate one server certificate with
@@ -209,7 +231,7 @@ local program could win that race. Closing TCP releases the association.
   association. Destinations expire after 30 seconds without a client
   packet. A 60-second client inactivity timer limits the association.
   QUIC timeouts or other errors can end it earlier.
-* Each association opens its own HTTP/3 connection. On a transport
+* Each SOCKS association opens its own HTTP/3 connection. On a transport
   failure during setup the client can try `alternate_remote` once,
   allowing three seconds per address. An explicit rejection stops setup.
   Compatible peers can recover active sessions as described below.
