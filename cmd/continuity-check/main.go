@@ -1,0 +1,276 @@
+// Command continuity-check tests one authenticated echo transfer. It never
+// opens a tunnel or connects to a destination chosen by a remote peer.
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"os"
+	"time"
+
+	"continuity.local/continuity"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	mode := flag.String("mode", "", "keygen, serve or check")
+	id := flag.String("id", "", "local certificate and key prefix")
+	peer := flag.String("peer", "", "trusted peer certificate file")
+	primary := flag.String("primary", "127.0.0.1:18443", "primary listen or dial address")
+	standby := flag.String("standby", "127.0.0.1:18444", "standby listen or dial address")
+	size := flag.Int("mib", 4, "MiB of random data to echo (1-256)")
+	cut := flag.Bool("cut", false, "close the primary after the first echo")
+	wait := flag.Duration("timeout", 5*time.Second, "path progress timeout")
+	lifetime := flag.Duration("limit", 90*time.Second, "overall time limit including pairing")
+	flag.Parse()
+	if *id == "" {
+		return errors.New("specify -id")
+	}
+	if *mode == "keygen" {
+		return keygen(*id)
+	}
+	if *mode != "serve" && *mode != "check" {
+		return errors.New("specify -mode keygen, serve or check")
+	}
+	if *size < 1 || *size > 256 || *wait <= 0 || *lifetime <= 0 || *primary == *standby {
+		return errors.New("invalid size, timeout or address pair")
+	}
+	serve := *mode == "serve"
+	creds, err := credentials(*id, *peer, serve)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), *lifetime)
+	defer cancel()
+	pair, err := paths(ctx, creds, serve, [2]string{*primary, *standby})
+	if err != nil {
+		return err
+	}
+	pair.Timeout = *wait
+	if serve {
+		r, w := io.Pipe()
+		return pair.Bridge(ctx, pipeEnd{r, w})
+	}
+	return check(ctx, pair, *size<<20, *cut)
+}
+
+// The two endpoints generate different identities. Each peer receives
+// only the other endpoint's public certificate through a trusted channel.
+func keygen(id string) error {
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return err
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return err
+	}
+	cert := &x509.Certificate{SerialNumber: serial, DNSNames: []string{"continuity.invalid"},
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(7 * 24 * time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}}
+	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, key)
+	if err != nil {
+		return err
+	}
+	raw, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return err
+	}
+	save := func(path, kind string, data []byte) error {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		err = pem.Encode(f, &pem.Block{Type: kind, Bytes: data})
+		return errors.Join(err, f.Close())
+	}
+	if err := save(id+".key", "PRIVATE KEY", raw); err != nil {
+		return err
+	}
+	if err := save(id+".pem", "CERTIFICATE", der); err != nil {
+		return err
+	}
+	fmt.Printf("public certificate SHA-256 %x\n", sha256.Sum256(der))
+	return nil
+}
+
+func credentials(id, peer string, server bool) (*tls.Config, error) {
+	cert, err := tls.LoadX509KeyPair(id+".pem", id+".key")
+	if err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(peer)
+	if err != nil {
+		return nil, err
+	}
+	block, rest := pem.Decode(raw)
+	if block == nil || block.Type != "CERTIFICATE" || len(rest) != 0 {
+		return nil, errors.New("expected one peer certificate")
+	}
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	if leaf.IsCA || bytes.Equal(leaf.Raw, cert.Certificate[0]) {
+		return nil, errors.New("expected a distinct peer leaf certificate")
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	cfg := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, SessionTicketsDisabled: true,
+		VerifyConnection: func(state tls.ConnectionState) error {
+			if len(state.PeerCertificates) == 0 || !leaf.Equal(state.PeerCertificates[0]) {
+				return errors.New("peer certificate changed")
+			}
+			return nil
+		}}
+	if server {
+		cfg.ClientAuth = tls.RequireAndVerifyClientCert
+		cfg.ClientCAs = roots
+	} else {
+		cfg.ServerName = "continuity.invalid"
+		cfg.RootCAs = roots
+	}
+	return cfg, nil
+}
+
+// Use two listeners so a client can use two independently routed addresses.
+// This is a single-use diagnostic endpoint, never a multi-user service.
+func paths(ctx context.Context, cfg *tls.Config, serve bool, addr [2]string) (continuity.Pair, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type result struct {
+		i   int
+		c   *tls.Conn
+		err error
+	}
+	done := make(chan result, 2)
+	for i, a := range addr {
+		go func() {
+			c, err := handshake(ctx, cfg, serve, a)
+			done <- result{i, c, err}
+		}()
+	}
+	var conns [2]*tls.Conn
+	var failure error
+	for range 2 {
+		r := <-done
+		if r.err != nil && failure == nil {
+			failure = r.err
+			cancel()
+		}
+		conns[r.i] = r.c
+	}
+	if failure != nil {
+		for _, c := range conns {
+			if c != nil {
+				c.NetConn().Close()
+			}
+		}
+		return continuity.Pair{}, failure
+	}
+	return continuity.Pair{Primary: conns[0], Standby: conns[1]}, nil
+}
+
+func handshake(ctx context.Context, cfg *tls.Config, serve bool, addr string) (*tls.Conn, error) {
+	var c *tls.Conn
+	if serve {
+		l, err := new(net.ListenConfig).Listen(ctx, "tcp", addr)
+		if err != nil {
+			return nil, err
+		}
+		defer l.Close()
+		stop := context.AfterFunc(ctx, func() { l.Close() })
+		defer stop()
+		raw, err := l.Accept()
+		if err != nil {
+			return nil, err
+		}
+		c = tls.Server(raw, cfg)
+	} else {
+		raw, err := new(net.Dialer).DialContext(ctx, "tcp", addr)
+		if err != nil {
+			return nil, err
+		}
+		c = tls.Client(raw, cfg)
+	}
+	if err := c.HandshakeContext(ctx); err != nil {
+		c.NetConn().Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+type pipeEnd struct {
+	*io.PipeReader
+	*io.PipeWriter
+}
+
+func (p pipeEnd) Close() error      { return errors.Join(p.PipeReader.Close(), p.PipeWriter.Close()) }
+func (p pipeEnd) CloseWrite() error { return p.PipeWriter.Close() }
+
+func check(ctx context.Context, pair continuity.Pair, n int, cut bool) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	in, send := io.Pipe()
+	receive, out := io.Pipe()
+	defer send.Close()
+	defer receive.Close()
+	result := make(chan error, 1)
+	go func() { result <- pair.Bridge(ctx, pipeEnd{in, out}) }()
+	// Verify a round trip before fault injection so both paths have finished
+	// their TLS handshakes and the primary has carried application data.
+	start := time.Now()
+	if _, err := send.Write([]byte{42}); err != nil {
+		return err
+	}
+	var response [1]byte
+	if _, err := io.ReadFull(receive, response[:]); err != nil || response[0] != 42 {
+		return errors.New("initial echo failed")
+	}
+	ping := time.Since(start)
+	if cut {
+		pair.Primary.NetConn().Close()
+	}
+	start = time.Now()
+	want := sha256.New()
+	sent := make(chan error, 1)
+	go func() {
+		_, err := io.CopyN(io.MultiWriter(send, want), rand.Reader, int64(n))
+		send.CloseWithError(err)
+		sent <- err
+	}()
+	got := sha256.New()
+	count, err := io.Copy(got, io.LimitReader(receive, int64(n)+1))
+	if count > int64(n) {
+		cancel()
+		err = errors.New("oversized echo")
+	}
+	receive.Close()
+	if err := errors.Join(err, <-sent, <-result); err != nil {
+		return err
+	}
+	elapsed := time.Since(start)
+	if count != int64(n) || !bytes.Equal(want.Sum(nil), got.Sum(nil)) {
+		return errors.New("incomplete or incorrect echo")
+	}
+	return json.NewEncoder(os.Stdout).Encode(map[string]any{"verifiedBytes": count, "cutPrimary": cut, "initialEchoMs": ping.Milliseconds(), "transferMs": elapsed.Milliseconds(), "echoMbps": float64(n) * 8 / elapsed.Seconds() / 1e6})
+}

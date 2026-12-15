@@ -1,52 +1,80 @@
-# Continuity experiment
+# Continuity
 
-This package moves one finite, ordered byte stream between two established
-TLS sessions. It runs only in tests. There is no public listener, client
-profile, routing change or server deployment.
+Continuity is an experimental Go transport for moving a single byte stream
+between two mutually authenticated TLS connections. An interactive stream
+can keep its local TCP connection open when its primary path stops working.
 
-## Assumptions
+The library has no dependency on a particular VPN client, server operator,
+account or network. It uses the Go standard library. The companion command
+provides an authenticated, single-use echo server and a client for measuring
+a transfer. It does not install a service, change routes or forward traffic
+to third parties.
 
-The caller supplies two independent, dedicated, already handshaken TLS 1.3
-connections. Both endpoints must verify certificates against their own
-trust policy, require client authentication and authorize the same user.
-Each endpoint checks that both connections have a verified chain and the
-same peer leaf certificate. The caller also supplies a receiver context
-with a deadline and a finite source and destination that will not hang.
+This is a lab prototype. It does not provide a VPN, UDP forwarding,
+traffic concealment, endpoint discovery, or persistence after either process
+restarts. It has not had an independent security review. Do not rely on this
+experiment to protect sensitive traffic.
 
-The two paths need separate reachable addresses to tolerate loss of an IP.
-Two ports on one IP share that failure. The protocol makes no traffic
-classification or censorship-resistance claim. It does not conceal IPs,
-TLS handshakes, packet lengths or timing.
+## Try it locally
 
-## Wire format inside TLS
+Use the Go version in `go.mod`. From this repository run
 
-* Both sides order the paths as primary then standby. For each path derive
-  32 bytes using the [TLS exporter](https://www.rfc-editor.org/rfc/rfc8446#section-7.5)
-  with label `EXPORTER-Celare-Continuity-v1` and empty context. The first
-  bytes sent on each used path are SHA-256 of the two ordered outputs.
-  This binds the particular pair even if other sessions share a certificate.
-* Each record is a big-endian uint64 sequence starting at 1, a big-endian
-  uint32 byte length and up to 65,536 bytes. Length zero terminates the
-  transfer. The receiver sends the uint64 sequence after a complete write.
-* The sender keeps 16 outstanding records. On a network error, timeout or
-  bad acknowledgement, it retires the primary and replays the outstanding
-  window on the standby once. No source seek is required.
-* The receiver serializes commits across paths, acknowledges identical
-  repeats within the window, and rejects a conflicting record or gap on
-  that path. A short destination write poisons the whole transfer.
-  Both connections close after the last acknowledgement. The receiver
-  keeps the standby available until the sender closes it or retries.
+```sh
+make test
+make build
+mkdir -p .local
+bin=./dist/continuity-check
+"$bin" -mode keygen -id .local/client
+"$bin" -mode keygen -id .local/server
+"$bin" -mode serve -id .local/server -peer .local/client.pem
+```
 
-## Boundaries
+In a second terminal, from the same repository, run
 
-The receiver and its in-memory state must survive the path failure.
-There is no persistence or general exactly-once guarantee. Both paths
-failing can leave a written prefix or an uncertain final acknowledgement.
-The receiver cannot undo bytes already consumed by an application.
-This prototype is one-way and designed for finite inputs. It has no TUN
-or UDP support, congestion controller of its own, address discovery,
-standby replenishment, or automatic pairing service. It needs a security
-review and real-network testing before deployment.
+```sh
+./dist/continuity-check -mode check -id .local/client -peer .local/server.pem -mib 8 -cut
+```
 
-Run `go test -race -count=3 ./...` from the repository root.
-The tests use ephemeral credentials and loopback TCP only.
+The example uses two loopback sockets. Start the server again for each
+trial. Key generation refuses to overwrite an identity. Keep the `.key`
+files private. Test certificates expire after seven days.
+
+The client first checks a one-byte echo. With `-cut` it then closes the
+primary connection. It sends the requested amount of random data and
+checks the length and SHA-256 of the echo. A successful response reports
+`verifiedBytes`, `initialEchoMs`, `transferMs` and `echoMbps`. The last
+metric counts the payload once even though it travels both ways. TLS
+setup is excluded. Timestamps have millisecond resolution.
+
+## Test on two hosts
+
+1. Run `make linux` for static Linux amd64 and arm64 binaries. Choose the
+   appropriate architecture. The same binary provides both roles.
+2. Generate each identity on the host where it will stay. Exchange only
+   the public `.pem` certificates using an authenticated channel. Compare
+   the fingerprint printed by keygen with the received certificate
+   using `openssl x509 -in peer.pem -noout -fingerprint -sha256`.
+3. Use a private test network or restrict the two listeners to the test
+   client. Run `-mode serve` on one host and `-mode check` on the other.
+   Pass `-primary host:port` and `-standby host:port` in the same order.
+   The server binds those addresses and the client dials them. The server
+   accepts one pair per run. A failed handshake can end a run.
+4. Both paths must work at startup. Test an uninterrupted run and then a
+   run with `-cut`. The default path progress timeout is five seconds and
+   the default whole-run limit is 90 seconds. Set `-limit` high enough
+   for the slowest transfer. A hard close exercises immediate failover.
+   Automated tests separately simulate silent loss and missing ACKs.
+
+Two ports on one address share the same IP failure. To test address loss
+use independently reachable paths to the same running receiver. A second
+unrelated server has no access to the receiver's live stream state.
+
+## Integration boundary
+
+The application selects and authenticates connections before passing an
+ordered `Pair` and a local `Endpoint` to `Bridge`. The application owns
+credential provisioning, authorization, network selection and routing.
+Keep private profiles and policy outside the library. No default server
+or platform-specific configuration is required.
+
+See [the wire format and failure model](PROTOCOL.md) for details.

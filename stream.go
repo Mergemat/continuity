@@ -1,5 +1,5 @@
-// Package continuity experiments with moving a single ordered byte stream
-// between two authenticated paths. It is not wired into the live tunnel.
+// Package continuity experiments with moving an ordered byte stream over two
+// authenticated paths. Bridge supports full duplex and TCP half-close.
 package continuity
 
 import (
@@ -51,7 +51,7 @@ func (p Pair) binding() ([]byte, error) {
 			return nil, errIdentity
 		}
 		leaf = state.PeerCertificates[0].Raw
-		key, err := state.ExportKeyingMaterial("EXPORTER-Celare-Continuity-v1", nil, 32)
+		key, err := state.ExportKeyingMaterial("EXPORTER-Continuity-v1", nil, 32)
 		if err != nil {
 			return nil, err
 		}
