@@ -40,6 +40,9 @@ carry application bytes directly. There is no embedded v1 connection.
    The client requests index N only after locally delivering N minus eight.
    This implicitly releases older output. One pending GET serves small
    exchanges. After an 8 KiB or larger reply, up to eight GETs overlap.
+   When the oldest pending GET returns 202, the client cancels speculative
+   requests and polls just the next missing index until data resumes.
+   Only a locally delivered part moves the read cursor forward.
 4. Requests use no-store. The maximum body is 128 KiB. Eight parts may
    be outstanding in either direction. Client reads start at 32 KiB,
    double on a full read acknowledged in under 500 ms and halve after

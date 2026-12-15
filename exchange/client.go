@@ -254,47 +254,50 @@ func (c *Client) upload(ctx context.Context, ep Endpoint, abort context.CancelCa
 }
 
 func (c *Client) download(parent context.Context, ep Endpoint) error {
-	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
 	type result struct {
-		data []byte
-		err  error
+		data   []byte
+		status int
+		err    error
 	}
-	var queue []chan result
-	var next uint64
+	// Once the next expected block times out empty, drop speculative reads.
+	// Only that block is polled while idle. The server retains the window
+	// until delivery, so any cancelled response can be fetched again.
+	var delivered uint64
 	depth := 1
 	for {
-		for len(queue) < depth {
-			ch := make(chan result, 1)
-			queue = append(queue, ch)
-			key := partKey(next)
-			next++
-			go func() {
-				for {
+		ctx, cancel := context.WithCancel(parent)
+		var queue []chan result
+		for {
+			for len(queue) < depth {
+				ch := make(chan result, 1)
+				key := partKey(delivered + uint64(len(queue)))
+				queue = append(queue, ch)
+				go func() {
 					data, status, err := c.do(ctx, "GET", key, nil)
-					if status == 202 && err == nil {
-						continue
-					}
-					ch <- result{data, err}
-					return
-				}
-			}()
-		}
-		p := <-queue[0]
-		queue = queue[1:]
-		if p.err != nil {
-			return p.err
-		}
-		if err := writePart(ep, p.data); err != nil {
-			return err
-		}
-		if len(p.data) == 0 {
-			return nil
-		}
-		if len(p.data) >= 8192 {
-			depth = window
-		} else {
+					ch <- result{data, status, err}
+				}()
+			}
+			p := <-queue[0]
+			queue = queue[1:]
+			if p.err != nil {
+				cancel()
+				return p.err
+			}
+			if p.status == http.StatusAccepted {
+				cancel()
+				depth = 1
+				break
+			}
+			err := writePart(ep, p.data)
+			if err != nil || len(p.data) == 0 {
+				cancel()
+				return err
+			}
+			delivered++
 			depth = 1
+			if len(p.data) >= 8192 {
+				depth = window
+			}
 		}
 	}
 }

@@ -3,6 +3,7 @@
 package exchange
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -129,6 +130,7 @@ func (s *Session) deliver() {
 }
 
 func (s *Session) produce() {
+	var buf []byte
 	for s.ctx.Err() == nil {
 		s.mu.Lock()
 		full, change := s.produced-s.released >= window, s.changed
@@ -141,7 +143,9 @@ func (s *Session) produce() {
 				return
 			}
 		}
-		buf := make([]byte, chunk)
+		if buf == nil {
+			buf = make([]byte, chunk)
+		}
 		n, err := s.ep.Read(buf)
 		if err != nil && err != io.EOF {
 			s.fail(err)
@@ -152,7 +156,15 @@ func (s *Session) produce() {
 		}
 		s.mu.Lock()
 		if n > 0 {
-			s.out[s.produced] = &part{data: buf[:n]}
+			// Keep a scratch buffer for small reads instead of pinning a full
+			// 128 KiB for each short reply in the replay window.
+			data := buf[:n]
+			if n < chunk/2 {
+				data = bytes.Clone(data)
+			} else {
+				buf = nil
+			}
+			s.out[s.produced] = &part{data: data}
 			s.produced++
 		}
 		s.outEOF = err == io.EOF

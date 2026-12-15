@@ -171,3 +171,52 @@ func TestSilentPath(t *testing.T) {
 		t.Fatalf("bad recovery: %q %d %v, %d stalls", data, status, err, c.Stalls())
 	}
 }
+
+func TestIdleAfterBurst(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	var first, speculative atomic.Int32
+	allStarted := make(chan struct{})
+	burst := bytes.Repeat([]byte{'a'}, 8192)
+	p := Path{Address: "localhost", Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		status := http.StatusOK
+		var body []byte
+		switch r.URL.Path[33:] {
+		case "/0":
+			body = burst
+		case "/1":
+			switch first.Add(1) {
+			case 1:
+				select {
+				case <-allStarted:
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				}
+				status = http.StatusAccepted
+			case 2, 3:
+				status = http.StatusAccepted
+			default:
+				body = []byte("tail")
+			}
+		default:
+			count := speculative.Add(1)
+			if count <= window-1 {
+				if count == window-1 {
+					close(allStarted)
+				}
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			status = http.StatusNoContent
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewReader(body)), ProtoMajor: 2, TLS: testState(), ContentLength: int64(len(body))}, nil
+	})}
+	c := NewClient([2]Path{p, p}, time.Second)
+	ep := new(memory)
+	if err := c.download(ctx, ep); err != nil {
+		t.Fatal(err)
+	}
+	if speculative.Load() != window || first.Load() != 4 || !bytes.Equal(ep.dst.Bytes(), append(burst, []byte("tail")...)) {
+		t.Fatalf("idle requests or ordering: speculative=%d first=%d bytes=%d", speculative.Load(), first.Load(), ep.dst.Len())
+	}
+}
