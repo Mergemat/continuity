@@ -91,15 +91,7 @@ func TestNativeDNS(t *testing.T) {
 	}}
 	gateway := NewGateway(ctx, map[identity.Pin]Policy{pins[0]: policy})
 	defer gateway.Close()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	pc, err := net.ListenPacket("udp4", ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
+	ln, pc := pairedListener(t)
 	defer pc.Close()
 	serving := make(chan error, 1)
 	go func() { serving <- (link.Bindings{{TCP: ln, UDP: pc}}).Serve(ctx, cfg, gateway, nil) }()

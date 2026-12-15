@@ -77,11 +77,7 @@ func TestLocalBridge(t *testing.T) {
 	defer cancel()
 	g := NewGateway(ctx, map[identity.Pin]Policy{pins[0]: policy})
 	defer g.Close()
-	remote := listener(t)
-	pc, err := net.ListenPacket("udp4", remote.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
+	remote, pc := pairedListener(t)
 	defer pc.Close()
 	b := link.Bindings{{TCP: remote, UDP: pc}}
 	l := listener(t)

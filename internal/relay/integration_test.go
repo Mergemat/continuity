@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -30,6 +32,26 @@ func listener(t *testing.T) *net.TCPListener {
 	t.Cleanup(func() { l.Close() })
 	return l
 }
+
+// TCP and UDP have independent ephemeral port allocators. Only retry
+// conflicts on the matching UDP port, before starting any clients.
+func pairedListener(t *testing.T) (*net.TCPListener, net.PacketConn) {
+	t.Helper()
+	for range 16 {
+		tcp := listener(t)
+		udp, err := net.ListenPacket("udp4", tcp.Addr().String())
+		if err == nil {
+			return tcp, udp
+		}
+		tcp.Close()
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal("no shared TCP and UDP loopback port after 16 attempts")
+	return nil, nil
+}
+
 func TestMultiDevice(t *testing.T) {
 	dir := t.TempDir()
 	ids := []string{"server", "one", "two", "unregistered"}
@@ -41,11 +63,7 @@ func TestMultiDevice(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	s := listener(t)
-	pc, err := net.ListenPacket("udp4", s.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
+	s, pc := pairedListener(t)
 	defer pc.Close()
 	config := ServerConfig{Identity: ids[0]}
 	var bodies [2][]byte
