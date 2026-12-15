@@ -410,6 +410,7 @@ For streaming sessions, use these fields to distinguish where time went.
 | Field | Meaning |
 |---|---|
 | `frameTimeouts` | Early stalls with part of a frame buffered. Included in `stalls`. |
+| `replayTimeouts` | Incomplete frames reaching the full timeout on a retry before any new payload was delivered. Separate from early stalls. |
 | `frameHedges` | Extra cursor GETs started during a partial frame, at most one per session. |
 | `hedgeWins` | Complete replacement frames selected before the ordinary timeout. These count separately from retries and stalls. |
 | `hedgeWaitMs` | On a win, time from the first fragment to launching the extra GET. |

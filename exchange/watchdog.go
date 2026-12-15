@@ -11,16 +11,17 @@ import (
 // Check for a usable reserve at the stall deadline instead of freezing
 // that decision at request creation.
 type watchdog struct {
-	mu       sync.Mutex
-	timer    *time.Timer
-	last     time.Time
-	partial  time.Time
-	race     *frameRace
-	fired    bool
-	interval time.Duration
-	client   *Client
-	path     int
-	cancel   context.CancelFunc
+	mu        sync.Mutex
+	timer     *time.Timer
+	last      time.Time
+	partial   time.Time
+	race      *frameRace
+	fired     bool
+	replaying bool
+	interval  time.Duration
+	client    *Client
+	path      int
+	cancel    context.CancelFunc
 }
 
 func (c *Client) watch(i int, fast bool, cancel context.CancelFunc) *watchdog {
@@ -29,8 +30,30 @@ func (c *Client) watch(i int, fast bool, cancel context.CancelFunc) *watchdog {
 		interval = c.Stall
 	}
 	w := &watchdog{client: c, path: i, interval: interval, cancel: cancel}
+	// A retry can wait the full request timeout for the first complete
+	// frame. Trickle reads must not keep an uncommitted retry alive forever.
+	w.replaying = !fast && c.Stall > 0 && c.Stall < c.timeout
 	w.progress()
 	return w
+}
+
+// A retry has the full silence deadline until its first data frame is
+// committed locally. Only then can another request use the new cursor.
+// A heartbeat or response header alone cannot restore the early deadline.
+func (w *watchdog) enableRecovery(race *frameRace) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.fired {
+		return
+	}
+	c := w.client
+	if c.Stall > 0 && c.Stall < c.timeout {
+		w.interval = c.Stall
+		w.replaying = false
+		if c.HedgeFrames && c.frameHedges.Load() == 0 {
+			w.race = race
+		}
+	}
 }
 
 func (w *watchdog) progress() {
@@ -65,7 +88,7 @@ func (w *watchdog) fragment() {
 	now := time.Now()
 	if w.partial.IsZero() {
 		w.partial = now
-	} else if w.interval < w.client.timeout && !now.Before(w.partial.Add(w.interval)) && w.client.hasReserve(w.path) {
+	} else if (w.interval < w.client.timeout || w.replaying) && !now.Before(w.partial.Add(w.interval)) && w.client.hasReserve(w.path) {
 		// A standby may have authenticated since the timer last ran.
 		w.expire(true)
 		return
@@ -93,7 +116,7 @@ func (w *watchdog) tick() {
 		limit = w.client.timeout
 	}
 	left := limit - now.Sub(w.last)
-	if !w.partial.IsZero() && limit < w.client.timeout {
+	if !w.partial.IsZero() && (limit < w.client.timeout || w.replaying && w.client.hasReserve(w.path)) {
 		frameLeft := w.interval - now.Sub(w.partial)
 		if frameLeft <= 0 {
 			w.expire(true)
@@ -113,7 +136,9 @@ func (w *watchdog) tick() {
 func (w *watchdog) expire(frame bool) {
 	w.fired = true
 	w.last = time.Time{}
-	if frame {
+	if frame && w.replaying {
+		w.client.replayTimeouts.Add(1)
+	} else if frame {
 		w.client.frameTimeouts.Add(1)
 	}
 	if w.interval < w.client.timeout && (frame || w.client.hasReserve(w.path)) {

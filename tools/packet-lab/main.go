@@ -31,16 +31,17 @@ func main() {
 	peer := flag.String("peer", "", "client public certificate")
 	id := flag.String("id", "", "new temporary server identity prefix")
 	partial := flag.Bool("partial-frame", false, "delay one frame in each large synthetic download")
+	repeat := flag.Bool("repeat-frames", false, "delay a frame at every 256 KiB boundary, including resumed GETs")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := serve(ctx, *listen, *alternate, *peer, *id, *partial); err != nil {
+	if err := serve(ctx, *listen, *alternate, *peer, *id, *partial, *repeat); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func serve(parent context.Context, listen, alternate, peer, id string, partial bool) error {
+func serve(parent context.Context, listen, alternate, peer, id string, partial, repeat bool) error {
 	ctx, cancel := context.WithTimeout(parent, 15*time.Minute)
 	defer cancel()
 	if id == "" || peer == "" {
@@ -130,8 +131,8 @@ func serve(parent context.Context, listen, alternate, peer, id string, partial b
 		return err
 	}
 	defer b.Close()
-	if partial {
-		return b.Serve(ctx, cfg, partialGateway{g}, nil)
+	if partial || repeat {
+		return b.Serve(ctx, cfg, partialGateway{g, repeat}, nil)
 	}
 	return b.Serve(ctx, cfg, g, nil)
 }
@@ -141,7 +142,7 @@ func serve(parent context.Context, listen, alternate, peer, id string, partial b
 // bytes plus their checksum. No external application data is accepted.
 func respond(c net.Conn) {
 	defer c.Close()
-	c.SetDeadline(time.Now().Add(45 * time.Second))
+	c.SetDeadline(time.Now().Add(75 * time.Second))
 	var h [40]byte
 	if _, err := io.ReadFull(c, h[:]); err != nil {
 		return

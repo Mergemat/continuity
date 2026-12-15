@@ -102,6 +102,8 @@ func TestLabRoute(t *testing.T) {
 	recovery := os.Getenv("CONTINUITY_LAB_RECOVERY")
 	want := 1
 	switch recovery {
+	case "repeat":
+		t.Run("repeat", func(t *testing.T) { routeTCPWithDeadline(t, ctx, apps, 0, (3<<20)+(128<<10), 70*time.Second) })
 	case "baseline", "check", "hedge":
 		t.Run("recovery", func(t *testing.T) {
 			elapsed := routeTCP(t, ctx, apps, 0, 512<<10)
@@ -130,6 +132,9 @@ func TestLabRoute(t *testing.T) {
 		case result := <-logs.finished:
 			if !*result.OK {
 				t.Error("verified payload but TCP session did not close cleanly")
+			}
+			if recovery == "repeat" && (result.FrameHedges != 1 || result.HedgeWins != 1 || result.FrameTimeouts != 11 || result.Retries != 11 || !result.H2Opened || !result.H3Opened) {
+				t.Error("expected one overlap and eleven cursor retries")
 			}
 			serial := result.FrameTimeouts == 1 && result.Retries >= 1 && result.HedgeWins == 0
 			early := result.FrameHedges == 1 && result.HedgeWins == 1 && result.FrameTimeouts == 0 && result.Retries == 0
@@ -202,6 +207,10 @@ func (r *routeReader) Read(b []byte) (int, error) {
 
 func routeTCP(t *testing.T, ctx context.Context, apps *stack.Stack, up, down int) time.Duration {
 	t.Helper()
+	return routeTCPWithDeadline(t, ctx, apps, up, down, 20*time.Second)
+}
+func routeTCPWithDeadline(t *testing.T, ctx context.Context, apps *stack.Stack, up, down int, limit time.Duration) time.Duration {
+	t.Helper()
 	payload := make([]byte, 40+up)
 	rand.Read(payload)
 	binary.BigEndian.PutUint32(payload[32:], uint32(up))
@@ -214,7 +223,7 @@ func routeTCP(t *testing.T, ctx context.Context, apps *stack.Stack, up, down int
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	conn.SetDeadline(start.Add(20 * time.Second))
+	conn.SetDeadline(start.Add(limit))
 	if _, err = io.Copy(conn, bytes.NewReader(payload)); err != nil {
 		t.Fatal(err)
 	}

@@ -64,11 +64,15 @@ func TestLivePartialFrame(t *testing.T) {
 	for _, tc := range []struct {
 		primary int
 		hedge   bool
-	}{{3, false}, {2, false}, {3, true}, {2, true}} {
+		faults  int32
+	}{{3, false, 1}, {2, false, 1}, {3, true, 1}, {2, true, 1}, {3, true, 3}, {2, true, 3}} {
 		primary := tc.primary
 		name := "h" + strconv.Itoa(primary)
 		if tc.hedge {
 			name += "-hedge"
+		}
+		if tc.faults > 1 {
+			name += "-repeat"
 		}
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 7*time.Second)
@@ -121,13 +125,18 @@ func TestLivePartialFrame(t *testing.T) {
 					}
 				}
 				if r.Method == http.MethodGet {
-					if gets.Add(1) == 1 {
+					n := gets.Add(1)
+					if n == 1 {
 						close(first)
+					}
+					_, raw, _ := strings.Cut(r.URL.Path, "/flow/")
+					offset, err := strconv.ParseInt(raw, 10, 64)
+					if err != nil || offset != int64(n-1)*(256<<10) || (r.ProtoMajor == primary) != (n%2 == 1) {
+						t.Errorf("GET %d on HTTP/%d at offset %d", n, r.ProtoMajor, offset)
+					}
+					cursor.Store(offset)
+					if n <= tc.faults {
 						w = &slowPage{ResponseWriter: w, ctx: r.Context(), writes: &writes}
-					} else if r.ProtoMajor != primary {
-						_, raw, _ := strings.Cut(r.URL.Path, "/flow/")
-						n, _ := strconv.ParseInt(raw, 10, 64)
-						cursor.Store(n)
 					}
 				}
 				session.ServeHTTP(w, r)
@@ -157,13 +166,13 @@ func TestLivePartialFrame(t *testing.T) {
 				t.Fatal("payload mismatch")
 			}
 			if tc.hedge {
-				if stats["hedgeWins"] != uint64(1) || stats["frameHedges"] != uint64(1) || stats["hedgeWaitMs"].(int64) < 170 || c.Stalls() != 0 || stats["retries"] != uint64(0) {
+				if stats["hedgeWins"] != uint64(1) || stats["frameHedges"] != uint64(1) || stats["hedgeWaitMs"].(int64) < 170 || c.Stalls() != uint64(tc.faults-1) || stats["retries"] != uint64(tc.faults-1) || c.FrameTimeouts() != uint64(tc.faults-1) {
 					t.Fatal("reserve did not win")
 				}
 			} else if stats["maxFrameReadMs"].(int64) < 340 || c.Stalls() != 1 || stats["frameTimeouts"] != uint64(1) {
 				t.Fatal("missed stall deadline")
 			}
-			if gets.Load() != 2 || cursor.Load() != 256<<10 || writes.Load() < 3 || elapsed > 3*time.Second {
+			if gets.Load() != tc.faults+1 || cursor.Load() != int64(tc.faults)*(256<<10) || writes.Load() < 3*tc.faults || elapsed > 3*time.Second {
 				t.Fatal("unexpected recovery")
 			}
 		})

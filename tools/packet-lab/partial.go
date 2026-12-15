@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,11 +16,16 @@ import (
 
 // Only the disposable fixture may inject this fault. Keep the gateway's
 // datagram capability and both real HTTPS transports.
-type partialGateway struct{ *relay.Gateway }
+type partialGateway struct {
+	*relay.Gateway
+	repeat bool
+}
 
 func (g partialGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/flow/0") {
-		w = &partialWriter{ResponseWriter: w, ctx: r.Context(), proto: r.ProtoMajor, interval: 250 * time.Millisecond}
+	_, raw, ok := strings.Cut(r.URL.Path, "/flow/")
+	offset, err := strconv.ParseUint(raw, 10, 63)
+	if r.Method == http.MethodGet && ok && err == nil && (offset == 0 || g.repeat) {
+		w = &partialWriter{ResponseWriter: w, ctx: r.Context(), proto: r.ProtoMajor, interval: 250 * time.Millisecond, sent: int(offset % (256 << 10)), repeat: g.repeat}
 	}
 	g.Gateway.ServeHTTP(w, r)
 }
@@ -31,13 +37,15 @@ type partialWriter struct {
 	interval time.Duration
 	sent     int
 	injected bool
+	repeat   bool
 }
 
 func (w *partialWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // Exchange writes a complete frame per call. Drip 36 bytes of one
 // sufficiently large frame, then let a client without recovery finish.
-// Resumed GETs start at a positive cursor and are never slowed again.
+// Repeat mode resumes at the next boundary after the requested cursor.
+// Once an injection begins, a replacement GET must skip that boundary.
 func (w *partialWriter) Write(b []byte) (int, error) {
 	if len(b) < 4 || int(binary.BigEndian.Uint32(b)) != len(b)-4 {
 		return w.ResponseWriter.Write(b)
@@ -49,7 +57,8 @@ func (w *partialWriter) Write(b []byte) (int, error) {
 		}
 		return n, err
 	}
-	w.injected = true
+	w.injected = !w.repeat
+	w.sent = w.sent%(256<<10) + len(b) - 4
 	fmt.Fprintf(os.Stderr, "partial-frame h%d\n", w.proto)
 	ctl := http.NewResponseController(w.ResponseWriter)
 	for i := range 36 {

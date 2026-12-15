@@ -35,10 +35,11 @@ type Client struct {
 	received         atomic.Uint64
 	// Stall is an optional first-attempt progress timeout. Set it before
 	// Connect. It only applies when the alternate has already authenticated.
-	Stall         time.Duration
-	ready         [4]atomic.Bool
-	stalls        atomic.Uint64
-	frameTimeouts atomic.Uint64
+	Stall          time.Duration
+	ready          [4]atomic.Bool
+	stalls         atomic.Uint64
+	frameTimeouts  atomic.Uint64
+	replayTimeouts atomic.Uint64
 	// HedgeFrames permits a single overlapping cursor GET halfway through a
 	// partial frame timeout. Set before Connect.
 	HedgeFrames            bool
@@ -93,6 +94,10 @@ func (c *Client) Opened() [2]bool {
 func (c *Client) OpenedPaths() [4]bool {
 	return [4]bool{c.ready[0].Load(), c.ready[1].Load(), c.ready[2].Load(), c.ready[3].Load()}
 }
+
+// ReplayTimeouts counts incomplete frames on an unproven retry that
+// exhausted the ordinary deadline without a new committed cursor.
+func (c *Client) ReplayTimeouts() uint64 { return c.replayTimeouts.Load() }
 
 // FrameTimeouts counts partial frames abandoned with a negotiated reserve.
 func (c *Client) FrameTimeouts() uint64    { return c.frameTimeouts.Load() }

@@ -220,3 +220,35 @@ For local reproduction, `TestLivePartialFrame` exercises a 350 ms
 deadline in both directions. In 12 runs per case with the race detector,
 median completion from HTTP/3 moved from 382 to 208 ms and from HTTP/2
 from 402 to 230 ms. All resumed at byte 262144 and preserved both payloads.
+
+## Repeated recovery on macOS loopback
+
+The previous VPS trial used one fault per session. The following
+[local tests](README.md#repeated-stalls-in-one-stream) use several
+faults at distinct cursors in a single TCP flow. The managed packet
+core and synthetic application used an isolated socket pair.
+
+| Build | 3200 KiB download | Longest read | Overlap wins | Early frame timeouts |
+|---|---|---:|---:|---:|
+| `21e9d8f` | 70 s timeout after 2560 KiB | 9029 ms | 1 | 1 |
+| Restore early detection after delivery | Verified in 46.134 s | 4002 ms | 1 | 11 |
+| Also bound incomplete replay frames | Verified in 46.186 s | 4000 ms | 1 | 11 |
+
+The first two processes ran concurrently on separate loopback ports.
+The final build ran separately. Twelve faults at the configured deadlines
+account for 46 s by design. This does not measure normal goodput. With
+the earlier build a retry could keep the longer silence timeout through
+subsequent frames, even after advancing the cursor.
+
+With a simulated clock and twelve consecutive silent interruptions the
+earlier build took 136 s and the changed build took 48 s. With trickling
+frames the earlier build exceeded 160 s. The changed build took 48 s
+without overlap and 46 s with one overlap. A separate test with both
+paths stuck at the same cursor exhausted its two attempts in 16 s.
+A replacement taking 10 s after the initial 4 s stall still succeeded.
+
+The Celare driver passed two runs each of the regular, extended-port and
+address-failover cases with the extra interruptions enabled. The test
+checked a single target dial and byte-exact 1048811-byte TCP echo on
+the interrupted connection. These tests do not exercise mobile hardware
+or measure sustained reliability on a public route.

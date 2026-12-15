@@ -65,3 +65,28 @@ func TestPartialFrameCancellation(t *testing.T) {
 		}
 	})
 }
+
+func TestRepeatedBoundaries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		// Resume 16 KiB beyond the previous boundary. A whole frame may
+		// straddle the next one. It must finish before the following fault.
+		w := partialWriter{ResponseWriter: rec, ctx: t.Context(), proto: 3, interval: 250 * time.Millisecond, repeat: true, sent: 16 << 10}
+		b := make([]byte, 4+(32<<10))
+		binary.BigEndian.PutUint32(b, 32<<10)
+		for i := 1; i <= 17; i++ {
+			start := time.Now()
+			n, err := w.Write(b)
+			var want time.Duration
+			if i == 9 || i == 17 {
+				want = 9 * time.Second
+			}
+			if n != len(b) || err != nil || time.Since(start) != want {
+				t.Fatal("wrong injection", i, n, err, time.Since(start))
+			}
+		}
+		if !bytes.Equal(rec.Body.Bytes(), bytes.Repeat(b, 17)) {
+			t.Fatal("wrong repeated frame bytes")
+		}
+	})
+}

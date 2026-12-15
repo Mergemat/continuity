@@ -19,8 +19,13 @@ go build -o "$tmp/lab" ./tools/packet-lab
 dist/continuity keygen -id "$tmp/client" >/dev/null
 port=${LAB_PORT:-48723}
 set --
-if [ -n "${CONTINUITY_LAB_RECOVERY:-}" ]; then set -- -partial-frame; fi
-"$tmp/lab" "$@" -listen "127.0.0.1:$port" -alternate "[::1]:$port" \
+alt="[::1]:$port"
+case "${CONTINUITY_LAB_RECOVERY:-}" in
+    repeat) set -- -repeat-frames; alt= ;;
+    "") ;;
+    *) set -- -partial-frame ;;
+esac
+"$tmp/lab" "$@" -listen "127.0.0.1:$port" -alternate "$alt" \
     -peer "$tmp/client.pem" -id "$tmp/server" >"$tmp/lab.log" 2>&1 &
 pid=$!
 for i in 1 2 3 4 5 6 7 8 9 10; do
@@ -37,7 +42,7 @@ cat >"$tmp/profile.json" <<JSON
     "identity": "$tmp/client",
     "server_certificate": "$tmp/server.pem",
     "remote": "127.0.0.1:$port",
-    "alternate_remote": "[::1]:$port",
+    "alternate_remote": "$alt",
     "interface": "lo0",
     "extended_ports": true,
     "udp": true,

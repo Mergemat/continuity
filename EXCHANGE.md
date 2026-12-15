@@ -113,6 +113,18 @@ cursor and gives the retry its normal silence deadline. A lone path can
 continue making slow progress. A blocks-only transport cannot serve as a
 cursor reserve. This change requires no wire-format update.
 
+A retry keeps the full request timeout (12 seconds in the packet client)
+until a complete data frame reaches the local endpoint. With an early
+deadline configured and another compatible path authenticated, this
+also bounds assembly of a single incomplete frame on the retry. A
+trickle of fragments cannot postpone it indefinitely. Exhausting the
+deadline consumes the existing retry budget for that cursor.
+
+After local delivery and credit enqueue, the next frame again qualifies
+for early recovery. Headers and heartbeats do not move the cursor.
+A new cursor never replenishes the one overlapping GET per download.
+Local write errors still terminate the transfer without replay.
+
 ### Overlapping a cursor read
 
 For a stream that has already delivered data, `Client.HedgeFrames`
@@ -141,7 +153,7 @@ origin connection. The overlap uses the existing cursor protocol.
 Reproduce the partial-frame, heartbeat and backpressure cases with
 
 ```sh
-go test -race -count=20 -run '^Test(FrameRace|TrickleResume|DownloadWaits|CursorRetrySkipsLegacy|LivePartialFrame)$' ./exchange ./internal/link
+go test -race -count=20 -run '^Test(RepeatedRecovery|FrameRace|TrickleResume|DownloadWaits|CursorRetrySkipsLegacy|LivePartialFrame)$' ./exchange ./internal/link
 ```
 
 The synthetic clock test drips one byte per second into a header or

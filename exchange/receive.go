@@ -63,10 +63,8 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 	if !fast || c.SlowSwitches() > 0 {
 		c.active.Store(int32(path))
 	}
-	if race != nil && fast && c.HedgeFrames && timer.interval < c.timeout && c.frameHedges.Load() == 0 {
-		timer.mu.Lock()
-		timer.race = race
-		timer.mu.Unlock()
+	if fast {
+		timer.enableRecovery(race)
 	}
 	timer.progress()
 	body := &progressReader{Reader: res.Body, timer: timer, framed: true}
@@ -147,6 +145,10 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 			case <-ctx.Done():
 				return context.Cause(ctx)
 			}
+		}
+		if !fast {
+			timer.enableRecovery(race)
+			fast = true
 		}
 		if slow && c.canMove(path) {
 			return errSlow

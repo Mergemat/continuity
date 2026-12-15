@@ -127,7 +127,7 @@ func testPacketProcess(t *testing.T, extended, failover bool) {
 	defer srv.Close()
 	defer pc.Close()
 	serverCtx, stopServer := context.WithCancel(ctx)
-	fault := &interruptDownload{Gateway: gateway}
+	fault := &interruptDownload{Gateway: gateway, repeat: os.Getenv("CONTINUITY_PACKET_REPEAT") == "1"}
 	serving := make(chan error, 1)
 	go func() { serving <- (link.Bindings{{TCP: srv, UDP: pc}}).Serve(serverCtx, cfg, fault, nil) }()
 	defer func() {
@@ -181,6 +181,18 @@ func testPacketProcess(t *testing.T, extended, failover bool) {
 		if err := cmd.Wait(); err != nil {
 			t.Errorf("core shutdown: %v %s", err, logs.String())
 		}
+		if fault.repeat {
+			matched := false
+			for line := range bytes.Lines(logs.Bytes()) {
+				var result routeResult
+				if json.Unmarshal(line, &result) == nil && result.OK != nil && *result.OK && result.FrameHedges == 1 && result.HedgeWins == 1 && result.FrameTimeouts == 1 && result.Retries == 2 && result.H2Opened && result.H3Opened {
+					matched = true
+				}
+			}
+			if !matched {
+				t.Error("missing completed stream with one cut, one overlap and one timed retry")
+			}
+		}
 		if !bytes.Contains(logs.Bytes(), []byte(`"prefixStart":true`)) {
 			t.Errorf("combined open not used: %s", logs.String())
 		}
@@ -205,7 +217,11 @@ func testPacketProcess(t *testing.T, extended, failover bool) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		c.SetDeadline(time.Now().Add(6 * time.Second))
+		limit := 6 * time.Second
+		if run == 0 && fault.repeat {
+			limit = 12 * time.Second
+		}
+		c.SetDeadline(time.Now().Add(limit))
 		payload := make([]byte, 1048811)
 		rand.Read(payload)
 		wrote := make(chan error, 1)
@@ -222,6 +238,9 @@ func testPacketProcess(t *testing.T, extended, failover bool) {
 			s := apps.Stats().TCP
 			t.Logf("app rx %d tx %d errors %d", s.ValidSegmentsReceived.Value(), s.SegmentsSent.Value(), s.SegmentSendErrors.Value())
 			t.Fatalf("TCP family %d %d bytes, %v %v", i, len(got), err, e)
+		}
+		if run == 0 && fault.repeat && fault.hangs.Load() != 2 {
+			t.Fatal("missing repeated stalls", fault.hangs.Load())
 		}
 		if !fault.cut.Load() || dials.Load() != int64(run+1) {
 			t.Fatal("interruption skipped or target reconnected")
@@ -336,7 +355,9 @@ type interruptDownload struct {
 	*relay.Gateway
 	peers    sync.Map
 	connects atomic.Int64
-	armed    atomic.Bool
+	repeat   bool
+	gets     atomic.Int32
+	hangs    atomic.Int32
 	cut      atomic.Bool
 }
 
@@ -345,21 +366,41 @@ func (g *interruptDownload) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.peers.Store(r.RemoteAddr, true)
 		g.connects.Add(1)
 	}
-	if r.Method == http.MethodGet && g.armed.CompareAndSwap(false, true) {
-		w = &partialFrame{ResponseWriter: w, cut: &g.cut}
+	if r.Method == http.MethodGet {
+		n := g.gets.Add(1)
+		if n == 1 {
+			w = &partialFrame{ResponseWriter: w, cut: &g.cut}
+		} else if g.repeat && n <= 3 {
+			w = &partialFrame{ResponseWriter: w, hangs: &g.hangs, ctx: r.Context()}
+		}
 	}
 	g.Gateway.ServeHTTP(w, r)
 }
 
 type partialFrame struct {
 	http.ResponseWriter
-	cut  *atomic.Bool
-	sent int
+	cut   *atomic.Bool
+	hangs *atomic.Int32
+	ctx   context.Context
+	sent  int
 }
 
 func (w *partialFrame) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 func (w *partialFrame) Write(b []byte) (int, error) {
 	if w.sent >= 128<<10 && len(b) > 4 {
+		if w.hangs != nil {
+			// Let a prefix through first so each retry obtains a new cursor.
+			n, err := w.ResponseWriter.Write(b[:3])
+			if err != nil {
+				return n, err
+			}
+			if err = http.NewResponseController(w.ResponseWriter).Flush(); err != nil {
+				return n, err
+			}
+			w.hangs.Add(1)
+			<-w.ctx.Done()
+			return n, w.ctx.Err()
+		}
 		w.cut.Store(true)
 		n, _ := w.ResponseWriter.Write(b[:len(b)/2])
 		return n, io.ErrUnexpectedEOF

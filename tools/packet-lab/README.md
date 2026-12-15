@@ -130,3 +130,33 @@ when that read began. This excludes the challenge, digest and EOF.
 A wait may span a retry and several network operations. Compare it with
 `maxFrameReadMs`, which covers just one protocol frame. Connection startup
 and the challenge are measured separately by `ready_ms` and `ack_ms`.
+
+## Repeated stalls in one stream
+
+To exercise twelve interruptions in one download on macOS, run
+
+```sh
+make build
+CONTINUITY_LAB_RECOVERY=repeat sh tools/packet-lab/loopback.sh
+```
+
+This uses one loopback address with HTTP/2 and HTTP/3. The temporary
+gateway's `-repeat-frames` option delays one frame after each 256 KiB
+boundary. A replacement GET starts with the next boundary after the
+requested cursor. The test checks a 3200 KiB reply with a 70 s deadline,
+the final digest and EOF, one winning overlap and eleven timed retries.
+With four-second stall detection, expect roughly 46 seconds on loopback.
+
+To test a cut followed by two stalled headers using the Celare driver,
+run the following from a compatible Celare checkout on macOS, adjusting
+the path to Continuity.
+
+```sh
+CONTINUITY_PACKET_REPEAT=1 COUNT=2 sh docs/test-packet-core.sh ../continuity
+```
+
+This separate test uses local sockets with a simulated tunnel. The first
+TCP connection must deliver its original random bytes and open the echo
+target exactly once. A successful summary must include one overlapping
+read, one early frame timeout and two retries across both transports.
+The remaining TCP and UDP checks run on the same managed packet core.
