@@ -2,14 +2,11 @@
 
 package relay
 
-import (
-	"net"
-	"time"
-)
+import "net"
 
-func enableUDPAge(*net.UDPConn) bool { return false }
+func enableUDPMetadata(*net.UDPConn) udpMetadata { return udpMetadata{} }
 
-func readUDPAge(c *net.UDPConn, b []byte) (n int, age time.Duration, ok bool, err error) {
-	n, err = c.Read(b)
-	return n, 0, false, err
+func (*udpMetadata) read(c *net.UDPConn, b []byte) (int, udpReadSample, error) {
+	n, err := c.Read(b)
+	return n, udpReadSample{}, err
 }

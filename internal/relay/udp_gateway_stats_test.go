@@ -31,10 +31,10 @@ func TestGatewayUDPStatsWindows(t *testing.T) {
 		private := errors.New("device secret at 192.0.2.1")
 		s.Forward(nil)
 		s.Forward(private)
-		s.Received(10*time.Second, false)
-		s.Received(-time.Second, true)
+		s.received(udpReadSample{age: 10 * time.Second, dropped: 100})
+		s.received(udpReadSample{age: -time.Second, known: true, tracked: true})
 		for _, d := range []time.Duration{0, 100*time.Millisecond - 1, 100 * time.Millisecond, time.Second - 1, time.Second} {
-			s.Received(d, true)
+			s.received(udpReadSample{age: d, known: true, tracked: true, dropped: 2})
 		}
 		s.Submitted(99*time.Millisecond, nil)
 		s.Submitted(100*time.Millisecond, nil)
@@ -56,6 +56,7 @@ func TestGatewayUDPStatsWindows(t *testing.T) {
 		want := map[string]any{
 			"gatewayUDP": true, "timestamp": start.Add(2 * time.Second).UTC().Format(time.RFC3339Nano), "intervalMs": 1000.0,
 			"forwards": 2.0, "forwardErrors": 1.0, "received": 7.0, "agedSamples": 5.0,
+			"dropTrackedReads": 6.0, "socketDrops": 10.0,
 			"maxQueueAgeMs": 1000.0, "queueAgeAtLeast100Ms": 3.0, "queueAgeAtLeast1s": 1.0,
 			"submissions": 4.0, "submitErrors": 1.0, "maxSubmitWaitMs": 1250.0,
 			"submitWaitAtLeast100Ms": 3.0, "submitWaitAtLeast1s": 2.0, "handovers": 1.0,
@@ -114,7 +115,7 @@ func TestGatewayUDPStatsBlockedWriter(t *testing.T) {
 			workers.Go(func() {
 				for range 1000 {
 					s.Forward(io.EOF)
-					s.Received(time.Second, true)
+					s.received(udpReadSample{age: time.Second, known: true})
 					s.Submitted(time.Millisecond, nil)
 					s.Handover()
 				}
@@ -141,7 +142,7 @@ func TestGatewayUDPStatsBlockedWriter(t *testing.T) {
 func TestGatewayUDPStatsDisabled(t *testing.T) {
 	var s *GatewayUDPStats
 	s.Forward(io.EOF)
-	s.Received(time.Second, true)
+	s.received(udpReadSample{age: time.Second, known: true})
 	s.Submitted(time.Second, io.EOF)
 	s.Handover()
 	s.WriteToLog(t.Context(), io.Discard, time.Second)

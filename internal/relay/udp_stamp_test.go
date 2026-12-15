@@ -22,6 +22,11 @@ func TestUDPAgeSocket(t *testing.T) {
 	}
 	dst := c.LocalAddr().(*net.UDPAddr)
 	var buf [maxPayload + 1]byte
+	var meta udpMetadata
+	readUDPAge := func(c *net.UDPConn, data []byte) (int, time.Duration, bool, error) {
+		n, sample, err := meta.read(c, data)
+		return n, sample.age, sample.known, err
+	}
 	// An unstamped datagram must still be delivered exactly once.
 	if _, err := upstream.WriteToUDP([]byte{7}, dst); err != nil {
 		t.Fatal(err)
@@ -30,7 +35,8 @@ func TestUDPAgeSocket(t *testing.T) {
 		t.Fatalf("before opt-in: n=%d age=%v ok=%t err=%v", n, age, ok, err)
 	}
 
-	enabled := enableUDPAge(c)
+	meta = enableUDPMetadata(c)
+	enabled := meta.timestamped
 	if enabled && runtime.GOOS != "linux" {
 		t.Fatalf("unexpected timestamp support on %s", runtime.GOOS)
 	}
@@ -75,7 +81,7 @@ func TestUDPAgeSocket(t *testing.T) {
 		t.Fatalf("deadline: n=%d age=%v ok=%t err=%v", n, age, ok, err)
 	}
 	c.Close()
-	if enableUDPAge(c) {
+	if enableUDPMetadata(c) != (udpMetadata{}) {
 		t.Fatal("enabled timestamps on a closed socket")
 	}
 	if n, age, ok, err := readUDPAge(c, buf[:]); !errors.Is(err, net.ErrClosed) || n != 0 || age != 0 || ok {

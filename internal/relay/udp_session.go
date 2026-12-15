@@ -86,8 +86,8 @@ const (
 // Each HTTP request has its own attachment, including opening retries.
 type udpPeer struct {
 	*net.UDPConn
-	sending     atomic.Pointer[udpAttachment]
-	timestamped bool
+	sending  atomic.Pointer[udpAttachment]
+	metadata udpMetadata
 }
 
 // The gateway owns the destination sockets independently of the request.
@@ -301,7 +301,10 @@ func (u *udpSession) forward(a *udpAttachment, dst netip.AddrPort, payload []byt
 		if err != nil {
 			return
 		}
-		c = &udpPeer{UDPConn: conn, timestamped: u.stats != nil && enableUDPAge(conn)}
+		c = &udpPeer{UDPConn: conn}
+		if u.stats != nil {
+			c.metadata = enableUDPMetadata(conn)
+		}
 		u.peers[dst] = c
 		u.workers.Go(func() { u.replies(c, dst) })
 	}
@@ -329,19 +332,11 @@ func (u *udpSession) replies(c *udpPeer, dst netip.AddrPort) {
 	var b [maxPacket + 1]byte
 	header := udpHeader(b[:0], dst)
 	for u.ctx.Err() == nil {
-		var n int
-		var age time.Duration
-		var known bool
-		var err error
-		if c.timestamped {
-			n, age, known, err = readUDPAge(c.UDPConn, b[len(header):])
-		} else {
-			n, err = c.Read(b[len(header):])
-		}
+		n, sample, err := c.metadata.read(c.UDPConn, b[len(header):])
 		if err != nil {
 			return
 		}
-		u.stats.Received(age, known)
+		u.stats.received(sample)
 		if n == 0 || n > maxPayload {
 			continue
 		}

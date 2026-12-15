@@ -13,7 +13,7 @@ import (
 
 func TestUDPAgeOption(t *testing.T) {
 	c := localUDP(t)
-	if enableUDPAge(c) {
+	if enableUDPMetadata(c).timestamped {
 		return
 	}
 	// Distinguish a missing or restricted socket option from a broken
@@ -31,11 +31,15 @@ func TestUDPAgeOption(t *testing.T) {
 	if optErr != nil {
 		t.Skipf("SO_TIMESTAMPNS unavailable: %v", optErr)
 	}
-	t.Fatal("enableUDPAge failed with SO_TIMESTAMPNS available")
+	t.Fatal("enableUDPMetadata failed with SO_TIMESTAMPNS available")
 }
 
 func TestUDPAgeParse(t *testing.T) {
 	now := time.Unix(101, 17)
+	parseUDPAge := func(b []byte, flags int, now time.Time) (time.Duration, bool) {
+		r := (&udpMetadata{timestamped: true}).parse(b, flags, now)
+		return r.age, r.known
+	}
 	message := func(ts unix.Timespec) []byte {
 		t.Helper()
 		h := unix.Cmsghdr{Level: unix.SOL_SOCKET, Type: unix.SCM_TIMESTAMPNS}
@@ -92,4 +96,51 @@ func TestUDPAgeParse(t *testing.T) {
 			t.Errorf("%s: age=%v ok=%t", name, age, ok)
 		}
 	}
+}
+
+func TestUDPSocketDropDelta(t *testing.T) {
+	control := func(value uint32) []byte {
+		t.Helper()
+		c := make([]byte, unix.CmsgSpace(4))
+		h := unix.Cmsghdr{Level: unix.SOL_SOCKET, Type: unix.SO_RXQ_OVFL}
+		h.SetLen(unix.CmsgLen(4))
+		if _, err := binary.Encode(c, binary.NativeEndian, h); err != nil {
+			t.Fatal(err)
+		}
+		binary.NativeEndian.PutUint32(c[unix.CmsgLen(0):], value)
+		return c
+	}
+	now := time.Unix(101, 0)
+	var disabled udpMetadata
+	if got := disabled.parse(control(10), 0, now); got != (udpReadSample{}) || disabled.last != 0 {
+		t.Fatal("disabled overflow accounting changed state")
+	}
+	m := udpMetadata{overflow: true}
+	check := func(c []byte, flags int, valid bool, delta, total uint32) {
+		t.Helper()
+		s := m.parse(c, flags, now)
+		if s != (udpReadSample{tracked: valid, dropped: delta}) || m.last != total {
+			t.Fatalf("sample=%+v baseline=%d, want tracked=%t dropped=%d baseline=%d", s, m.last, valid, delta, total)
+		}
+	}
+	check(nil, 0, true, 0, 0)
+	check(control(7), 0, true, 7, 7)
+	check(control(7), 0, true, 0, 7)
+	check(control(10), unix.MSG_CTRUNC, false, 0, 7)
+	check(slices.Concat(control(11), []byte{1}), 0, false, 0, 7)
+	check(slices.Concat(control(11), control(12)), 0, false, 0, 7)
+	check(control(12)[:unix.CmsgLen(3)], 0, false, 0, 7)
+	short := control(12)
+	h := unix.Cmsghdr{Level: unix.SOL_SOCKET, Type: unix.SO_RXQ_OVFL}
+	h.SetLen(unix.CmsgLen(3))
+	if _, err := binary.Encode(short, binary.NativeEndian, h); err != nil {
+		t.Fatal(err)
+	}
+	check(short, 0, false, 0, 7)
+	check(slices.Concat(unix.PktInfo4(&unix.Inet4Pktinfo{}), control(13)), unix.MSG_TRUNC, true, 6, 13)
+	check(control(11), 0, true, 0, 13)
+	check(nil, 0, true, 0, 13)
+	check(control(14), 0, true, 1, 14)
+	m.last = ^uint32(0) - 1
+	check(control(1), 0, true, 3, 1)
 }

@@ -269,6 +269,7 @@ of its service manager. An output error can lose a window.
 | --- | --- |
 | `forwards`, `forwardErrors` | Writes to a connected destination socket, including any failed writes |
 | `received`, `agedSamples` | Replies read from destination sockets and the subset with valid receive timestamps |
+| `dropTrackedReads`, `socketDrops` | Reads with local drop reporting enabled and usable control data, and newly observed kernel drops on those destination sockets |
 | `maxQueueAgeMs`, `queueAgeAtLeast100Ms`, `queueAgeAtLeast1s` | Time from the local kernel software receive timestamp to the return of the socket read |
 | `submissions`, `submitErrors` | Original reply submissions to the client transport, including failures |
 | `maxSubmitWaitMs`, `submitWaitAtLeast100Ms`, `submitWaitAtLeast1s` | Elapsed time in reply submission, including contention and transport backpressure |
@@ -281,6 +282,15 @@ skew it, and a cold socket can understate the first delays. Compare
 warmed samples. Counter thresholds are cumulative. Values are assigned
 to the window in which the corresponding operation **finishes**. A send
 still blocked at the cutoff has no elapsed sample yet.
+
+On Linux, the gateway also requests `SO_RXQ_OVFL` on the same sockets.
+The first successful packet queued after a drop can carry a new total.
+A socket keeps its baseline across reporting windows and handovers.
+The gateway reports the increase when it reads the packet. A repeated
+total adds nothing. If the socket closes before another packet arrives,
+the last losses can go unreported. Zero tracked reads means this metric
+was unavailable for the window. A zero drop count cannot rule out loss
+elsewhere or after the last observation.
 
 One read can be discarded or submitted later. A successful submission
 can also spend more time in transport queues or be lost in transit.

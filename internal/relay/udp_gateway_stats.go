@@ -8,6 +8,19 @@ import (
 	"time"
 )
 
+// One owner reads a destination socket at a time. Keep the kernel drop
+// baseline with that socket across logging windows and session handovers.
+type udpMetadata struct {
+	timestamped, overflow bool
+	last                  uint32
+}
+
+type udpReadSample struct {
+	age            time.Duration
+	known, tracked bool
+	dropped        uint32
+}
+
 // GatewayUDPStats aggregates all gateway UDP traffic without retaining errors,
 // identities or destinations. Its zero value is ready for concurrent use.
 // A nil receiver disables collection.
@@ -23,6 +36,8 @@ type gatewayUDPWindow struct {
 	Forwards               uint64    `json:"forwards"`
 	ForwardErrors          uint64    `json:"forwardErrors"`
 	Received               uint64    `json:"received"`
+	DropTrackedReads       uint64    `json:"dropTrackedReads"`
+	SocketDrops            uint64    `json:"socketDrops"`
 	AgedSamples            uint64    `json:"agedSamples"`
 	MaxQueueAgeMs          int64     `json:"maxQueueAgeMs"`
 	QueueAgeAtLeast100Ms   uint64    `json:"queueAgeAtLeast100Ms"`
@@ -48,16 +63,20 @@ func (s *GatewayUDPStats) Forward(err error) {
 	s.mu.Unlock()
 }
 
-// Received counts a reply from a destination. Only usable socket timestamps
+// received counts a reply from a destination. Only usable socket timestamps
 // contribute to the queue age measurements.
-func (s *GatewayUDPStats) Received(age time.Duration, known bool) {
+func (s *GatewayUDPStats) received(sample udpReadSample) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	w := &s.window
 	w.Received++
-	if known && age >= 0 {
+	if sample.tracked {
+		w.DropTrackedReads++
+		w.SocketDrops += uint64(sample.dropped)
+	}
+	if age := sample.age; sample.known && age >= 0 {
 		w.AgedSamples++
 		w.MaxQueueAgeMs = max(w.MaxQueueAgeMs, age.Milliseconds())
 		if age >= 100*time.Millisecond {
