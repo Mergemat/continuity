@@ -146,8 +146,9 @@ func testPacketProcess(t *testing.T, extended, failover bool) {
 		remote, alt = blackhole.Addr().String(), remote
 	}
 	repair := os.Getenv("CONTINUITY_PACKET_REPAIR") == "1"
+	selective := os.Getenv("CONTINUITY_PACKET_RETRY") == "1"
 	ordered := os.Getenv("CONTINUITY_PACKET_STREAM") == "1"
-	raw, _ := json.Marshal(relay.NativeConfig{UDPRepair: repair, UDPStream: ordered, Extended: extended, ClientConfig: relay.ClientConfig{Interface: "lo0", Identity: client, ServerCertificate: server + ".pem", Remote: remote, AlternateRemote: alt, UDP: true, QueueStart: true, Stats: true}})
+	raw, _ := json.Marshal(relay.NativeConfig{UDPRetry: selective, UDPRepair: repair, UDPStream: ordered, Extended: extended, ClientConfig: relay.ClientConfig{Interface: "lo0", Identity: client, ServerCertificate: server + ".pem", Remote: remote, AlternateRemote: alt, UDP: true, QueueStart: true, Stats: true}})
 	file := filepath.Join(tmp, "core.json")
 	if err = os.WriteFile(file, raw, 0600); err != nil {
 		t.Fatal(err)
@@ -295,6 +296,13 @@ func testPacketProcess(t *testing.T, extended, failover bool) {
 	if fault.repairs.Load() != wantRepairs {
 		t.Fatalf("repair requested on %d flows, want %d", fault.repairs.Load(), wantRepairs)
 	}
+	var wantRetries int64
+	if selective {
+		wantRetries = int64(len(cases) * 2)
+	}
+	if n := fault.retries.Load(); n != wantRetries {
+		t.Fatalf("selective delivery requested on %d flows, want %d", n, wantRetries)
+	}
 	var wantStreams int64
 	if ordered {
 		wantStreams = int64(len(cases) * 2)
@@ -375,6 +383,7 @@ type interruptDownload struct {
 	peers    sync.Map
 	connects atomic.Int64
 	repairs  atomic.Int64
+	retries  atomic.Int64
 	streams  atomic.Int64
 	h2Only   bool
 	h2Count  atomic.Int64
@@ -397,6 +406,8 @@ func (g *interruptDownload) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.peers.Store(r.RemoteAddr, true)
 		if r.Header.Get("Continuity-UDP-Repair") == "xor6-1" {
 			g.repairs.Add(1)
+		} else if r.Header.Get("Continuity-UDP-Repair") == "retry-1" {
+			g.retries.Add(1)
 		}
 		if v := r.Header.Get("Continuity-UDP-Delivery"); v == "stream-1" || v == "stream-h2-1" {
 			g.streams.Add(1)

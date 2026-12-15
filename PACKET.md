@@ -59,6 +59,13 @@ With `stats` enabled, completed sessions emit JSON on standard error.
 The counters describe local handling and retries. They do not measure
 delivery to the final application.
 
+With UDP enabled, `"udp_retry": true` requests experimental
+[selective repeats](GATEWAY.md#selective-udp-recovery) on HTTP/3.
+It requires explicit gateway support even in standalone mode.
+Packets go through as soon as they arrive. A repeat may cost an
+additional round trip. The default is off. Choose at most one of
+`udp_retry`, `udp_repair` and `udp_stream`.
+
 With UDP enabled, `"udp_repair": true` opts into
 [recovery of missing UDP replies](GATEWAY.md#optional-udp-reply-repair)
 when the gateway supports it. This costs additional bandwidth and
@@ -77,8 +84,16 @@ This option defaults to off and cannot be combined with repair.
 Multiple TCP sessions share an [upload allowance](EXCHANGE.md#upload-pacing).
 With statistics enabled, `maxUploadQueueMs` separates waiting for
 that allowance from time spent on network requests. UDP summaries
-report `udpRepair` and `udpStream` for the negotiated delivery mode.
+report `udpRetry`, `udpRepair` and `udpStream` for the negotiated delivery mode.
 `udpStreamH2` is true if any ordered attachment used HTTP/2.
+
+For a selective flow, `retryRequested` counts individual missing replies
+requested by this client, `retryReceived` counts first deliveries from
+repeats and `retrySent` counts repeated outbound packets. The counters
+cover all attachments in the completed flow. `retryExtraBytes` counts
+extra bytes sent by the client in original headers, requests, burst
+markers and repeats before fragmentation and QUIC framing. It excludes
+the gateway’s outbound overhead and can include a failed original send.
 
 ## Additional ports
 

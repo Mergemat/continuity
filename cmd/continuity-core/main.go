@@ -76,7 +76,7 @@ func run(ctx context.Context, args []string) error {
 	}
 	defer n.Close()
 	if control == nil {
-		if cfg.Extended || cfg.UDPStream {
+		if cfg.Extended || cfg.UDPStream || cfg.UDPRetry {
 			if err := n.Check(ctx); err != nil {
 				dev.Close()
 				return err

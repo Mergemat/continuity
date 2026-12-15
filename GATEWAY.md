@@ -395,10 +395,64 @@ finish on one destination socket. `TestUDPSwitch` verifies the same
 source address and port across two family changes and a stream closure.
 These are loopback fault tests. They do not measure Internet performance.
 
+### Selective UDP recovery
+
+Enable `"udp": true` and `"udp_retry": true` in the native client for
+bidirectional selective repeats. This experimental mode needs HTTP/3
+datagrams and a compatible gateway. The default is off. Pick only one
+of selective repeats, reply parity and ordered delivery.
+
+The client requires exactly one `Continuity-UDP-Repair: retry-1` in
+both directions at the authenticated `HEAD /packet` check and on
+each Extended CONNECT to `/udp`, including a resume. It rejects a
+missing, duplicate or conflicting reply. Normal UDP permissions,
+extended port checks and the session handle still apply. A new
+attachment starts fresh sequence numbers and replay state even if
+the gateway retains its destination socket. Each direction is independent.
+
+| Type | After the one-byte type | Meaning |
+|---|---|---|
+| 10 | Sequence, complete SOCKS UDP packet | Original |
+| 11 | Original sequence, same packet | One repeat |
+| 12 | Highest sequence | End of a burst |
+| 13 | Highest sequence, 64-bit missing bitmap | Request up to eight repeats |
+
+Integers use network byte order. Sequences start at 1 and wrap at
+2³². Bit 0 is the highest sequence, bit 63 is 63 packets earlier.
+Fragmentation wraps a complete frame, using the ordinary split path.
+A packet must pass address, length and port validation before it can
+advance the receive window. Control frames never reach the destination.
+
+The receiver releases each accepted packet immediately. It allows
+24 ms for reordering before asking for missing packets, oldest first.
+It asks once per hole. A sender with live entries emits a single
+type 12 after 60 ms of silence so a missing final packet can be noticed.
+Only requested gaps remain eligible beyond the 64-packet bitmap, up
+to 256 sequence positions. The first original or valid repeat wins.
+A delayed second copy is discarded. No sequence or request crosses
+an attachment boundary.
+
+The sender keeps at most 256 original packets per attachment and
+refuses a repeat once the local packet age reaches 1.5 seconds. Slots
+are lazy. Bytes are cleared on use, replacement, expiry cleanup and
+close. Idle cleanup releases storage. A sender can send one full
+repeat initially and earns one additional byte per three original
+bytes, including the five-byte packet headers. Unused credit is
+capped at six maximum-size repeats. Splitting and transport overhead
+are outside this budget. Each side has one feedback worker and a
+queue for four requests. Excess requests can be dropped.
+
+Loss of feedback, a burst beyond the window, queue pressure, a
+slow round trip or a lost repeat can still leave a gap. Repeats
+arrive later and can duplicate work done by an inner transport.
+Applications with short deadlines should measure tail latency.
+See the [packet lab](tools/packet-lab/README.md) for separate
+measurements of original delivery, late arrivals and recovery.
+
 ### Ordered UDP delivery
 
 A native packet client can opt in with `"udp_stream": true` and
-`"udp": true`. This feature is incompatible with reply repair.
+`"udp": true`. It excludes selective repeats and reply repair.
 The client checks the pinned server using authenticated `HEAD /packet`
 with `Continuity-UDP: 1` and a carrier-specific delivery identifier.
 HTTP/3 gets a 150 ms head start. Permission checks can run in parallel

@@ -32,7 +32,8 @@ func (g *Gateway) serveUDP(w http.ResponseWriter, r *http.Request, device identi
 		return
 	}
 	ordered, valid := requestedDelivery(r.Header)
-	if !valid {
+	repair := r.Header.Values(repairHeader)
+	if !valid || len(repair) > 1 || len(repair) == 1 && repair[0] != repairVersion && repair[0] != retryVersion {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -49,9 +50,13 @@ func (g *Gateway) serveUDP(w http.ResponseWriter, r *http.Request, device identi
 	if keep {
 		w.Header().Set(sessionHeader, id)
 	}
-	if v := r.Header.Values(repairHeader); len(v) == 1 && v[0] == repairVersion {
-		a.sender.repair = new(repairEncoder)
-		w.Header().Set(repairHeader, repairVersion)
+	if len(repair) == 1 {
+		if repair[0] == retryVersion {
+			a.sender.retry = newRetryPeer()
+		} else {
+			a.sender.repair = new(repairEncoder)
+		}
+		w.Header().Set(repairHeader, repair[0])
 	}
 	if ordered {
 		w.Header().Set(deliveryHeader, deliveryVersion)
@@ -76,7 +81,14 @@ func (g *Gateway) serveUDP(w http.ResponseWriter, r *http.Request, device identi
 		closed <- readControl(s, id != "")
 		cancel()
 	}()
-	new(assembler).receivePackets(ctx, s, policy.Extra.UDP, func(dst netip.AddrPort, _, payload []byte) {
+	var receive assembler
+	if r := a.sender.retry; r != nil {
+		receive.retry = r
+		done := make(chan struct{})
+		go func() { defer close(done); r.run(ctx, &a.sender) }()
+		defer func() { a.ready.Store(false); cancel(); <-done }()
+	}
+	receive.receivePackets(ctx, s, policy.Extra.UDP, func(dst netip.AddrPort, _, payload []byte) {
 		u.forward(a, dst, payload)
 	})
 	s.CancelRead(0)

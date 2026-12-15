@@ -105,7 +105,10 @@ func (p *udpPool) attach(ctx context.Context, path *udpTransport, remote, handle
 	if ordered {
 		req.Header.Set(deliveryHeader, deliveryVersion)
 	}
-	if p != nil && p.repair {
+	retry := p != nil && p.retry
+	if retry {
+		req.Header.Set(repairHeader, retryVersion)
+	} else if p != nil && p.repair {
 		req.Header.Set(repairHeader, repairVersion)
 	}
 	setUDPResume(req.Header, handle, epoch, openID)
@@ -125,14 +128,19 @@ func (p *udpPool) attach(ctx context.Context, path *udpTransport, remote, handle
 	if ordered {
 		link.sender.records = &recordWriter{stream: s}
 	}
-	if v := res.Header.Values(repairHeader); len(v) > 0 {
+	if v := res.Header.Values(repairHeader); retry {
+		if len(v) != 1 || v[0] != retryVersion {
+			return nil, ErrDenied
+		}
+		link.sender.retry = newRetryPeer()
+	} else if len(v) > 0 {
 		if p == nil || !p.repair || len(v) != 1 || v[0] != repairVersion {
 			return nil, ErrDenied
 		}
 		link.repair = true
 	}
 	got := res.Header.Get(sessionHeader)
-	if (ordered && handle != "" && got == "") || len(res.Header.Values(sessionHeader)) > 1 || (got != "" && !validHandle(got)) || (epoch != 0 && got != handle) || (handle == "" && got != "") {
+	if ((ordered || retry) && handle != "" && got == "") || len(res.Header.Values(sessionHeader)) > 1 || (got != "" && !validHandle(got)) || (epoch != 0 && got != handle) || (handle == "" && got != "") {
 		return nil, ErrDenied
 	}
 	if !stop() {
@@ -154,17 +162,18 @@ func (p *udpPool) attach(ctx context.Context, path *udpTransport, remote, handle
 }
 
 type udpClient struct {
-	ordered, protected, h2Used    bool
-	parity, recovered, extraBytes uint64
-	pool                          *udpPool
-	extra                         ports.Set
-	receive                       func(netip.AddrPort, []byte) error
-	local                         *net.UDPConn
-	peer                          atomic.Pointer[netip.AddrPort]
-	current                       atomic.Pointer[udpLink]
-	sent, received, dropped       atomic.Uint64
-	split                         atomic.Uint64
-	joined, unpaired              uint64 // Only the current receive worker writes these.
+	ordered, protected, h2Used, selective                bool
+	retrySent, retryRequested, retryReceived, retryExtra uint64
+	parity, recovered, extraBytes                        uint64
+	pool                                                 *udpPool
+	extra                                                ports.Set
+	receive                                              func(netip.AddrPort, []byte) error
+	local                                                *net.UDPConn
+	peer                                                 atomic.Pointer[netip.AddrPort]
+	current                                              atomic.Pointer[udpLink]
+	sent, received, dropped                              atomic.Uint64
+	split                                                atomic.Uint64
+	joined, unpaired                                     uint64 // Only the current receive worker writes these.
 }
 
 func associate(parent context.Context, control net.Conn, expected netip.AddrPort, cfg *tls.Config, config ClientConfig) {
@@ -271,8 +280,13 @@ func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled b
 	var workers sync.WaitGroup
 	rxCtx, cancelRX := context.WithCancel(ctx)
 	if l.sender.records == nil {
+		if r := l.sender.retry; r != nil {
+			c.selective = true
+			workers.Go(func() { r.run(rxCtx, &l.sender) })
+		}
 		workers.Go(func() {
 			var a assembler
+			a.retry = l.sender.retry
 			if l.repair {
 				a.repair = new(repairDecoder)
 				c.protected = true
@@ -344,6 +358,12 @@ func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled b
 		cancelRX()
 		l.close(stalled)
 		workers.Wait()
+		if r := l.sender.retry; r != nil {
+			c.retrySent += r.repeats.Load()
+			c.retryRequested += r.asked.Load()
+			c.retryReceived += r.recovered.Load()
+			c.retryExtra += r.overhead.Load()
+		}
 	}()
 	var tick <-chan time.Time
 	if l.handle != "" {
@@ -474,6 +494,7 @@ func (s *udpStats) log(c *udpClient) {
 		"setupMs": s.setup.Milliseconds(), "initialAlternate": s.initialAlternate, "openRetry": s.openRetry,
 		"durationMs": time.Since(s.started).Milliseconds(), "sent": c.sent.Load(),
 		"received": c.received.Load(), "localDrops": c.dropped.Load(),
+		"udpRetry": c.selective, "retrySent": c.retrySent, "retryRequested": c.retryRequested, "retryReceived": c.retryReceived, "retryExtraBytes": c.retryExtra,
 		"udpStreamH2": c.h2Used, "udpStream": c.ordered, "udpRepair": c.protected, "parityReceived": c.parity, "recovered": c.recovered, "repairBytesReceived": c.extraBytes,
 		"splitSent": c.split.Load(), "reassembled": c.joined, "unpairedFragments": c.unpaired,
 		"resumes": s.resumes, "stalls": s.stalls, "resumable": s.resumable,

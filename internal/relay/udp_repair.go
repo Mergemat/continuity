@@ -6,13 +6,15 @@ import (
 	"sync"
 	"time"
 
+	"continuity.local/continuity/internal/link"
 	"continuity.local/continuity/internal/ports"
 )
 
 // This extension is limited to replies on one negotiated CONNECT
 // attachment. A replacement attachment starts its own sequence space.
 const (
-	repairHeader  = "Continuity-UDP-Repair"
+	repairHeader  = link.UDPRepairHeader
+	retryVersion  = link.UDPRepairRetry
 	repairVersion = "xor6-1"
 	repairCount   = 6
 	repairFirst   = 3

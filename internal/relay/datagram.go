@@ -70,6 +70,7 @@ type packetSender struct {
 	seq     atomic.Uint32
 	split   *atomic.Uint64
 	repair  *repairEncoder
+	retry   *retryPeer
 	records *recordWriter
 }
 
@@ -88,6 +89,12 @@ func (s *packetSender) send(p []byte) error {
 	}
 	if s.repair != nil {
 		return s.repair.send(s, p)
+	}
+	if s.retry != nil {
+		if len(p) < 11 {
+			return io.ErrShortBuffer
+		}
+		return s.retry.send(s, p)
 	}
 	return s.raw(p)
 }
@@ -127,19 +134,20 @@ type assembler struct {
 	packet         []byte
 	halves, joined uint64
 	repair         *repairDecoder
+	retry          *retryPeer
 }
 
 // One outstanding half per slot. Lost halves expire, collisions evict,
-// and neither fragments nor whole packets are ever retransmitted.
+// and any negotiated recovery operates on whole packets.
 func (a *assembler) accept(b []byte, now time.Time) []byte {
 	if len(b) == 0 {
 		return nil
 	}
 	limit := maxPacket
-	if a.repair != nil {
+	if a.repair != nil || a.retry != nil {
 		limit = maxRepair
 	}
-	if b[0] == 0 || a.repair != nil && b[0] >= repairFirst {
+	if b[0] == 0 || a.repair != nil && b[0] >= repairFirst || a.retry != nil && b[0] >= retryData {
 		if len(b) > limit {
 			return nil
 		}
@@ -185,6 +193,10 @@ func (a *assembler) receivePackets(ctx context.Context, stream datagrams, extra 
 		}
 		now := time.Now()
 		packet := a.accept(b, now)
+		if a.retry != nil {
+			a.retry.receive(now, packet, extra, deliver)
+			continue
+		}
 		var recovered []byte
 		if a.repair != nil {
 			packet, recovered = a.repair.accept(packet, now)

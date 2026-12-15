@@ -137,12 +137,16 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			version = deliveryH2
 		}
 		stream, valid := checkDelivery(r.Header, version)
-		if !valid || stream && (len(r.Header.Values("Continuity-UDP")) != 1 || r.Header.Get("Continuity-UDP") != "1") {
+		repair := r.Header.Values(repairHeader)
+		retry := len(repair) == 1 && repair[0] == retryVersion && r.ProtoMajor == 3
+		if !valid || len(repair) != 0 && !retry || (stream || retry) && (len(r.Header.Values("Continuity-UDP")) != 1 || r.Header.Get("Continuity-UDP") != "1") {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		if stream {
 			w.Header().Set(deliveryHeader, version)
+		} else if retry {
+			w.Header().Set(repairHeader, retryVersion)
 		}
 		if r.Header.Get("Continuity-Ports") == "1" {
 			w.Header().Set("Continuity-Ports", "1")

@@ -62,6 +62,32 @@ func TestUDPDeliveryEcho(t *testing.T) {
 	}()
 	pool := newUDPPool(ctx, cfg, "")
 	defer pool.close()
+	pool.retry = true
+	for _, tc := range []struct {
+		echo         []string
+		conflict, ok bool
+	}{
+		{nil, false, false},
+		{[]string{""}, false, false},
+		{[]string{repairVersion}, false, false},
+		{[]string{retryVersion, retryVersion}, false, false},
+		{[]string{retryVersion}, true, false},
+		{[]string{retryVersion}, false, true},
+	} {
+		h := http.Header{repairHeader: tc.echo}
+		if tc.conflict {
+			h.Set(deliveryHeader, deliveryVersion)
+		}
+		responses <- h
+		l, err := pool.open(ctx, cfg, remote.LocalAddr().String(), "", 0, "")
+		if l != nil {
+			l.close(false)
+		}
+		if tc.ok && (l == nil || err != nil || l.sender.retry == nil) || !tc.ok && (!errors.Is(err, ErrDenied) || l != nil) {
+			t.Fatal("invalid selective echo handling", tc.echo)
+		}
+	}
+	pool.retry = false
 	pool.ordered = true
 	responses <- http.Header{deliveryHeader: []string{deliveryVersion}}
 	if l, err := pool.open(ctx, cfg, remote.LocalAddr().String(), "new", 0, ""); !errors.Is(err, ErrDenied) || l != nil {
@@ -115,6 +141,18 @@ func TestUDPStreamConfig(t *testing.T) {
 		_, err := NewNative(t.Context(), NativeConfig{ClientConfig: ClientConfig{UDP: udp}, UDPStream: true, UDPRepair: udp})
 		if err == nil || err.Error() != "UDP stream requires UDP without repair" {
 			t.Fatal("bad delivery settings", err)
+		}
+	}
+}
+
+func TestUDPRetryConfig(t *testing.T) {
+	for _, cfg := range []NativeConfig{
+		{UDPRetry: true},
+		{ClientConfig: ClientConfig{UDP: true}, UDPRetry: true, UDPRepair: true},
+		{ClientConfig: ClientConfig{UDP: true}, UDPRetry: true, UDPStream: true},
+	} {
+		if _, err := NewNative(t.Context(), cfg); err == nil || err.Error() != "UDP retry requires UDP without stream or repair" {
+			t.Fatal("unusable retry options", err)
 		}
 	}
 }

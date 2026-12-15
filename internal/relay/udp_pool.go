@@ -22,6 +22,7 @@ type udpPool struct {
 
 	preferH2  bool // protected by mu, like preferred
 	repair    bool
+	retry     bool
 	ctx       context.Context
 	cancel    context.CancelFunc
 	cfg       *tls.Config

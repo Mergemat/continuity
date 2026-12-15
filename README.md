@@ -17,7 +17,8 @@ a pinned TLS endpoint to desktop clients. The separate
 The [native macOS packet core](PACKET.md) accepts an inherited IP device
 and can send DNS over HTTPS through Exchange. It multiplexes UDP flows
 and supports [per-device port grants](GATEWAY.md#device-port-grants).
-UDP profiles can request [reply repair](GATEWAY.md#optional-udp-reply-repair)
+UDP profiles can request [selective repeats](GATEWAY.md#selective-udp-recovery),
+[reply repair](GATEWAY.md#optional-udp-reply-repair)
 or [ordered delivery](GATEWAY.md#ordered-udp-delivery) with recovery
 between HTTP/3 and HTTP/2. Multiple TCP
 uploads share [one allowance](EXCHANGE.md#upload-pacing) on the uplink.

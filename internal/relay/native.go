@@ -22,6 +22,7 @@ import (
 type NativeConfig struct {
 	ClientConfig
 	UDPStream    bool   `json:"udp_stream,omitempty"`
+	UDPRetry     bool   `json:"udp_retry,omitempty"`
 	UDPRepair    bool   `json:"udp_repair,omitempty"`
 	Extended     bool   `json:"extended_ports,omitempty"`
 	DNSLinkLocal bool   `json:"dns_link_local,omitempty"`
@@ -41,6 +42,9 @@ type Native struct {
 
 func NewNative(ctx context.Context, config NativeConfig) (*Native, error) {
 	c := config.ClientConfig
+	if config.UDPRetry && (!c.UDP || config.UDPRepair || config.UDPStream) {
+		return nil, errors.New("UDP retry requires UDP without stream or repair")
+	}
 	if config.UDPStream && (!c.UDP || config.UDPRepair) {
 		return nil, errors.New("UDP stream requires UDP without repair")
 	}
@@ -70,6 +74,7 @@ func NewNative(ctx context.Context, config NativeConfig) (*Native, error) {
 	if c.UDP {
 		n.udp = newUDPPool(ctx, cfg, c.Interface)
 		n.udp.repair = config.UDPRepair
+		n.udp.retry = config.UDPRetry
 		n.udp.ordered = config.UDPStream
 		if config.UDPStream {
 			n.udp.pinned = pool
@@ -210,7 +215,10 @@ func (n *Native) Check(ctx context.Context) error {
 	var path link.PacketPath
 	var err error
 	ordered := n.udp != nil && n.udp.ordered
-	if ordered {
+	retry := n.udp != nil && n.udp.retry
+	if retry {
+		g, path, err = n.pool.CheckRetryPacket(ctx, n.extended, n.udp)
+	} else if ordered {
 		g, path, err = n.pool.CheckStreamPacket(ctx, n.extended, n.udp)
 	} else {
 		g, err = n.pool.CheckPacket(ctx, n.config.UDP, n.extended, n.udp)
@@ -224,7 +232,7 @@ func (n *Native) Check(ctx context.Context) error {
 			return errors.New("gateway changed port policy during startup")
 		}
 	}
-	if ordered {
+	if ordered || retry {
 		n.udp.mu.Lock()
 		n.udp.preferred, n.udp.preferH2 = path.Address, path.H2
 		n.udp.mu.Unlock()

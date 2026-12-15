@@ -11,6 +11,8 @@ import (
 )
 
 const (
+	UDPRepairHeader   = "Continuity-UDP-Repair"
+	UDPRepairRetry    = "retry-1"
 	UDPDeliveryHeader = "Continuity-UDP-Delivery"
 	UDPDeliveryStream = "stream-1"
 	UDPDeliveryH2     = "stream-h2-1"
@@ -102,17 +104,23 @@ func (p *Pool) RetirePacketH2(remote string, failed *http.Transport) {
 
 // CheckPacket asks the pinned gateway to confirm device permissions.
 func (p *Pool) CheckPacket(parent context.Context, udp, extended bool, datagrams http.RoundTripper) (ports.Grant, error) {
-	g, _, err := p.checkPacket(parent, udp, extended, false, datagrams)
+	g, _, err := p.checkPacket(parent, udp, extended, "", datagrams)
 	return g, err
 }
 
 // CheckStreamPacket requires a matching version on its negotiated
 // transport. A plain UDP grant cannot silently select ordered records.
 func (p *Pool) CheckStreamPacket(parent context.Context, extended bool, datagrams http.RoundTripper) (ports.Grant, PacketPath, error) {
-	return p.checkPacket(parent, true, extended, true, datagrams)
+	return p.checkPacket(parent, true, extended, UDPDeliveryStream, datagrams)
 }
 
-func (p *Pool) checkPacket(parent context.Context, udp, extended, stream bool, datagrams http.RoundTripper) (ports.Grant, PacketPath, error) {
+// CheckRetryPacket accepts only an authenticated HTTP/3 grant with
+// an exact match for selective datagram recovery.
+func (p *Pool) CheckRetryPacket(parent context.Context, extended bool, datagrams http.RoundTripper) (ports.Grant, PacketPath, error) {
+	return p.checkPacket(parent, true, extended, UDPRepairRetry, datagrams)
+}
+
+func (p *Pool) checkPacket(parent context.Context, udp, extended bool, mode string, datagrams http.RoundTripper) (ports.Grant, PacketPath, error) {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	type result struct {
@@ -126,12 +134,12 @@ func (p *Pool) checkPacket(parent context.Context, udp, extended, stream bool, d
 			transport := path.Transport
 			if udp && i == 0 && datagrams != nil {
 				transport = datagrams
-			} else if stream && i == 1 {
+			} else if mode == UDPDeliveryStream && i == 1 {
 				transport = p.H2Transport(path.Address)
 			}
 			go func() {
 				route := PacketPath{path.Address, i == 1}
-				answers <- result{checkRoute(ctx, transport, route, udp, extended, stream), route}
+				answers <- result{checkRoute(ctx, transport, route, udp, extended, mode), route}
 			}()
 		}
 	}
@@ -148,7 +156,7 @@ func (p *Pool) checkPacket(parent context.Context, udp, extended, stream bool, d
 	return ports.Grant{}, PacketPath{}, errors.New("no authenticated gateway granted requested packet access")
 }
 
-func checkRoute(ctx context.Context, transport http.RoundTripper, path PacketPath, udp, extended, stream bool) *ports.Grant {
+func checkRoute(ctx context.Context, transport http.RoundTripper, path PacketPath, udp, extended bool, mode string) *ports.Grant {
 	if transport == nil {
 		return nil
 	}
@@ -162,7 +170,13 @@ func checkRoute(ctx context.Context, transport http.RoundTripper, path PacketPat
 	if extended {
 		req.Header.Set("Continuity-Ports", "1")
 	}
-	if stream {
+	if mode == UDPRepairRetry {
+		if path.H2 {
+			return nil
+		}
+		req.Header.Set(UDPRepairHeader, UDPRepairRetry)
+	}
+	if mode == UDPDeliveryStream {
 		version := UDPDeliveryStream
 		if path.H2 {
 			// Give independently delivered QUIC streams a head start.
@@ -181,17 +195,28 @@ func checkRoute(ctx context.Context, transport http.RoundTripper, path PacketPat
 		return nil
 	}
 	resp.Body.Close()
-	if stream {
+	if mode == UDPRepairRetry {
+		return parseRetryGrant(resp, extended)
+	}
+	if mode == UDPDeliveryStream {
 		return parseStreamGrant(resp, extended, path.H2)
 	}
 	return parseGrant(resp, udp, extended)
 }
 
 func parseGrant(r *http.Response, udp, extended bool) *ports.Grant {
-	if len(r.Header.Values(UDPDeliveryHeader)) != 0 {
+	if len(r.Header.Values(UDPDeliveryHeader)) != 0 || len(r.Header.Values(UDPRepairHeader)) != 0 {
 		return nil
 	}
 	return packetPermissions(r, udp, extended)
+}
+
+func parseRetryGrant(r *http.Response, extended bool) *ports.Grant {
+	v := r.Header.Values(UDPRepairHeader)
+	if r.ProtoMajor != 3 || len(v) != 1 || v[0] != UDPRepairRetry || len(r.Header.Values(UDPDeliveryHeader)) != 0 {
+		return nil
+	}
+	return packetPermissions(r, true, extended)
 }
 
 func parseStreamGrant(r *http.Response, extended, h2 bool) *ports.Grant {
@@ -200,7 +225,7 @@ func parseStreamGrant(r *http.Response, extended, h2 bool) *ports.Grant {
 	if h2 {
 		want, version = 2, UDPDeliveryH2
 	}
-	if r.ProtoMajor != want || len(v) != 1 || v[0] != version || len(r.Header.Values("Continuity-UDP-Repair")) != 0 {
+	if r.ProtoMajor != want || len(v) != 1 || v[0] != version || len(r.Header.Values(UDPRepairHeader)) != 0 {
 		return nil
 	}
 	return packetPermissions(r, true, extended)
