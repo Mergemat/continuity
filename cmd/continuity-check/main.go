@@ -37,6 +37,7 @@ func run() error {
 	fallback := flag.String("fallback-ip", "", "check only, retry TCP on this IP of the other family")
 	device := flag.String("interface", "", "check only, bind test sockets to this macOS interface")
 	ips := flag.String("ips", "127.0.0.1,::1", "comma-separated server IPs for keygen")
+	v2 := flag.Bool("v2", false, "race HTTP/3 and HTTP/2 with independently retryable parts")
 	h2 := flag.Bool("h2", false, "use HTTP/2 on both paths")
 	pad := flag.Bool("pad", false, "pad interactive messages (enable on both ends)")
 	mode := flag.String("mode", "", "keygen, serve or check")
@@ -58,7 +59,7 @@ func run() error {
 	if *mode != "serve" && *mode != "check" {
 		return errors.New("specify -mode keygen, serve or check")
 	}
-	if *size < 1 || *size > 256 || *wait <= 0 || *lifetime <= 0 || *primary == *standby {
+	if *size < 1 || *size > 256 || *wait <= 0 || *lifetime <= 0 || (!*v2 && *primary == *standby) {
 		return errors.New("invalid size, timeout or address pair")
 	}
 	serve := *mode == "serve"
@@ -83,6 +84,15 @@ func run() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), *lifetime)
 	defer cancel()
+	if *v2 {
+		if *h2 || *pad || *fallback != "" || *wait <= 2*time.Second {
+			return errors.New("v2 selects its own transports and requires timeout > 2s")
+		}
+		if serve {
+			return serveExchange(ctx, creds, *primary, *standby)
+		}
+		return checkExchange(ctx, creds, *primary, *standby, opts, *wait, *size<<20, *cut)
+	}
 	if *h2 {
 		creds.NextProtos = []string{"h2"}
 	}
@@ -279,6 +289,23 @@ func (p pipeEnd) Close() error      { return errors.Join(p.PipeReader.Close(), p
 func (p pipeEnd) CloseWrite() error { return p.PipeWriter.Close() }
 
 func check(ctx context.Context, pair continuity.Pair, n int, cut, h2 bool) error {
+	family := func(c *tls.Conn) string {
+		if c.RemoteAddr().(*net.TCPAddr).IP.To4() != nil {
+			return "IPv4"
+		}
+		return "IPv6"
+	}
+	return exercise(ctx, n, cut, func(ctx context.Context, ep pipeEnd) error {
+		if h2 {
+			return pair.BridgeHTTP2(ctx, ep, false)
+		}
+		return pair.Bridge(ctx, ep)
+	}, func() { pair.Primary.NetConn().Close() }, func() map[string]any {
+		return map[string]any{"primaryFamily": family(pair.Primary), "standbyFamily": family(pair.Standby), "http2": h2, "padded": pair.Padding}
+	})
+}
+
+func exercise(ctx context.Context, n int, cut bool, run func(context.Context, pipeEnd) error, drop func(), stats func() map[string]any) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	in, send := io.Pipe()
@@ -286,32 +313,27 @@ func check(ctx context.Context, pair continuity.Pair, n int, cut, h2 bool) error
 	defer send.Close()
 	defer receive.Close()
 	result := make(chan error, 1)
-	go func() {
-		if h2 {
-			result <- pair.BridgeHTTP2(ctx, pipeEnd{in, out}, false)
-			return
-		}
-		result <- pair.Bridge(ctx, pipeEnd{in, out})
-	}()
-	// Verify a round trip before fault injection so both paths have finished
-	// their TLS handshakes and the primary has carried application data.
+	go func() { result <- run(ctx, pipeEnd{in, out}) }()
+	// Complete a round trip before fault injection.
 	start := time.Now()
 	if _, err := send.Write([]byte{42}); err != nil {
-		return err
+		cancel()
+		return errors.Join(err, <-result)
 	}
 	var response [1]byte
 	if _, err := io.ReadFull(receive, response[:]); err != nil || response[0] != 42 {
-		return errors.New("initial echo failed")
+		cancel()
+		return errors.Join(errors.New("initial echo failed"), err, <-result)
 	}
 	ping := time.Since(start)
 	if cut {
-		pair.Primary.NetConn().Close()
+		drop()
 	}
 	start = time.Now()
 	want := sha256.New()
 	sent := make(chan error, 1)
 	go func() {
-		_, err := io.CopyN(io.MultiWriter(send, want), rand.Reader, int64(n))
+		_, err := io.CopyBuffer(io.MultiWriter(send, want), io.LimitReader(rand.Reader, int64(n)), make([]byte, 128<<10))
 		send.CloseWithError(err)
 		sent <- err
 	}()
@@ -329,13 +351,11 @@ func check(ctx context.Context, pair continuity.Pair, n int, cut, h2 bool) error
 	if count != int64(n) || !bytes.Equal(want.Sum(nil), got.Sum(nil)) {
 		return errors.New("incomplete or incorrect echo")
 	}
-	family := func(c *tls.Conn) string {
-		if c.RemoteAddr().(*net.TCPAddr).IP.To4() != nil {
-			return "IPv4"
-		}
-		return "IPv6"
-	}
-	return json.NewEncoder(os.Stdout).Encode(map[string]any{
-		"primaryFamily": family(pair.Primary), "standbyFamily": family(pair.Standby),
-		"http2": h2, "padded": pair.Padding, "verifiedBytes": count, "cutPrimary": cut, "initialEchoMs": ping.Milliseconds(), "transferMs": elapsed.Milliseconds(), "echoMbps": float64(n) * 8 / elapsed.Seconds() / 1e6})
+	m := stats()
+	m["verifiedBytes"] = count
+	m["cutPrimary"] = cut
+	m["initialEchoMs"] = ping.Milliseconds()
+	m["transferMs"] = elapsed.Milliseconds()
+	m["echoMbps"] = float64(n) * 8 / elapsed.Seconds() / 1e6
+	return json.NewEncoder(os.Stdout).Encode(m)
 }

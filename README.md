@@ -1,11 +1,12 @@
 # Continuity
 
-Continuity is an experimental Go transport for moving a single byte stream
-between two mutually authenticated TLS connections. An interactive stream
-can keep its local TCP connection open when its primary path stops working.
+Continuity experiments with keeping an interactive byte stream alive when
+a connection fails. [Exchange v2](EXCHANGE.md) uses independently retryable
+HTTP requests across HTTP/3 and HTTP/2. The older v1 protocol uses paired
+TLS connections and a replay window.
 
 The library has no dependency on a particular VPN client, server operator,
-account or network. It uses the Go standard library. The companion command
+account or network. The HTTP/3 adapter uses quic-go. The companion command
 provides an authenticated, single-use echo server and a client for measuring
 a transfer. It does not install a service, change routes or forward traffic
 to third parties.
@@ -44,7 +45,31 @@ primary connection. It sends the requested amount of random data and
 checks the length and SHA-256 of the echo. A successful response reports
 `verifiedBytes`, `initialEchoMs`, `transferMs` and `echoMbps`. The last
 metric counts the payload once even though it travels both ways. TLS
-setup is excluded. Timestamps have millisecond resolution.
+setup is excluded from the throughput interval. Timestamps have millisecond resolution.
+
+## Exchange v2
+
+Use the same test identities as above. In the first terminal run
+
+```sh
+./dist/continuity-check -mode serve -v2 -id .local/server -peer .local/client.pem
+```
+
+Then run this from the repository in the second terminal
+
+```sh
+./dist/continuity-check -mode check -v2 -id .local/client -peer .local/server.pem -mib 8 -cut
+```
+
+The first verified response wins the initial race. The `-primary` address
+is HTTP/3 over UDP. The `-standby` address is HTTP/2 over TCP. They can
+share a port number in v2. Use the same mapping at both ends. Repeat
+without `-cut` for an uninterrupted trial. The v2 client accepts
+`-interface` on macOS and requires a request timeout above two seconds.
+The flags `-h2`, `-pad` and `-fallback-ip` apply only to v1.
+
+See [the wire protocol, retry rules and limitations](EXCHANGE.md) for
+implementation details. The remaining transport examples refer to v1.
 
 ## Streaming HTTP/2
 

@@ -12,7 +12,7 @@ func bindDevice(d *net.Dialer, name string) error {
 	}
 	d.Control = func(network, addr string, raw syscall.RawConn) error {
 		level, key := syscall.IPPROTO_IP, syscall.IP_BOUND_IF
-		if network == "tcp6" {
+		if network == "tcp6" || network == "udp6" {
 			level, key = syscall.IPPROTO_IPV6, syscall.IPV6_BOUND_IF
 		}
 		var setErr error
