@@ -30,16 +30,17 @@ func main() {
 	alternate := flag.String("alternate", "", "second IP:port on the same host")
 	peer := flag.String("peer", "", "client public certificate")
 	id := flag.String("id", "", "new temporary server identity prefix")
+	partial := flag.Bool("partial-frame", false, "delay one frame in each large synthetic download")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := serve(ctx, *listen, *alternate, *peer, *id); err != nil {
+	if err := serve(ctx, *listen, *alternate, *peer, *id, *partial); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func serve(parent context.Context, listen, alternate, peer, id string) error {
+func serve(parent context.Context, listen, alternate, peer, id string, partial bool) error {
 	ctx, cancel := context.WithTimeout(parent, 15*time.Minute)
 	defer cancel()
 	if id == "" || peer == "" {
@@ -129,6 +130,9 @@ func serve(parent context.Context, listen, alternate, peer, id string) error {
 		return err
 	}
 	defer b.Close()
+	if partial {
+		return b.Serve(ctx, cfg, partialGateway{g}, nil)
+	}
 	return b.Serve(ctx, cfg, g, nil)
 }
 

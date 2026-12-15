@@ -103,3 +103,69 @@ that particular failure.
 See [frame recovery](../../EXCHANGE.md#detecting-incomplete-frames)
 for the test command and [diagnostics](../../GATEWAY.md#diagnostics)
 for the additional opt-in fields.
+
+## Controlled incomplete frames on the VPS
+
+This separate trial used one disposable gateway, an isolated app stack
+and a new managed process for each launch. The gateway recorded only
+the initial HTTP version of each injected fault. One client ran at a
+time, so the ordered records can be compared to the final client path.
+The baseline was `51741d5` and the recovery build was `0e5a0e0`. Both
+downloaded 512 KiB of synthetic data, with a 20 s deadline and a
+[nine-second delay](README.md#incomplete-frame-recovery) on a single
+incomplete frame. Each passing transfer verified the challenge, SHA-256,
+exact length, EOF and successful TCP summary.
+
+The address column lists primary and optional alternate families in
+order. All completed transfers used IPv6. A separate IPv4-only launch
+failed admission after five seconds, before any download. No IPv4 path
+authenticated during the dual-address tests. A separate probe below the
+fault threshold recorded 41/45 UDP echoes, a 410 ms median echo RTT,
+a 658 ms p95 and an 8192-byte TCP download in 882 ms.
+
+Times exclude gateway admission. Total runs from the application dial
+through digest receipt. The last four trials also measured the longest
+blocking payload read. This is a different clock from the protocol's
+frame timer. Earlier buffered data can overlap the injection.
+
+| Run | IP | Core | Injected on | Final | Total ms | Longest read ms |
+|---:|---|---|---|---|---:|---:|
+| 1 | 6 | Baseline | h3 | h3 | Timeout | — |
+| 2 | 6 | Recovery | h2 | h3 | 7347 | — |
+| 3 | 6 | Recovery | h2 | h3 | 8507 | — |
+| 4 | 6 | Baseline | h3 | h3 | 15299 | — |
+| 5 | 6 | Baseline | h2 | h2 | 11625 | — |
+| 6 | 6 | Recovery | h2 | h3 | 8029 | — |
+| 7 | 6 | Recovery | h3 | h2 | 15551 | — |
+| 8 | 6 | Baseline | h2 | h2 | 10979 | — |
+| 9 | 4/6 | Recovery | h3 | h2 | 10664 | — |
+| 10 | 6/4 | Recovery | h3 | h2 | 12970 | — |
+| 11 | 6/4 | Baseline | h2 | h2 | 11039 | — |
+| 12 | 4/6 | Baseline | h3 | h3 | 11326 | — |
+| 13 | 4/6 | Baseline | h3 | h3 | 12972 | — |
+| 14 | 4/6 | Recovery | h2 | h3 | 15014 | — |
+| 15 | 6/4 | Baseline | h2 | h2 | 11223 | — |
+| 16 | 6/4 | Recovery | h2 | h3 | 13838 | — |
+| 17 | 6 | Recovery | h2 | h3 | 7541 | 4415 |
+| 18 | 6 | Baseline | h2 | h2 | 9997 | 7207 |
+| 19 | 6 | Baseline | h3 | h3 | 11990 | 9070 |
+| 20 | 6 | Recovery | h3 | h2 | 9577 | 5284 |
+
+The baseline completed 9/10, with one timeout after 360448 bytes.
+Recovery completed 10/10, with one frame timeout and one retry in each
+run. Six moved from HTTP/2 to HTTP/3 and four in the reverse direction.
+Successful transfers had median times of 11.326 s for the baseline
+and 10.121 s for recovery. The timeout is excluded from both timing
+comparisons. The slowest recovery took 15.551 s. Initial transports
+varied, the sample is small and some recovery runs took longer than
+the nearest baseline run. This trial tests continuity during a specific
+fault. It cannot establish a general speed advantage or explain the
+earlier uninstrumented outage.
+
+In runs 17–20 the longest read started at 262144 application bytes.
+The two recovery pauses were 4.415 and 5.284 s. Each corresponding
+maximum protocol frame wait was 4.001 s. The two measures overlap but
+have different start points, so their difference is not a direct
+measurement of handshake latency. With the same fixture on loopback
+the longest read was 9.026 s on the baseline and 3.998 s with recovery.
+The temporary gateway and its files were removed after the trial.

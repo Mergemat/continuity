@@ -18,7 +18,9 @@ trap 'exit 1' HUP INT TERM
 go build -o "$tmp/lab" ./tools/packet-lab
 dist/continuity keygen -id "$tmp/client" >/dev/null
 port=${LAB_PORT:-48723}
-"$tmp/lab" -listen "127.0.0.1:$port" -alternate "[::1]:$port" \
+set --
+if [ -n "${CONTINUITY_LAB_RECOVERY:-}" ]; then set -- -partial-frame; fi
+"$tmp/lab" "$@" -listen "127.0.0.1:$port" -alternate "[::1]:$port" \
     -peer "$tmp/client.pem" -id "$tmp/server" >"$tmp/lab.log" 2>&1 &
 pid=$!
 for i in 1 2 3 4 5 6 7 8 9 10; do
@@ -42,6 +44,6 @@ cat >"$tmp/profile.json" <<JSON
     "stats": true
 }
 JSON
-CONTINUITY_CORE_BINARY="$PWD/dist/continuity-core" \
+CONTINUITY_CORE_BINARY="${CONTINUITY_CORE_BINARY:-$PWD/dist/continuity-core}" \
 CONTINUITY_PACKET_LAB="$tmp/profile.json" CONTINUITY_LAB_TRANSFER=1 \
 go test -v -count=1 -timeout=90s -run '^TestLabRoute$' ./cmd/continuity-core

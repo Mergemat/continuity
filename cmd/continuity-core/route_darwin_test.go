@@ -72,7 +72,7 @@ func TestLabRoute(t *testing.T) {
 	// Wait for the final TCP summary before stopping the managed child.
 	// The application sees EOF before the protocol finishes cleanup.
 	cfg.Stats = true
-	logs := &routeLogs{finished: make(chan bool, 3)}
+	logs := &routeLogs{finished: make(chan routeResult, 3)}
 	cmd.Stderr = logs
 	start := time.Now()
 	if err = cmd.Start(); err != nil {
@@ -99,13 +99,26 @@ func TestLabRoute(t *testing.T) {
 	}
 	t.Logf("ready_ms=%d", time.Since(start).Milliseconds())
 	apps := appStack(t, ctx, wire)
-	t.Run("datagrams", func(t *testing.T) { routeUDP(t, apps) })
+	recovery := os.Getenv("CONTINUITY_LAB_RECOVERY")
 	want := 1
-	t.Run("probe", func(t *testing.T) { routeTCP(t, ctx, apps, 0, 8192) })
-	if os.Getenv("CONTINUITY_LAB_TRANSFER") == "1" {
-		t.Run("down", func(t *testing.T) { routeTCP(t, ctx, apps, 0, 2<<20) })
-		t.Run("up", func(t *testing.T) { routeTCP(t, ctx, apps, 512<<10, 0) })
-		want += 2
+	switch recovery {
+	case "baseline", "check":
+		t.Run("recovery", func(t *testing.T) {
+			elapsed := routeTCP(t, ctx, apps, 0, 512<<10)
+			if recovery == "baseline" && elapsed < 9*time.Second {
+				t.Fatal("baseline finished before the fixture delay, check -partial-frame")
+			}
+		})
+	case "":
+		t.Run("datagrams", func(t *testing.T) { routeUDP(t, apps) })
+		t.Run("probe", func(t *testing.T) { routeTCP(t, ctx, apps, 0, 8192) })
+		if os.Getenv("CONTINUITY_LAB_TRANSFER") == "1" {
+			t.Run("down", func(t *testing.T) { routeTCP(t, ctx, apps, 0, 2<<20) })
+			t.Run("up", func(t *testing.T) { routeTCP(t, ctx, apps, 512<<10, 0) })
+			want += 2
+		}
+	default:
+		t.Fatal("unknown recovery mode")
 	}
 	if t.Failed() {
 		return
@@ -114,9 +127,15 @@ func TestLabRoute(t *testing.T) {
 	defer deadline.Stop()
 	for range want {
 		select {
-		case ok := <-logs.finished:
-			if !ok {
+		case result := <-logs.finished:
+			if !*result.OK {
 				t.Error("verified payload but TCP session did not close cleanly")
+			}
+			if recovery == "check" && (result.FrameTimeouts != 1 || result.Retries < 1 || !result.H2Opened || !result.H3Opened) {
+				t.Error("missing recovery over authenticated reserve")
+			}
+			if recovery == "baseline" && (result.Retries != 0 || result.FrameTimeouts != 0) {
+				t.Error("baseline retried")
 			}
 		case <-deadline.C:
 			t.Fatal("missing final TCP session summary")
@@ -124,11 +143,17 @@ func TestLabRoute(t *testing.T) {
 	}
 }
 
+type routeResult struct {
+	OK                     *bool
+	FrameTimeouts, Retries uint64
+	H2Opened, H3Opened     bool
+}
+
 // os/exec serializes writes and joins the writer before Wait returns.
 type routeLogs struct {
 	Buffer   bytes.Buffer
 	pending  []byte
-	finished chan bool
+	finished chan routeResult
 }
 
 func (l *routeLogs) Write(b []byte) (int, error) {
@@ -139,12 +164,10 @@ func (l *routeLogs) Write(b []byte) (int, error) {
 		if i < 0 {
 			break
 		}
-		var v struct {
-			OK *bool `json:"ok"`
-		}
+		var v routeResult
 		if json.Unmarshal(l.pending[:i], &v) == nil && v.OK != nil {
 			select {
-			case l.finished <- *v.OK:
+			case l.finished <- v:
 			default:
 			}
 		}
@@ -153,7 +176,25 @@ func (l *routeLogs) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-func routeTCP(t *testing.T, ctx context.Context, apps *stack.Stack, up, down int) {
+// Observe the pause the application actually sees, including the handshake
+// of a replacement stream. Skip the initial challenge and final digest.
+type routeReader struct {
+	io.Reader
+	longest       time.Duration
+	offset, total int
+}
+
+func (r *routeReader) Read(b []byte) (int, error) {
+	start := time.Now()
+	n, err := r.Reader.Read(b)
+	if d := time.Since(start); d > r.longest {
+		r.longest, r.offset = d, r.total
+	}
+	r.total += n
+	return n, err
+}
+
+func routeTCP(t *testing.T, ctx context.Context, apps *stack.Stack, up, down int) time.Duration {
 	t.Helper()
 	payload := make([]byte, 40+up)
 	rand.Read(payload)
@@ -183,7 +224,11 @@ func routeTCP(t *testing.T, ctx context.Context, apps *stack.Stack, up, down int
 	}
 	first := time.Since(start)
 	h := sha256.New()
-	n, err := io.CopyN(h, conn, int64(down))
+	body := &routeReader{Reader: conn}
+	n, err := io.CopyN(h, body, int64(down))
+	if down > 0 {
+		t.Logf("longest_read_ms=%d after_bytes=%d", body.longest.Milliseconds(), body.offset)
+	}
 	if err != nil {
 		t.Fatal("download", n, err)
 	}
@@ -195,6 +240,7 @@ func routeTCP(t *testing.T, ctx context.Context, apps *stack.Stack, up, down int
 		t.Fatal("missing EOF", err)
 	}
 	t.Logf("verified up=%d down=%d ack_ms=%d total_ms=%d goodput_mbps=%.3f", up, down, first.Milliseconds(), elapsed.Milliseconds(), float64(up+down)*8/elapsed.Seconds()/1e6)
+	return elapsed
 }
 
 func routeUDP(t *testing.T, apps *stack.Stack) {

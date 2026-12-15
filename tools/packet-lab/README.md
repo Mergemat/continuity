@@ -91,3 +91,40 @@ delivery is recorded even on a passing run. Missing echoes may reflect
 either direction, startup, buffering or a missed deadline. The first
 arrival time and the RTT of the earliest sent packet with a reply can
 differ. See [route trials](RESULTS.md) for one measured example.
+
+## Incomplete frame recovery
+
+On macOS, the following isolated test starts a gateway with
+`-partial-frame` and replaces the usual UDP and TCP suite with one
+512 KiB download through the managed packet core.
+
+```sh
+CONTINUITY_LAB_RECOVERY=check sh tools/packet-lab/loopback.sh
+```
+
+For a remote comparison, start the disposable server in step 2 with
+`-partial-frame`. In step 4 set `CONTINUITY_LAB_RECOVERY=check` for
+the current core. For a pre-recovery core, set
+`CONTINUITY_LAB_RECOVERY=baseline` and point `CONTINUITY_CORE_BINARY`
+at the older executable. Use the same current test harness for both.
+Run one client at a time. Confirm one `partial-frame h2` or
+`partial-frame h3` line per injected fault on the server. Compare it
+with the client summary's `lastPath` on a single-address route.
+
+The fixture waits for at least 256 KiB of framed payload on the initial
+download, then flushes one byte every 250 ms for 36 bytes before
+releasing the rest of that frame. A positive resume cursor bypasses the
+fault. The baseline must take at least nine seconds and finish without
+retrying. The recovery test requires both transports to authenticate,
+one incomplete-frame timeout and at least one retry. Both modes require
+the exact reply, matching digest, EOF and a successful core summary.
+Each download has a 20 s application deadline. Startup failures are
+separate from recovery failures. A normal probe without bulk transfers
+stays below the injection threshold.
+
+For TCP downloads, `longest_read_ms` reports the longest single blocking
+read of the application payload. `after_bytes` gives the payload offset
+when that read began. This excludes the challenge, digest and EOF.
+A wait may span a retry and several network operations. Compare it with
+`maxFrameReadMs`, which covers just one protocol frame. Connection startup
+and the challenge are measured separately by `ready_ms` and `ack_ms`.
