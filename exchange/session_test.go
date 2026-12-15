@@ -116,16 +116,16 @@ func TestReject(t *testing.T) {
 	ep := &memory{src: bytes.NewReader(nil)}
 	s := NewSession(ctx, ep)
 	defer s.Close()
-	if code := s.put(ctx, window, nil); code != 409 {
+	if code := s.put(ctx, window, nil, time.Now()); code != 409 {
 		t.Fatal(code)
 	}
-	if code := s.put(ctx, 0, []byte("a")); code != 204 {
+	if code := s.put(ctx, 0, []byte("a"), time.Now()); code != 204 {
 		t.Fatal(code)
 	}
-	if code := s.put(ctx, 0, []byte("b")); code != 409 {
+	if code := s.put(ctx, 0, []byte("b"), time.Now()); code != 409 {
 		t.Fatal(code)
 	}
-	if code := s.put(ctx, 0, []byte("a")); code != 204 {
+	if code := s.put(ctx, 0, []byte("a"), time.Now()); code != 204 {
 		t.Fatal(code)
 	}
 	if ep.dst.String() != "a" {

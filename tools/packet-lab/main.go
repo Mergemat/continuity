@@ -142,12 +142,27 @@ func serve(parent context.Context, listen, alternate, peer, id string, partial, 
 // bytes plus their checksum. No external application data is accepted.
 func respond(c net.Conn) {
 	defer c.Close()
-	c.SetDeadline(time.Now().Add(75 * time.Second))
+	c.SetDeadline(time.Now().Add(165 * time.Second))
 	var h [40]byte
 	if _, err := io.ReadFull(c, h[:]); err != nil {
 		return
 	}
 	up, down := binary.BigEndian.Uint32(h[32:]), binary.BigEndian.Uint32(h[36:])
+	// The interactive fixture is bounded below the first injection point.
+	// Both sentinel lengths must be present. Echo exactly 96 fixed records.
+	if up == ^uint32(0) && down == ^uint32(0) {
+		c.SetDeadline(time.Now().Add(330 * time.Second))
+		var record [2048]byte
+		for range 96 {
+			if _, err := io.ReadFull(c, record[:]); err != nil {
+				return
+			}
+			if _, err := c.Write(record[:]); err != nil {
+				return
+			}
+		}
+		return
+	}
 	if up > 4<<20 || down > 8<<20 {
 		return
 	}

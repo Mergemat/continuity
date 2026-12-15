@@ -39,7 +39,15 @@ func TestLabRoute(t *testing.T) {
 	if json.Unmarshal(raw, &cfg) != nil || !cfg.Extended || !cfg.UDP || cfg.Interface == "" {
 		t.Fatal("invalid packet lab profile")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 80*time.Second)
+	recovery := os.Getenv("CONTINUITY_LAB_RECOVERY")
+	timeout := 80 * time.Second
+	switch recovery {
+	case "repeat-wan":
+		timeout = 165 * time.Second
+	case "soak":
+		timeout = 340 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
 	if err != nil {
@@ -99,11 +107,16 @@ func TestLabRoute(t *testing.T) {
 	}
 	t.Logf("ready_ms=%d", time.Since(start).Milliseconds())
 	apps := appStack(t, ctx, wire)
-	recovery := os.Getenv("CONTINUITY_LAB_RECOVERY")
 	want := 1
 	switch recovery {
-	case "repeat":
-		t.Run("repeat", func(t *testing.T) { routeTCPWithDeadline(t, ctx, apps, 0, (3<<20)+(128<<10), 70*time.Second) })
+	case "soak":
+		t.Run("soak", func(t *testing.T) { routeSoak(t, ctx, apps) })
+	case "repeat", "repeat-wan":
+		limit := 70 * time.Second
+		if recovery == "repeat-wan" {
+			limit = 150 * time.Second
+		}
+		t.Run("repeat", func(t *testing.T) { routeTCPWithDeadline(t, ctx, apps, 0, (3<<20)+(128<<10), limit) })
 	case "baseline", "check", "hedge":
 		t.Run("recovery", func(t *testing.T) {
 			elapsed := routeTCP(t, ctx, apps, 0, 512<<10)
@@ -133,7 +146,7 @@ func TestLabRoute(t *testing.T) {
 			if !*result.OK {
 				t.Error("verified payload but TCP session did not close cleanly")
 			}
-			if recovery == "repeat" && (result.FrameHedges != 1 || result.HedgeWins != 1 || result.FrameTimeouts != 11 || result.Retries != 11 || !result.H2Opened || !result.H3Opened) {
+			if (recovery == "repeat" || recovery == "repeat-wan") && (result.FrameHedges != 1 || result.HedgeWins != 1 || result.FrameTimeouts != 11 || result.Retries != 11 || !result.H2Opened || !result.H3Opened) {
 				t.Error("expected one overlap and eleven cursor retries")
 			}
 			serial := result.FrameTimeouts == 1 && result.Retries >= 1 && result.HedgeWins == 0
@@ -193,12 +206,17 @@ type routeReader struct {
 	io.Reader
 	longest       time.Duration
 	offset, total int
+	pauses        []time.Duration
 }
 
 func (r *routeReader) Read(b []byte) (int, error) {
 	start := time.Now()
 	n, err := r.Reader.Read(b)
-	if d := time.Since(start); d > r.longest {
+	d := time.Since(start)
+	if d >= time.Second && len(r.pauses) < 32 {
+		r.pauses = append(r.pauses, d.Truncate(time.Millisecond))
+	}
+	if d > r.longest {
 		r.longest, r.offset = d, r.total
 	}
 	r.total += n
@@ -242,7 +260,7 @@ func routeTCPWithDeadline(t *testing.T, ctx context.Context, apps *stack.Stack, 
 	body := &routeReader{Reader: conn}
 	n, err := io.CopyN(h, body, int64(down))
 	if down > 0 {
-		t.Logf("longest_read_ms=%d after_bytes=%d", body.longest.Milliseconds(), body.offset)
+		t.Logf("longest_read_ms=%d after_bytes=%d pauses=%v", body.longest.Milliseconds(), body.offset, body.pauses)
 	}
 	if err != nil {
 		t.Fatal("download", n, err)
@@ -330,4 +348,70 @@ func routeUDP(t *testing.T, apps *stack.Stack) {
 	}
 	slices.Sort(times)
 	t.Logf("echo=%d/%d by_size=%v first_echo_ms=%d first_rtt_ms=%d median_ms=%d p95_ms=%d", len(times), count, sizes, cold, first, times[len(times)/2], times[(95*len(times)-1)/100])
+}
+
+// One application connection across multiple cursor renewals. Keep the
+// entire response below the minimum byte threshold of the fault fixture.
+func routeSoak(t *testing.T, ctx context.Context, apps *stack.Stack) {
+	t.Helper()
+	start := time.Now()
+	dst := tcpip.FullAddress{Addr: netip.MustParseAddr("1.1.1.1"), Port: 8443, NIC: 1}
+	c, err := gonet.DialContextTCP(ctx, apps, dst, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var header [40]byte
+	rand.Read(header[:32])
+	binary.BigEndian.PutUint64(header[32:], ^uint64(0))
+	c.SetDeadline(time.Now().Add(15 * time.Second))
+	if n, err := c.Write(header[:]); err != nil || n != len(header) {
+		t.Fatal("echo open", n, err)
+	}
+	var sent, got [2048]byte
+	var times []int64
+	for i := range 96 {
+		if i == 48 {
+			t.Logf("idle_start_ms=%d", time.Since(start).Milliseconds())
+			select {
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-time.After(100 * time.Second):
+			}
+		}
+		rand.Read(sent[:])
+		binary.BigEndian.PutUint32(sent[:], uint32(i))
+		before := time.Now()
+		c.SetDeadline(before.Add(15 * time.Second))
+		if n, err := c.Write(sent[:]); err != nil || n != len(sent) {
+			t.Fatal("write", i, n, err)
+		}
+		if i == 95 {
+			if err := c.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n, err := io.ReadFull(c, got[:]); err != nil || got != sent {
+			t.Fatal("echo mismatch", i, n, err)
+		}
+		elapsed := time.Since(before)
+		times = append(times, elapsed.Milliseconds())
+		if i == 48 || (i+1)%12 == 0 {
+			t.Logf("verified_records=%d elapsed_ms=%d last_ms=%d", i+1, time.Since(start).Milliseconds(), elapsed.Milliseconds())
+		}
+		if i != 95 && i != 47 && elapsed < time.Second {
+			select {
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-time.After(time.Second - elapsed):
+			}
+		}
+	}
+	if n, err := c.Read(got[:1]); n != 0 || err != io.EOF {
+		t.Fatal("unexpected final bytes", n, err)
+	}
+	t.Logf("record_ms=%v", times)
+	afterIdle := times[48]
+	slices.Sort(times)
+	t.Logf("total_ms=%d after_idle_ms=%d median_ms=%.1f p95_ms=%d max_ms=%d", time.Since(start).Milliseconds(), afterIdle, float64(times[47]+times[48])/2, times[91], times[95])
 }

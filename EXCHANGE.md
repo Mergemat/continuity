@@ -78,9 +78,12 @@ bytes already written locally. The server sends an ordered series of
 four-byte big-endian lengths and payloads of 1 to 32768 bytes. A zero
 length is an idle heartbeat after two seconds. The reserved values
 `0xffffffff` and `0xfffffffe` signal a clean half-close and a request
-renewal respectively. The server requests renewal after approximately
-30 seconds to maintain the gateway lease. A response ending without
-either marker is a transport error.
+renewal respectively. A new upload part or an advance of the acknowledged
+cursor refreshes the gateway lease. To avoid reopening an active
+download, the server requests renewal after about 30 seconds without
+such progress on other requests. Heartbeats and duplicate receipts do
+not postpone renewal. A response ending without either marker is a
+transport error.
 
 A POST to the same path cumulatively acknowledges the committed prefix.
 The sender accepts out-of-order acknowledgements and rejects offsets

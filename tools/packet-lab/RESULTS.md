@@ -252,3 +252,50 @@ address-failover cases with the extra interruptions enabled. The test
 checked a single target dial and byte-exact 1048811-byte TCP echo on
 the interrupted connection. These tests do not exercise mobile hardware
 or measure sustained reliability on a public route.
+
+## Repeated interruptions on a remote route
+
+The macOS core at `377e8da` ran the 3200 KiB challenge against a
+disposable gateway over IPv6. The gateway recorded twelve delayed frames
+alternating between HTTP/3 and HTTP/2, six on each transport. The first
+overlapping read won. Eleven subsequent timeouts triggered eleven retries
+at the committed byte offset. The application verified all 3276800 bytes,
+the challenge digest, EOF and clean session close in the 150 s test.
+
+| Run | Application time | Longest application read |
+|---|---:|---:|
+| Remote, original lease policy | 112.039 s | 7585 ms |
+| Mac loopback, activity-based renewal | 46.150 s | 4002 ms |
+
+The remote core's maximum measured frame read was 4001 ms. A read in the
+application can also include the wait for a replacement request and new
+data. No local write exceeded 2 ms in the remote run. The two environments
+have different round trips and throughput. Their elapsed times cannot
+measure the effect of the renewal change.
+
+## Active traffic and 100 seconds idle
+
+The original gateway asked for a fresh download request approximately
+every 30 seconds. Under a simulated clock it sent the first renewal at
+32 seconds even with an upload every 20 seconds. With four such uploads
+the changed gateway kept the same response open until 110 seconds, 30
+seconds after the last upload. A session with no traffic still renewed
+within 32 seconds. Duplicate parts, duplicate acknowledgements and
+rejected requests did not postpone renewal.
+
+Two sequential runs on the same remote gateway host used the same
+macOS client binary and one TCP session per run. Both finished on
+HTTP/2 over IPv6. Each verified 96 random numbered echoes, including
+48 after a 100 s application pause, followed by EOF and a clean close.
+Both recorded 49 heartbeats, zero frame stalls and zero retries.
+Each echo stream stayed below the first fault threshold of 256 KiB.
+
+| Gateway policy | Requests | Median | p95 | Maximum | First after pause | Replies over 1 s |
+|---|---:|---:|---:|---:|---:|---:|
+| Fixed renewal | 109 | 541.5 ms | 1739 ms | 1877 ms | 576 ms | 9 |
+| Activity-based renewal | 106 | 405.5 ms | 589 ms | 788 ms | 424 ms | 0 |
+
+The second run used three fewer requests. Latencies varied even before
+the first possible renewal. The fixed-policy run already had three
+replies over one second among its first 19 records. These observations
+cannot isolate the effect on latency or predict long-term reliability.

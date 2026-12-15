@@ -56,3 +56,42 @@ func TestRespond(t *testing.T) {
 		})
 	}
 }
+
+func TestBoundedEcho(t *testing.T) {
+	for _, early := range []bool{true, false} {
+		client, server := net.Pipe()
+		client.SetDeadline(time.Now().Add(4 * time.Second))
+		done := make(chan struct{})
+		go func() { defer close(done); respond(server) }()
+		var h [40]byte
+		binary.BigEndian.PutUint64(h[32:], ^uint64(0))
+		if _, err := client.Write(h[:]); err != nil {
+			t.Fatal(err)
+		}
+		var record, reply [2048]byte
+		for i := range 96 {
+			record[0] = byte(i)
+			if early && i == 1 {
+				client.Close()
+				break
+			}
+			if _, err := client.Write(record[:]); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.ReadFull(client, reply[:]); err != nil || reply != record {
+				t.Fatal(i, err)
+			}
+		}
+		if !early {
+			if n, err := client.Read(reply[:]); n != 0 || err != io.EOF {
+				t.Fatal("missing EOF", n, err)
+			}
+			client.Close()
+		}
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("stuck target")
+		}
+	}
+}

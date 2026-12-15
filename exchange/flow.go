@@ -26,6 +26,9 @@ const (
 type flowBuffer struct {
 	pages     [flowCredit / pageSize][]byte
 	base, end uint64
+	// The gateway refreshes its lease when a request arrives. Only count
+	// progress on another request, never writes to the current response.
+	lastProgress time.Time
 }
 
 func (f *flowBuffer) append(data []byte) {
@@ -104,6 +107,7 @@ func (s *Session) serveFlow(w http.ResponseWriter, r *http.Request, key string, 
 	}
 	if pos > f.base {
 		f.base = pos
+		f.lastProgress = time.Now()
 		s.signal()
 	}
 	s.mu.Unlock()
@@ -119,7 +123,7 @@ func (s *Session) serveFlow(w http.ResponseWriter, r *http.Request, key string, 
 		return
 	}
 	buf := make([]byte, 4+pageSize)
-	rotate := time.Now().Add(30 * time.Second)
+	opened := time.Now()
 	idle := time.NewTimer(2 * time.Second)
 	defer idle.Stop()
 	for r.Context().Err() == nil && s.ctx.Err() == nil {
@@ -128,12 +132,16 @@ func (s *Session) serveFlow(w http.ResponseWriter, r *http.Request, key string, 
 			s.mu.Unlock()
 			return
 		}
+		renewed := opened
+		if f.lastProgress.After(renewed) {
+			renewed = f.lastProgress
+		}
 		n := f.readAt(buf[4:], pos)
 		eof, change := s.outEOF, s.changed
 		s.mu.Unlock()
 		code := uint32(n)
 		switch {
-		case time.Now().After(rotate):
+		case time.Since(renewed) >= 30*time.Second:
 			code = rotateFrame
 			n = 0
 		case n > 0:

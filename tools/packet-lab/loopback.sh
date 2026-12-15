@@ -20,8 +20,11 @@ dist/continuity keygen -id "$tmp/client" >/dev/null
 port=${LAB_PORT:-48723}
 set --
 alt="[::1]:$port"
+timeout=90s
 case "${CONTINUITY_LAB_RECOVERY:-}" in
     repeat) set -- -repeat-frames; alt= ;;
+    repeat-wan) set -- -repeat-frames; alt=; timeout=180s ;;
+    soak) timeout=360s ;;
     "") ;;
     *) set -- -partial-frame ;;
 esac
@@ -51,4 +54,4 @@ cat >"$tmp/profile.json" <<JSON
 JSON
 CONTINUITY_CORE_BINARY="${CONTINUITY_CORE_BINARY:-$PWD/dist/continuity-core}" \
 CONTINUITY_PACKET_LAB="$tmp/profile.json" CONTINUITY_LAB_TRANSFER=1 \
-go test -v -count=1 -timeout=90s -run '^TestLabRoute$' ./cmd/continuity-core
+go test -v -count=1 -timeout="$timeout" -run '^TestLabRoute$' ./cmd/continuity-core

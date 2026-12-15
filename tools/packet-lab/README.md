@@ -160,3 +160,28 @@ TCP connection must deliver its original random bytes and open the echo
 target exactly once. A successful summary must include one overlapping
 read, one early frame timeout and two retries across both transports.
 The remaining TCP and UDP checks run on the same managed packet core.
+
+## WAN recovery and idle sessions
+
+For the same twelve interruptions with more time for a remote round
+trip, use `CONTINUITY_LAB_RECOVERY=repeat-wan` with a gateway running
+`-repeat-frames`. The application deadline is 150 s. The 3200 KiB
+digest, exact EOF, transport and retry checks are identical to
+`repeat`. Use a Go test timeout of at least 180 s.
+
+To test lease renewal, run the following locally.
+
+```sh
+CONTINUITY_LAB_RECOVERY=soak sh tools/packet-lab/loopback.sh
+```
+
+For a remote test use the same mode with the remote profile and
+`go test -timeout=360s`. Both 32-bit sizes set to all ones select a
+bounded echo in this fixture. A single TCP stream carries 96 numbered
+random 2048-byte records, one outstanding at a time, with at least
+one second between starts and a 100 s application pause after reply 48.
+The gateway still sends heartbeats. Each exchange has a 15 s deadline.
+The test verifies every byte, the final EOF and the core's clean close.
+It reports round trips including the first reply after idle, plus
+the median, nearest-rank p95 and maximum. The 192 KiB reply stream
+stays below the first repeat-fault threshold.

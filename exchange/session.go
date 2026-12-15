@@ -237,7 +237,7 @@ func (s *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(400)
 				return
 			}
-			if status := s.put(r.Context(), 0, b); status != 204 {
+			if status := s.put(r.Context(), 0, b, time.Time{}); status != 204 {
 				w.WriteHeader(status)
 				return
 			}
@@ -270,12 +270,13 @@ func (s *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case "PUT":
+		arrived := time.Now()
 		data, err := io.ReadAll(io.LimitReader(r.Body, chunk+1))
 		if err != nil || len(data) > chunk {
 			w.WriteHeader(400)
 			return
 		}
-		w.WriteHeader(s.put(r.Context(), seq, data))
+		w.WriteHeader(s.put(r.Context(), seq, data, arrived))
 	case "GET":
 		data, status := s.get(r.Context(), seq)
 		if status == 200 {
@@ -291,7 +292,7 @@ func (s *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Session) put(ctx context.Context, n uint64, data []byte) int {
+func (s *Session) put(ctx context.Context, n uint64, data []byte, arrived time.Time) int {
 	digest := sha256.Sum256(data)
 	for {
 		s.mu.Lock()
@@ -311,6 +312,9 @@ func (s *Session) put(ctx context.Context, n uint64, data []byte) int {
 			return 409
 		case p == nil:
 			s.in[n] = &part{data, digest}
+			if s.flow != nil && arrived.After(s.flow.lastProgress) {
+				s.flow.lastProgress = arrived
+			}
 			s.signal()
 		}
 		change := s.changed
