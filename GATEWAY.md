@@ -487,6 +487,10 @@ The receiver releases each accepted packet immediately. It allows
 24 ms for reordering before asking for missing packets, oldest first.
 It asks once per hole. A sender with live entries emits a single
 type 12 after 60 ms of silence so a missing final packet can be noticed.
+The interval starts when all pending original submissions have finished,
+including both halves of any split packet. The marker names the newest
+successfully submitted sequence even when the transport completes writes
+out of order. Reverse-direction gap detection runs while sends wait.
 Only requested gaps remain eligible beyond the 64-packet bitmap, up
 to 1,024 sequence positions. The first original or valid repeat wins.
 A delayed second copy is discarded. No sequence or request crosses

@@ -121,6 +121,9 @@ type retryPeer struct {
 	mu          sync.Mutex
 	rx          retryReceipt
 	tail, prune time.Time
+	sending     int
+	tailID      uint32
+	tailPending bool
 	ended       bool
 	changed     chan struct{}
 	queries     chan retryQuery
@@ -151,9 +154,9 @@ func (r *retryPeer) send(s *packetSender, p []byte) error {
 		return context.Canceled
 	}
 	id := r.cache.remember(now, p)
-	wake := r.tail.IsZero()
-	r.tail = now.Add(retryQuiet)
-	if r.prune.IsZero() {
+	r.sending++
+	wake := r.prune.IsZero()
+	if wake {
 		r.prune = now.Add(retryLifetime)
 	}
 	r.mu.Unlock()
@@ -166,7 +169,28 @@ func (r *retryPeer) send(s *packetSender, p []byte) error {
 	binary.BigEndian.PutUint32(b[1:], id)
 	copy(b[5:], p)
 	r.overhead.Add(5)
-	return s.raw(b[:5+len(p)])
+	err := s.raw(b[:5+len(p)])
+
+	// The transport can block longer than retryQuiet. Count both halves
+	// as one submission, and keep the newest successful ID even if peer
+	// sockets finish in a different order from sequence assignment.
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sending--
+	if r.ended {
+		return err
+	}
+	if err == nil && (!r.tailPending || int32(id-r.tailID) > 0) {
+		r.tailID, r.tailPending = id, true
+	}
+	if r.sending == 0 && r.tailPending {
+		wake := r.tail.IsZero()
+		r.tail = time.Now().Add(retryQuiet)
+		if wake {
+			r.signal()
+		}
+	}
+	return err
 }
 
 // Invalid data must never advance the deduplication window or trigger
@@ -245,10 +269,15 @@ func (r *retryPeer) due(now time.Time) (retryQuery, uint32, bool, time.Time) {
 	tail := !r.tail.IsZero() && !r.tail.After(now)
 	var last uint32
 	if tail || !r.prune.IsZero() && !r.prune.After(now) {
-		var live bool
-		last, live = r.cache.prune(now)
+		_, live := r.cache.prune(now)
 		if tail {
+			// If an earlier timer fired during a send, its completion
+			// will start a fresh quiet interval and wake the worker.
 			r.tail = time.Time{}
+			tail = r.sending == 0
+			if tail {
+				last, r.tailPending = r.tailID, false
+			}
 		}
 		tail = tail && live
 		switch {
