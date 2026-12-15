@@ -304,13 +304,22 @@ The gateway rejects missing sessions and stale epochs. Successful
 reattachment retires the previous request. Neither an expired handle
 nor a delayed resume can create new destination sockets.
 
-The client samples outer QUIC receive counters every 150 ms. When it
-sends application packets but sees no incoming QUIC packets in a sample,
-it sends a single byte `01` on the reliable control stream. The gateway
+The client samples outer QUIC receive counters every 150 ms. It saves
+the receive count after submitting each application packet. A reply
+earlier in the same sample cannot clear a later write. Once an interval
+goes quiet with an outstanding submission or a blocked datagram writer,
+the client sends one byte `01` on the reliable control stream. The gateway
 echoes it. The reply timeout scales with measured round-trip time and
 variation, bounded between 550 ms and four seconds. Idle applications
 generate no periodic probes. A brief interruption may be absorbed by
 QUIC. A silent upstream alone does not require a path change.
+
+A failed probe retires that path for new attachments. If a datagram
+writer is still blocked after canceling the stream and the connection
+has received nothing since the probe, the client closes the stalled
+QUIC connection to release its shared send queue. Sibling streams on
+that connection must also recover. Ordinary stream closure and failed
+probes with incoming connection progress keep siblings connected.
 
 On link failure or probe timeout the client gives the other family
 the same head start as at setup when configured. A single-address
@@ -449,8 +458,10 @@ the same byte ceiling. Idle cleanup releases storage. A sender can send one full
 repeat initially and earns one additional byte per three original
 bytes, including the five-byte packet headers. Unused credit is
 capped at six maximum-size repeats. Splitting and transport overhead
-are outside this budget. Each side has one feedback worker and a
-queue for four requests. Excess requests can be dropped.
+are outside this budget. Each side has a feedback timer and a separate worker draining up to
+four queued replay requests. A delayed replay no longer stops the timer
+from requesting missing data in the reverse direction. Excess requests
+can be dropped. Both workers still share the transport's send queue.
 
 Loss of feedback, a burst beyond the window, queue pressure, a
 slow round trip or a lost repeat can still leave a gap. Repeats

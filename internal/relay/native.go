@@ -211,7 +211,7 @@ func (n *Native) UDP(parent context.Context, conn net.Conn, dst netip.AddrPort) 
 					link.fail()
 					continue
 				}
-				c.sent.Add(1)
+				c.noteSent(link)
 			}
 		})
 	})

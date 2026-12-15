@@ -20,18 +20,33 @@ import (
 )
 
 type udpLink struct {
-	h2     *h2Pipe
-	h2Path *http.Transport
-	repair bool
-	pool   *udpPool
-	path   *udpTransport
-	remote string
-	epoch  uint64
-	conn   *quic.Conn
-	stream *http3.RequestStream
-	handle string
-	sender packetSender
-	failed chan struct{}
+	h2         *h2Pipe
+	h2Path     *http.Transport
+	repair     bool
+	pool       *udpPool
+	path       *udpTransport
+	remote     string
+	epoch      uint64
+	conn       *quic.Conn
+	stream     *http3.RequestStream
+	handle     string
+	sender     packetSender
+	failed     chan struct{}
+	writes     atomic.Int32
+	lastSendRX atomic.Uint64
+}
+
+// A send can block in QUIC's connection-wide datagram queue even after
+// its HTTP stream is canceled. Track all writers, including feedback,
+// so a confirmed silent transport can be closed on a stalled handover.
+func (l *udpLink) SendDatagram(b []byte) error {
+	l.writes.Add(1)
+	defer l.writes.Add(-1)
+	return l.stream.SendDatagram(b)
+}
+
+func (l *udpLink) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+	return l.stream.ReceiveDatagram(ctx)
 }
 
 func (l *udpLink) control(kind byte, wait time.Duration) error {
@@ -157,6 +172,9 @@ func (p *udpPool) attach(ctx context.Context, path *udpTransport, remote, handle
 	}
 	link.epoch = epoch
 	link.handle = got
+	if got != "" && !ordered {
+		link.sender.stream = link
+	}
 	ok = true
 	return link, nil
 }
@@ -225,6 +243,16 @@ func associate(parent context.Context, control net.Conn, expected netip.AddrPort
 	workers.Wait()
 }
 
+// Capture receive progress after the latest completed application write.
+// A reply observed earlier in the same polling interval cannot clear it.
+// This avoids an extra probe after every healthy HTTP/3 burst.
+func (c *udpClient) noteSent(l *udpLink) {
+	if l.conn != nil && l.handle != "" {
+		l.lastSendRX.Store(l.conn.ConnectionStats().PacketsReceived)
+	}
+	c.sent.Add(1)
+}
+
 func (c *udpClient) readLocal(ctx context.Context, expected netip.AddrPort) {
 	var buf [maxPacket + 1]byte
 	for ctx.Err() == nil {
@@ -254,7 +282,7 @@ func (c *udpClient) readLocal(ctx context.Context, expected netip.AddrPort) {
 			link.fail()
 			continue
 		}
-		c.sent.Add(1)
+		c.noteSent(link)
 	}
 }
 
@@ -281,6 +309,7 @@ func (c *udpClient) deliver(src netip.AddrPort, packet, payload []byte) {
 func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled bool) {
 	var workers sync.WaitGroup
 	rxCtx, cancelRX := context.WithCancel(ctx)
+	var probeRX uint64
 	if l.sender.records == nil {
 		if r := l.sender.retry; r != nil {
 			c.selective = true
@@ -359,6 +388,12 @@ func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled b
 		}
 		cancelRX()
 		l.close(stalled)
+		// Closing a stream alone cannot release a blocked QUIC datagram
+		// writer. Retire the underlying connection only after a failed
+		// probe with no receive progress, and only if a writer remains.
+		if stalled && l.pool != nil && l.conn != nil && l.writes.Load() > 0 && l.conn.ConnectionStats().PacketsReceived == probeRX {
+			l.conn.CloseWithError(0, "")
+		}
 		workers.Wait()
 		if r := l.sender.retry; r != nil {
 			c.retrySent += r.repeats.Load()
@@ -405,7 +440,14 @@ func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled b
 		case <-tick:
 			received := activity()
 			now := c.sent.Load()
-			if timeout == nil && now != sent && received == rx {
+			blocked := l.writes.Load() > 0
+			if l.conn != nil && now != sent && !blocked {
+				if after := l.lastSendRX.Load(); after != 0 && received > after {
+					sent = now
+				}
+			}
+			if timeout == nil && (now != sent || blocked) && received == rx {
+				probeRX = received
 				wait := 3 * time.Second
 				if l.h2 == nil {
 					wait = udpProbeTimeout(l.path)
@@ -416,12 +458,8 @@ func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled b
 				timeout = time.After(wait)
 				sent = now
 			}
-			// On H2 a datagram reply may precede a later lost write
-			// in the very same tick. Keep those writes pending until
-			// probed, including writes made while a probe is in flight.
-			if l.h2 == nil {
-				sent = now
-			}
+			// Earlier replies and activity during an outstanding probe
+			// must not discard a later write from this sampling interval.
 			rx = received
 		}
 	}
