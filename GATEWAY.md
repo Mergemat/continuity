@@ -432,14 +432,20 @@ The receiver releases each accepted packet immediately. It allows
 It asks once per hole. A sender with live entries emits a single
 type 12 after 60 ms of silence so a missing final packet can be noticed.
 Only requested gaps remain eligible beyond the 64-packet bitmap, up
-to 256 sequence positions. The first original or valid repeat wins.
+to 1,024 sequence positions. The first original or valid repeat wins.
 A delayed second copy is discarded. No sequence or request crosses
 an attachment boundary.
 
-The sender keeps at most 256 original packets per attachment and
-refuses a repeat once the local packet age reaches 1.5 seconds. Slots
-are lazy. Bytes are cleared on use, replacement, expiry cleanup and
-close. Idle cleanup releases storage. A sender can send one full
+A sender keeps up to 1,024 original packets per attachment and
+refuses a repeat once the local packet age reaches 1.5 seconds.
+Packet storage is capped separately at 1 MiB. Up to 64 pages of
+16 KiB are allocated on demand. Each packet fits wholly within one
+page. The oldest page can be recycled before the sequence limit,
+so the effective history depends on packet size. Slots store the
+page generation to prevent old requests accessing recycled data.
+Payload bytes are cleared on use, replacement, expiry cleanup and
+close. Active senders can reuse up to 16 scrubbed spare pages within
+the same byte ceiling. Idle cleanup releases storage. A sender can send one full
 repeat initially and earns one additional byte per three original
 bytes, including the five-byte packet headers. Unused credit is
 capped at six maximum-size repeats. Splitting and transport overhead

@@ -231,9 +231,9 @@ func (trace lossTrace) compareRetry(t *testing.T, in [][]byte, mode string, paus
 	var asked, repeats uint64
 	if s.retry != nil {
 		asked, repeats = rx.retry.asked.Load(), tx.retry.repeats.Load()
-		// The original profile retains its recovery floor. The rate sweep measures saturation.
-		if asked == 0 || (spacing == 5 && oneWay == 200 && 4*len(restored) < 3*lost) {
-			t.Fatal("missing feedback or fewer than half of burst losses restored")
+		// Require recovery across the rate sweep, retaining the stricter original floor.
+		if asked == 0 || 10*len(restored) < 7*lost || (spacing == 5 && oneWay == 200 && 4*len(restored) < 3*lost) {
+			t.Fatalf("insufficient feedback or recovery: requested %d, restored %d/%d", asked, len(restored), lost)
 		}
 	}
 	slices.Sort(delays)
