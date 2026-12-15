@@ -6,3 +6,5 @@ dist/
 *.pfx
 .env*
 .DS_Store
+
+.integration/

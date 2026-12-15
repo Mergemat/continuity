@@ -1,26 +1,30 @@
 GO ?= go
 DIST ?= dist
+# Pass paths and versions as literal data, including spaces and dollar signs.
+override DIST := $(value DIST)
+export DIST VERSION
 COMMANDS := continuity continuity-check
 HOST_COMMANDS := $(COMMANDS) $(if $(filter Darwin,$(shell uname -s)),continuity-core)
-FLAGS := -trimpath -buildvcs=false -ldflags="-s -w"
+GO_LDFLAGS ?= -s -w
+FLAGS := -trimpath -buildvcs=false -ldflags="$(GO_LDFLAGS)"
 
-.PHONY: test build linux macos
+.PHONY: test build linux macos release
 
 test:
 	$(GO) vet ./...
 	$(GO) test -race -shuffle=on ./...
 
 build:
-	mkdir -p $(DIST)
+	mkdir -p "$$DIST"
 	set -e; for bin in $(HOST_COMMANDS); do \
-		CGO_ENABLED=0 $(GO) build $(FLAGS) -o $(DIST)/$$bin ./cmd/$$bin; \
+		CGO_ENABLED=0 $(GO) build $(FLAGS) -o "$$DIST/$$bin" ./cmd/$$bin; \
 	done
 
 linux:
-	mkdir -p $(DIST)
+	mkdir -p "$$DIST"
 	set -e; for arch in amd64 arm64; do \
 		for bin in $(COMMANDS); do \
-			CGO_ENABLED=0 GOOS=linux GOARCH=$$arch $(GO) build $(FLAGS) -o $(DIST)/$$bin-linux-$$arch ./cmd/$$bin; \
+			CGO_ENABLED=0 GOOS=linux GOARCH=$$arch $(GO) build $(FLAGS) -o "$$DIST/$$bin-linux-$$arch" ./cmd/$$bin; \
 		done; \
 	done
 
@@ -29,8 +33,8 @@ linux:
 macos:
 	@test "$$(uname -s)" = Darwin || { echo 'macos requires macOS signing tools' >&2; exit 1; }
 	@set -eu; \
-	mkdir -p "$(DIST)"; \
-	work=$$(mktemp -d "$(DIST)/.macos-XXXXXXXX"); \
+	mkdir -p "$$DIST"; \
+	work=$$(mktemp -d "$$DIST/.macos-XXXXXXXX"); \
 	trap 'rm -rf "$$work"' EXIT; \
 	mkdir "$$work/macos-universal"; \
 	for bin in $(COMMANDS) continuity-core; do \
@@ -46,8 +50,12 @@ macos:
 	(cd "$$work/macos-universal"; \
 		shasum -a 256 $(COMMANDS) continuity-core > SHA256SUMS; \
 		COPYFILE_DISABLE=1 tar -czf ../continuity-macos-universal.tar.gz $(COMMANDS) continuity-core SHA256SUMS); \
-	mkdir -p "$(DIST)/macos-universal"; \
+	mkdir -p "$$DIST/macos-universal"; \
 	for file in $(COMMANDS) continuity-core SHA256SUMS; do \
-		mv -f "$$work/macos-universal/$$file" "$(DIST)/macos-universal/$$file"; \
+		mv -f "$$work/macos-universal/$$file" "$$DIST/macos-universal/$$file"; \
 	done; \
-	mv -f "$$work/continuity-macos-universal.tar.gz" "$(DIST)/continuity-macos-universal.tar.gz"
+	mv -f "$$work/continuity-macos-universal.tar.gz" "$$DIST/continuity-macos-universal.tar.gz"
+
+release: override VERSION := $(value VERSION)
+release:
+	@tools/release/package.sh

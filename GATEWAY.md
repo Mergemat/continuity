@@ -84,9 +84,12 @@ curl -q --noproxy '*' --fail http://127.0.0.1:18081/test.txt
 3. Generate a unique device identity on each client. Exchange only
    public `.pem` files over an authenticated channel. Compare the printed
    certificate hashes using `openssl x509 -in peer.pem -noout
-   -fingerprint -sha256`. Keep private `.key` files local. The generated
-   test identities expire after seven days. Renewal requires a new
-   identity, public pin distribution and a restart.
+   -fingerprint -sha256`. Keep private `.key` files local. The default
+   certificate lifetime is seven days. Use `continuity keygen -days 90`
+   with the rest of the arguments to choose a lifetime of 1–365 days on
+   each device. Renewal requires a new identity, public pin distribution
+   and a restart. Check the expiry with `openssl x509 -in peer.pem -noout
+   -enddate`.
 4. Add a separate entry to the server's `devices` array per device.
    To authorize web access use `{"certificate":"device.pem","web":true}`.
    In that device's client JSON set `"socks": true`. Choose the local

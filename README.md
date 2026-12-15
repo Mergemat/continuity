@@ -1,7 +1,10 @@
 # Continuity
 
-Continuity experiments with keeping an interactive byte stream alive when
-a connection fails. [Exchange v2](EXCHANGE.md) combines retryable uploads
+[![CI](https://github.com/Mergemat/continuity/actions/workflows/ci.yml/badge.svg)](https://github.com/Mergemat/continuity/actions/workflows/ci.yml)
+
+[Download](https://github.com/Mergemat/continuity/releases) · [Install with Celare](INSTALL.md) · [Gateway](GATEWAY.md) · [Packet core](PACKET.md) · [Measurements](tools/packet-lab/README.md)
+
+Continuity keeps interactive streams open across transport interruptions. [Exchange v2](EXCHANGE.md) combines retryable uploads
 with resumable downloads over HTTP/3 and HTTP/2. The older v1 protocol uses
 paired TLS connections and a replay window.
 
@@ -25,10 +28,10 @@ uploads share [one allowance](EXCHANGE.md#upload-pacing) on the uplink.
 These commands run in the
 foreground and leave system routes to the parent application.
 
-This is a lab prototype. It does not provide system-wide VPN routing,
-traffic concealment, endpoint discovery, or persistence after either process
-restarts. It has not had an independent security review. Do not rely on this
-experiment to protect sensitive traffic.
+The packet integration is experimental. The parent client handles system
+routing. A process restart ends its sessions. This release has no kill
+switch, traffic concealment guarantee or independent security review.
+Keep a separate recovery path during live testing.
 
 ## Try it locally
 
@@ -186,3 +189,24 @@ Keep private profiles and policy outside the library. No default server
 or platform-specific configuration is required.
 
 See [the wire format and failure model](PROTOCOL.md) for details.
+
+## Building a release
+
+Use Go 1.27.5 and the macOS command-line tools. Download and verify
+modules with `go mod download` and `go mod verify`. Run `make test`,
+`make release VERSION=0.1.0` and `sh tools/release/verify.sh 0.1.0 dist`.
+Each executable reports the release version and exact commit with
+`--version`. To refresh dependency notices after a dependency update,
+run `python3 tools/release/notices.py > THIRD_PARTY_NOTICES`.
+
+CI checks Linux x86_64, Linux arm64 and macOS. It runs the race detector,
+local handover fixtures and a pinned Celare integration test. To publish
+a release, commit `docs/releases/vX.Y.Z.md` on main, then push the matching
+`vX.Y.Z` tag. The release job repeats CI and verifies the three archives
+before publishing them with SHA-256 checksums.
+
+## License
+
+Continuity is available under the [GNU General Public License, version 3
+or later](LICENSE) (`GPL-3.0-or-later`). See [third-party notices](THIRD_PARTY_NOTICES)
+for the bundled dependency licenses.

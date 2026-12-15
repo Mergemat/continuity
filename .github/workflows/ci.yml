@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+  GORACE: atexit_sleep_ms=0
+
+jobs:
+  test:
+    name: Test / ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-26]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Verify dependencies and formatting
+        run: |
+          go mod download
+          go mod verify
+          go mod tidy -diff
+          git ls-files -z -- '*.go' | xargs -0 gofmt -l > "$RUNNER_TEMP/gofmt"
+          cat "$RUNNER_TEMP/gofmt"
+          test ! -s "$RUNNER_TEMP/gofmt"
+          python3 tools/release/notices.py | diff -u THIRD_PARTY_NOTICES -
+      - name: Vet and run race tests with loopback recovery
+        run: GOFLAGS=-p=1 UDP_RETRY_LIVE=1 make test
+      - name: Smoke test native commands
+        run: |
+          make build
+          ./dist/continuity --version
+          ./dist/continuity-check --version
+      - name: Check out the Celare compatibility fixture
+        if: runner.os == 'macOS'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Mergemat/celare
+          ref: 61a4443af530b35dd39b67da9a40860bd82cc9e1
+          persist-credentials: false
+          path: .integration/celare
+      - name: Test managed sessions, device grants and failover with Celare
+        if: runner.os == 'macOS'
+        working-directory: .integration/celare
+        run: sh docs/test-packet-core.sh "$GITHUB_WORKSPACE"
+      - name: Exercise the archive build before tagging
+        if: runner.os == 'macOS' && github.ref_type != 'tag'
+        run: |
+          make release VERSION=0.0.0-ci
+          sh tools/release/verify.sh 0.0.0-ci dist
