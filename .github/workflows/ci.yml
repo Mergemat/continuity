@@ -38,8 +38,6 @@ jobs:
           cat "$RUNNER_TEMP/gofmt"
           test ! -s "$RUNNER_TEMP/gofmt"
           python3 tools/release/notices.py | diff -u THIRD_PARTY_NOTICES -
-      - name: Vet and run race tests with loopback recovery
-        run: GOFLAGS=-p=1 UDP_RETRY_LIVE=1 make test
       - name: Smoke test native commands
         run: |
           make build
@@ -50,6 +48,8 @@ jobs:
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: bash tools/release/test-gateway.sh
+      - name: Vet and run race tests with loopback recovery
+        run: GOFLAGS=-p=1 UDP_RETRY_LIVE=1 make test
       - name: Check out the Celare compatibility fixture
         if: runner.os == 'macOS'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

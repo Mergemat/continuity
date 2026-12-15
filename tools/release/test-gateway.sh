@@ -19,7 +19,8 @@ esac
 cd -- "$(dirname -- "$0")/../.."
 root=$PWD
 service=continuity-gateway.service
-home=/opt/continuity-gateway
+parent=
+home=
 unit=/etc/systemd/system/$service
 enabled=/etc/systemd/system/multi-user.target.wants/$service
 ip=192.0.2.241
@@ -44,6 +45,9 @@ cleanup() {
         sudo -n rm -rf -- "$home" || status=1
         sudo -n systemctl daemon-reload || status=1
     fi
+    if [[ -n $parent ]]; then
+        sudo -n rmdir -- "$parent" || status=1
+    fi
     if $alias_added; then
         sudo -n ip address del "$ip/32" dev lo || status=1
     fi
@@ -51,6 +55,7 @@ cleanup() {
     exit "$status"
 }
 trap cleanup EXIT
+trap 'echo "Gateway check failed at line $LINENO" >&2' ERR
 trap 'exit 1' INT TERM HUP
 
 # All modules were cached by CI. No downloads and no external SSH calls.
@@ -68,13 +73,22 @@ sha_amd64=$zero
 sha_arm64=$zero
 if [[ $arch == amd64 ]]; then sha_amd64=$digest; else sha_arm64=$digest; fi
 
-# Replace only the HTTPS fetch with the local archive. Keep the production
-# checksum, extraction, certificate generation, unit and readiness checks.
-python3 -I - "$root/internal/setup/remote.sh" "$archive" > installer.sh <<'PY'
+# The hosted image allows runner writes under /opt. Keep the ownership
+# checks intact and isolate this install under a private root-owned parent.
+parent=$(sudo -n mktemp -d /var/lib/continuity-ci.XXXXXXXX)
+[[ $parent =~ ^/var/lib/continuity-ci\.[[:alnum:]]{8}$ ]] || fail 'invalid test root'
+sudo -n chmod 0755 "$parent"
+home=$parent/continuity-gateway
+
+# Use the local archive, keeping production checksum and extraction checks.
+python3 -I - "$root/internal/setup/remote.sh" "$archive" "$home" > installer.sh <<'PY'
 from pathlib import Path
 import sys
 
 source = Path(sys.argv[1]).read_text()
+if source.count("/opt/continuity-gateway") != 1:
+    raise SystemExit("review the installer's destination before testing")
+source = source.replace("/opt/continuity-gateway", sys.argv[3])
 opener = 'with urllib.request.urlopen(url, timeout=45) as response:'
 if source.count(opener) != 1 or source.count('urlopen') != 1:
     raise SystemExit("review the installer's download path before testing")

@@ -131,6 +131,7 @@ func readSettingsFile(dir string) ([]byte, error) {
 	}
 	return b, nil
 }
+
 func readCelare(dir string) (*celareConfig, error) {
 	b, err := readSettingsFile(dir)
 	if err != nil || b == nil {

@@ -276,8 +276,8 @@ func Run(ctx context.Context, args []string, stdin io.Reader, out io.Writer) err
 	if err := c.run(ctx, &service, errors.New("unable to read Celare service status"), "service", "status"); err != nil || !service.Installed || !service.Running || !service.Reachable {
 		fmt.Fprintln(out, "Before connecting, run celare service install. Replacing an existing service may interrupt an active VPN.")
 	}
-	fmt.Fprintf(out, "Open Celare, select %q and click Connect.\n", o.name)
-	fmt.Fprintf(out, "Or try it with automatic rollback: celare connect %q --confirm 60s\n", o.name)
+	fmt.Fprintf(out, "Select %q in Celare. If already connected, this switches your VPN immediately. Otherwise click Connect.\n", o.name)
+	fmt.Fprintf(out, "To try it with rollback, run celare connect %q --confirm 60s\n", o.name)
 	fmt.Fprintln(out, "Run celare confirm with the returned ID to keep the connection.")
 	return nil
 }
