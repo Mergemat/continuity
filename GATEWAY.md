@@ -268,8 +268,9 @@ authenticated transport. The check consumes no session slot.
 For datagrams, the first CONNECT response timeout scales with the measured round-trip
 time and variation, bounded between 550 ms and three seconds. One
 transport-level retry is allowed within a six-second overall budget.
-It uses the other address when available. A native packet profile with
-one address can reconnect to the same gateway on a fresh transport. Explicit gateway rejections stop setup.
+The untried address gets the first chance on a retry. The client can
+also redial the failed address on a fresh transport if it is the only
+one reachable. Explicit gateway rejections stop setup.
 
 For a new resumable session, the optional `Continuity-UDP-Open` header
 contains a random 128-bit lowercase hex value followed by `.0` on
@@ -313,8 +314,11 @@ QUIC. A silent upstream alone does not require a path change.
 
 On link failure or probe timeout the client gives the other family
 the same head start as at setup when configured. A single-address
-packet client redials its only address. If both handshakes time out it can
-try again within the six-second recovery budget. Only a CONNECT
+packet client redials its only address. For two addresses, the initial
+handshake race during recovery gets 100 ms plus the previous transport's
+probe timeout. If both stay silent, the client reverses the order for a
+fresh race. A dial still in use by other flows is shared. All attempts
+must fit the same six-second recovery budget. Only a CONNECT
 attempt advances the epoch. A lost response allows one new CONNECT
 with a higher epoch, switching addresses when possible.
 There are at most six recovery cycles per minute. A rejection, exhausted

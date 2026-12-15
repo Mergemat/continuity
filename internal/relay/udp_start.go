@@ -70,6 +70,33 @@ func (p *udpPool) race(ctx context.Context, first *udpTransport, primary, other 
 	}
 }
 
+// A failed connection can be on the only reachable family. Give a new
+// handshake there one probe interval after the other family's head start.
+// If both are still unavailable, retry that address first on a fresh dial.
+// No CONNECT has been sent, so the full recovery window is still usable.
+func (p *udpPool) sessionPath(ctx context.Context, primary, other string, previous *udpLink) (*udpTransport, string, error) {
+	if previous == nil {
+		return p.choose(ctx, primary, other)
+	}
+	if other != "" {
+		probe, stop := context.WithTimeout(ctx, udpHeadStart+udpProbeTimeout(previous.path))
+		path, remote, err := p.choose(probe, primary, other)
+		stop()
+		if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			return path, remote, err
+		}
+		primary, other = other, primary
+	}
+	path, remote, err := p.choose(ctx, primary, other)
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		if other != "" {
+			primary, other = other, primary
+		}
+		return p.choose(ctx, primary, other)
+	}
+	return path, remote, err
+}
+
 // Both opening and recovery send at most two serial CONNECT requests.
 // Opening retries share an ID. Resume retries advance the epoch even
 // when the preceding response is lost. Rejections are always final.
@@ -99,15 +126,7 @@ func (p *udpPool) openSession(parent context.Context, c ClientConfig, previous *
 	if p.ordered && p.pinned != nil {
 		return p.openRecords(ctx, primary, other, handle, epoch, opening, previous, stats)
 	}
-	path, remote, err := p.choose(ctx, primary, other)
-	// Retain the recovery window for a short outage affecting both IP
-	// families. No CONNECT has been sent if both handshakes timed out.
-	if previous != nil && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-		if other != "" {
-			primary, other = other, primary
-		}
-		path, remote, err = p.choose(ctx, primary, other)
-	}
+	path, remote, err := p.sessionPath(ctx, primary, other, previous)
 	if err != nil {
 		return nil, err
 	}
@@ -124,16 +143,18 @@ func (p *udpPool) openSession(parent context.Context, c ClientConfig, previous *
 	} else {
 		epoch++
 	}
-	if other == "" || remote == other {
-		other = primary
+	// Prefer the other family, but allow a fresh handshake on the failed
+	// address if it is the only one reachable. Only the winner retries CONNECT.
+	if other != "" && remote == primary {
+		primary, other = other, primary
 	}
 	retry, end := context.WithTimeout(ctx, 3*time.Second)
 	defer end()
-	replacement, err := p.acquire(retry, other)
+	replacement, remote, err := p.choose(retry, primary, other)
 	if err != nil {
 		return nil, err
 	}
-	return p.attach(retry, replacement, other, handle, epoch, opening[1])
+	return p.attach(retry, replacement, remote, handle, epoch, opening[1])
 }
 
 func udpProbeTimeout(path *udpTransport) time.Duration {
