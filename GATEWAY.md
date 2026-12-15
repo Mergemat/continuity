@@ -370,8 +370,9 @@ workers still count toward the association's lifetime. A long transport
 shutdown can delay release of the device slot.
 
 The client samples outer QUIC receive counters every 150 ms. It saves
-the receive count after submitting each application packet. A reply
-earlier in the same sample cannot clear a later write. Once an interval
+the byte and packet counts after submitting each application packet.
+Both must advance to clear a pending write. This keeps a reply delivered
+before the write but counted afterward from hiding a stalled path. Once an interval
 goes quiet with an outstanding submission or a blocked datagram writer,
 the client sends one byte `01` on the reliable control stream. The gateway
 echoes it. The reply timeout scales with measured round-trip time and

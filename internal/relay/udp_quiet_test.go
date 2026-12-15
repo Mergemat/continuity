@@ -11,6 +11,26 @@ import (
 func TestUDPQuietRecovery(t *testing.T)     { testUDPQuietRecovery(t, false) }
 func TestUDPSaturatedRecovery(t *testing.T) { testUDPQuietRecovery(t, true) }
 
+func TestUDPProgressAfterSend(t *testing.T) {
+	var link udpLink
+	if link.progressedAfterSend(5, 2288) {
+		t.Fatal("no send baseline")
+	}
+	// An earlier reply was delivered to the app before the next send.
+	// Its bytes are already accounted for, but packet accounting can lag.
+	link.lastSendRX.Store(5)
+	link.lastSendBytes.Store(2288)
+	if link.progressedAfterSend(6, 2288) {
+		t.Fatal("finishing an old packet cleared a later write")
+	}
+	if link.progressedAfterSend(5, 2320) {
+		t.Fatal("unprocessed datagram cleared a pending write")
+	}
+	if !link.progressedAfterSend(6, 2320) {
+		t.Fatal("missed a new packet after the write")
+	}
+}
+
 func testUDPQuietRecovery(t *testing.T, saturate bool) {
 	l, pool, cfg, target := startLab(t, "v4", 1)
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)

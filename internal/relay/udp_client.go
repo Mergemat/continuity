@@ -20,20 +20,21 @@ import (
 )
 
 type udpLink struct {
-	h2         *h2Pipe
-	h2Path     *http.Transport
-	repair     bool
-	pool       *udpPool
-	path       *udpTransport
-	remote     string
-	epoch      uint64
-	conn       *quic.Conn
-	stream     *http3.RequestStream
-	handle     string
-	sender     packetSender
-	failed     chan struct{}
-	writes     atomic.Int32
-	lastSendRX atomic.Uint64
+	h2            *h2Pipe
+	h2Path        *http.Transport
+	repair        bool
+	pool          *udpPool
+	path          *udpTransport
+	remote        string
+	epoch         uint64
+	conn          *quic.Conn
+	stream        *http3.RequestStream
+	handle        string
+	sender        packetSender
+	failed        chan struct{}
+	writes        atomic.Int32
+	lastSendRX    atomic.Uint64
+	lastSendBytes atomic.Uint64
 }
 
 // A send can block in QUIC's connection-wide datagram queue even after
@@ -248,9 +249,19 @@ func associate(parent context.Context, control net.Conn, expected netip.AddrPort
 // This avoids an extra probe after every healthy HTTP/3 burst.
 func (c *udpClient) noteSent(l *udpLink) {
 	if l.conn != nil && l.handle != "" {
-		l.lastSendRX.Store(l.conn.ConnectionStats().PacketsReceived)
+		stats := l.conn.ConnectionStats()
+		l.lastSendBytes.Store(stats.BytesReceived)
+		l.lastSendRX.Store(stats.PacketsReceived)
 	}
 	c.sent.Add(1)
+}
+
+// QUIC counts bytes on arrival but may deliver a reply to the application
+// before counting its packet. Finishing that packet after the next write
+// cannot establish progress. Bytes alone can include discarded packets.
+func (l *udpLink) progressedAfterSend(packets, bytes uint64) bool {
+	prevPackets, prevBytes := l.lastSendRX.Load(), l.lastSendBytes.Load()
+	return prevPackets != 0 && prevBytes != 0 && packets > prevPackets && bytes > prevBytes
 }
 
 func (c *udpClient) readLocal(ctx context.Context, expected netip.AddrPort) {
@@ -412,15 +423,15 @@ func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled b
 		defer t.Stop()
 		tick = t.C
 	}
-	activity := func() uint64 {
+	activity := func() (packets, bytes uint64) {
 		if l.h2 != nil {
-			return c.received.Load()
+			return c.received.Load(), 0
 		}
 		stats := l.conn.ConnectionStats()
 		c.maxQUICSmoothedRTT = max(c.maxQUICSmoothedRTT, stats.SmoothedRTT)
-		return stats.PacketsReceived
+		return stats.PacketsReceived, stats.BytesReceived
 	}
-	rx := activity()
+	rx, _ := activity()
 	var timeout <-chan time.Time
 	for {
 		select {
@@ -438,13 +449,11 @@ func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled b
 			}
 			timeout = nil
 		case <-tick:
-			received := activity()
+			received, receivedBytes := activity()
 			now := c.sent.Load()
 			blocked := l.writes.Load() > 0
-			if l.conn != nil && now != sent && !blocked {
-				if after := l.lastSendRX.Load(); after != 0 && received > after {
-					sent = now
-				}
+			if l.conn != nil && now != sent && !blocked && l.progressedAfterSend(received, receivedBytes) {
+				sent = now
 			}
 			if timeout == nil && (now != sent || blocked) && received == rx {
 				probeRX = received
