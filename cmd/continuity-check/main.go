@@ -18,7 +18,9 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/netip"
 	"os"
+	"strings"
 	"time"
 
 	"continuity.local/continuity"
@@ -32,6 +34,8 @@ func main() {
 }
 
 func run() error {
+	ips := flag.String("ips", "127.0.0.1,::1", "comma-separated server IPs for keygen")
+	pad := flag.Bool("pad", false, "pad interactive messages (enable on both ends)")
 	mode := flag.String("mode", "", "keygen, serve or check")
 	id := flag.String("id", "", "local certificate and key prefix")
 	peer := flag.String("peer", "", "trusted peer certificate file")
@@ -46,7 +50,7 @@ func run() error {
 		return errors.New("specify -id")
 	}
 	if *mode == "keygen" {
-		return keygen(*id)
+		return keygen(*id, *ips)
 	}
 	if *mode != "serve" && *mode != "check" {
 		return errors.New("specify -mode keygen, serve or check")
@@ -66,6 +70,7 @@ func run() error {
 		return err
 	}
 	pair.Timeout = *wait
+	pair.Padding = *pad
 	if serve {
 		r, w := io.Pipe()
 		return pair.Bridge(ctx, pipeEnd{r, w})
@@ -75,7 +80,15 @@ func run() error {
 
 // The two endpoints generate different identities. Each peer receives
 // only the other endpoint's public certificate through a trusted channel.
-func keygen(id string) error {
+func keygen(id, ips string) error {
+	var addresses []net.IP
+	for _, text := range strings.Split(ips, ",") {
+		ip, err := literalIP(strings.TrimSpace(text))
+		if err != nil {
+			return err
+		}
+		addresses = append(addresses, net.IP(ip.AsSlice()))
+	}
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return err
@@ -84,7 +97,7 @@ func keygen(id string) error {
 	if err != nil {
 		return err
 	}
-	cert := &x509.Certificate{SerialNumber: serial, DNSNames: []string{"continuity.invalid"},
+	cert := &x509.Certificate{SerialNumber: serial, IPAddresses: addresses,
 		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(7 * 24 * time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}}
 	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, key)
@@ -146,7 +159,9 @@ func credentials(id, peer string, server bool) (*tls.Config, error) {
 		cfg.ClientAuth = tls.RequireAndVerifyClientCert
 		cfg.ClientCAs = roots
 	} else {
-		cfg.ServerName = "continuity.invalid"
+		if len(leaf.IPAddresses) == 0 {
+			return nil, errors.New("server certificate requires IP SANs, regenerate with -ips")
+		}
 		cfg.RootCAs = roots
 	}
 	return cfg, nil
@@ -190,6 +205,14 @@ func paths(ctx context.Context, cfg *tls.Config, serve bool, addr [2]string) (co
 	return continuity.Pair{Primary: conns[0], Standby: conns[1]}, nil
 }
 
+func literalIP(text string) (netip.Addr, error) {
+	ip, err := netip.ParseAddr(text)
+	if err != nil || ip.Zone() != "" || ip.Unmap().IsUnspecified() || ip.Unmap().IsMulticast() {
+		return netip.Addr{}, errors.New("expected a unicast IP literal")
+	}
+	return ip.Unmap(), nil
+}
+
 func handshake(ctx context.Context, cfg *tls.Config, serve bool, addr string) (*tls.Conn, error) {
 	var c *tls.Conn
 	if serve {
@@ -206,6 +229,18 @@ func handshake(ctx context.Context, cfg *tls.Config, serve bool, addr string) (*
 		}
 		c = tls.Server(raw, cfg)
 	} else {
+		// Set a verified IP independently on each path. crypto/tls omits
+		// SNI for IP literals and still checks the pinned certificate's IP SAN.
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		ip, err := literalIP(host)
+		if err != nil {
+			return nil, err
+		}
+		cfg = cfg.Clone()
+		cfg.ServerName = ip.String()
 		raw, err := new(net.Dialer).DialContext(ctx, "tcp", addr)
 		if err != nil {
 			return nil, err

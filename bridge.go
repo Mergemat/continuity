@@ -57,13 +57,18 @@ func retire(c *tls.Conn) {
 	c.NetConn().Close()
 }
 
-func readPath(ctx context.Context, c *tls.Conn, index int, binding [32]byte, out chan<- packet) error {
+func readPath(ctx context.Context, c *tls.Conn, index int, binding [32]byte, padding bool, out chan<- packet) error {
 	var proof [32]byte
 	if _, err := io.ReadFull(c, proof[:]); err != nil {
 		return err
 	}
 	if !hmac.Equal(binding[:], proof[:]) {
 		return errors.New("path binding mismatch")
+	}
+	if padding {
+		if err := readPadding(c, len(proof)); err != nil {
+			return err
+		}
 	}
 	if !emit(ctx, out, packet{path: index, ready: true}) {
 		return ctx.Err()
@@ -81,6 +86,11 @@ func readPath(ctx context.Context, c *tls.Conn, index int, binding [32]byte, out
 			}
 			p.data = make([]byte, n)
 			if _, err := io.ReadFull(c, p.data); err != nil {
+				return err
+			}
+		}
+		if padding {
+			if err := readPadding(c, len(header)+len(p.data)); err != nil {
 				return err
 			}
 		}
@@ -180,7 +190,17 @@ func (p Pair) Bridge(parent context.Context, local Endpoint) error {
 	if err != nil {
 		return err
 	}
-	binding := sha256.Sum256(append([]byte("continuity-duplex-v1\x00"), proof...))
+	domain := "continuity-duplex-v1\x00"
+	if p.Padding {
+		domain = "continuity-duplex-padded-v1\x00"
+	}
+	binding := sha256.Sum256(append([]byte(domain), proof...))
+	send := func(c *tls.Conn, b []byte) error {
+		if p.Padding {
+			b = padMessage(b)
+		}
+		return sendRecord(c, p.Timeout, b)
+	}
 	links := [2]*tls.Conn{p.Primary, p.Standby}
 	incoming := make(chan packet, 2*window+4)
 	outbound := make(chan packet)
@@ -192,12 +212,12 @@ func (p Pair) Bridge(parent context.Context, local Endpoint) error {
 	var ready [2]bool
 	for i, c := range links {
 		workers.Go(func() {
-			err := readPath(ctx, c, i, binding, incoming)
+			err := readPath(ctx, c, i, binding, p.Padding, incoming)
 			emit(ctx, incoming, packet{path: i, err: err})
 		})
 	}
 	for i, c := range links {
-		if err := sendRecord(c, p.Timeout, binding[:]); err != nil {
+		if err := send(c, binding[:]); err != nil {
 			failed[i] = err
 			retire(c)
 		}
@@ -228,7 +248,7 @@ func (p Pair) Bridge(parent context.Context, local Endpoint) error {
 			continue
 		}
 		write := func(b []byte) bool {
-			failed[path] = sendRecord(links[path], p.Timeout, b)
+			failed[path] = send(links[path], b)
 			return failed[path] == nil
 		}
 		if !active && ready[path] {

@@ -58,53 +58,60 @@ func transfer(t *testing.T, src, dst *net.TCPConn, msg string) {
 }
 
 func TestInteractive(t *testing.T) {
-	for _, fault := range []string{"healthy", "dead standby", "dropped short request", "lost response", "mid-record cut", "idle then active"} {
-		t.Run(fault, func(t *testing.T) {
-			a, b := links(t)
-			a.Timeout = 250 * time.Millisecond
-			b.Timeout = a.Timeout
-			left, right, done := bridgePair(t, a, b)
-			transfer(t, left, right, "first")
-			transfer(t, right, left, "ready")
-			switch fault {
-			case "dead standby":
-				a.Standby.NetConn().Close()
-			case "dropped short request":
-				for _, c := range []Pair{a, b} {
-					w := c.Primary.NetConn().(*wire)
-					w.drop.Store(true)
-					w.holdClose.Store(true)
+	for _, padding := range []bool{false, true} {
+		for _, fault := range []string{"healthy", "dead standby", "dropped short request", "lost response", "mid-record cut", "idle then active"} {
+			name := fault
+			if padding {
+				name = "padded/" + fault
+			}
+			t.Run(name, func(t *testing.T) {
+				a, b := links(t)
+				a.Padding, b.Padding = padding, padding
+				a.Timeout = 250 * time.Millisecond
+				b.Timeout = a.Timeout
+				left, right, done := bridgePair(t, a, b)
+				transfer(t, left, right, "first")
+				transfer(t, right, left, "ready")
+				switch fault {
+				case "dead standby":
+					a.Standby.NetConn().Close()
+				case "dropped short request":
+					for _, c := range []Pair{a, b} {
+						w := c.Primary.NetConn().(*wire)
+						w.drop.Store(true)
+						w.holdClose.Store(true)
+					}
+				case "lost response":
+					b.Primary.NetConn().(*wire).drop.Store(true)
+				case "mid-record cut":
+					a.Primary.NetConn().(*wire).cut.Store(true)
+				case "idle then active":
+					time.Sleep(2 * a.Timeout)
 				}
-			case "lost response":
-				b.Primary.NetConn().(*wire).drop.Store(true)
-			case "mid-record cut":
-				a.Primary.NetConn().(*wire).cut.Store(true)
-			case "idle then active":
-				time.Sleep(2 * a.Timeout)
-			}
-			start := time.Now()
-			transfer(t, left, right, "ping")
-			transfer(t, right, left, "pong")
-			t.Log("roundtrip", time.Since(start))
-			transfer(t, left, right, string(bytes.Repeat([]byte("data"), 16384)))
-			left.CloseWrite()
-			if all, err := io.ReadAll(right); err != nil || len(all) != 0 {
-				t.Fatalf("half close: %v, extra bytes %d", err, len(all))
-			}
-			transfer(t, right, left, "last response")
-			right.CloseWrite()
-			if all, err := io.ReadAll(left); err != nil || len(all) != 0 {
-				t.Fatalf("end: %v, extra bytes %d", err, len(all))
-			}
-			for range 2 {
-				if err := <-done; err != nil {
-					t.Fatal(err)
+				start := time.Now()
+				transfer(t, left, right, "ping")
+				transfer(t, right, left, "pong")
+				t.Log("roundtrip", time.Since(start))
+				transfer(t, left, right, string(bytes.Repeat([]byte("data"), 16384)))
+				left.CloseWrite()
+				if all, err := io.ReadAll(right); err != nil || len(all) != 0 {
+					t.Fatalf("half close: %v, extra bytes %d", err, len(all))
 				}
-			}
-		})
+				transfer(t, right, left, "last response")
+				right.CloseWrite()
+				if all, err := io.ReadAll(left); err != nil || len(all) != 0 {
+					t.Fatalf("end: %v, extra bytes %d", err, len(all))
+				}
+				for range 2 {
+					if err := <-done; err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+		}
 	}
-}
 
+}
 func TestSimultaneousTransfer(t *testing.T) {
 	a, b := links(t)
 	left, right, done := bridgePair(t, a, b)

@@ -13,26 +13,35 @@ func TestIdentities(t *testing.T) {
 	dir := t.TempDir()
 	alice, bob, eve := filepath.Join(dir, "alice"), filepath.Join(dir, "bob"), filepath.Join(dir, "eve")
 	for _, id := range []string{alice, bob, eve} {
-		if err := keygen(id); err != nil {
+		if err := keygen(id, "127.0.0.1,::1"); err != nil {
 			t.Fatal(err)
 		}
-		if err := keygen(id); err == nil {
+		if err := keygen(id, "127.0.0.1,::1"); err == nil {
 			t.Fatal("overwrote existing identity")
 		}
 		if _, err := credentials(id, id+".pem", true); err == nil {
 			t.Fatal("accepted own certificate")
 		}
 	}
+	wrongIP := filepath.Join(dir, "wrong-ip")
+	if err := keygen(wrongIP, "192.0.2.1"); err != nil {
+		t.Fatal(err)
+	}
 	for _, test := range []struct {
 		name, client, server string
 		valid                bool
 	}{
 		{"verified", alice, bob, true},
+		{"wrong IP", alice, wrongIP, false},
 		{"unknown client", eve, bob, false},
 		{"unknown server", alice, eve, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			clientCfg, err := credentials(test.client, bob+".pem", false)
+			pin := bob
+			if test.server == wrongIP {
+				pin = wrongIP
+			}
+			clientCfg, err := credentials(test.client, pin+".pem", false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -60,11 +69,23 @@ func TestIdentities(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer raw.Close()
-			serverErr := tls.Server(raw, serverCfg).HandshakeContext(ctx)
+			server := tls.Server(raw, serverCfg)
+			serverErr := server.HandshakeContext(ctx)
+			if name := server.ConnectionState().ServerName; name != "" {
+				t.Errorf("unexpected SNI %q", name)
+			}
 			clientErr := <-done
 			if (serverErr == nil && clientErr == nil) != test.valid || ctx.Err() != nil {
 				t.Fatalf("client=%v server=%v", clientErr, serverErr)
 			}
 		})
+	}
+}
+
+func TestLiteralIP(t *testing.T) {
+	for _, host := range []string{"example.com", "::", "0.0.0.0", "ff02::1", "fe80::1%en0", ""} {
+		if _, err := literalIP(host); err == nil {
+			t.Errorf("accepted %q", host)
+		}
 	}
 }

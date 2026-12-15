@@ -108,7 +108,7 @@ func links(t *testing.T) (Pair, Pair) {
 	}
 	a, b := makeLink()
 	c, d := makeLink()
-	return Pair{a, c, 500 * time.Millisecond}, Pair{b, d, 500 * time.Millisecond}
+	return Pair{Primary: a, Standby: c, Timeout: 500 * time.Millisecond}, Pair{Primary: b, Standby: d, Timeout: 500 * time.Millisecond}
 }
 
 func TestContinuity(t *testing.T) {

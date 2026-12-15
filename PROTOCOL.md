@@ -42,6 +42,21 @@ the matching proof before sending application data on a path.
   unblocks outstanding operations. Timeouts should account for measured
   latency and loss. No fixed timeout is optimal for every link.
 
+### Optional padding
+
+Both ends select padding before connecting. With padding enabled, replace
+the interactive proof label with `continuity-duplex-padded-v1`, retaining
+the zero byte and B. A label mismatch fails before application delivery.
+There is no automatic retry with a different mode.
+
+For each proof or frame of L bytes, including its header, sample a fresh
+integer R uniformly from 0 through 127. Append one byte containing R
+and then `127 - (L mod 128) + R` zero bytes. Send the complete message
+inside TLS. A retransmission samples a new R. The receiver validates
+the offset and the zero bytes before accepting the message. Neither the
+length field nor the replay digest includes padding. The largest suffix
+is 255 bytes. TLS can split a message into multiple records.
+
 ## Finite stream mode
 
 The earlier `Send` and `Receive` API is retained for finite, one-way

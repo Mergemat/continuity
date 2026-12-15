@@ -29,6 +29,9 @@ const (
 type Pair struct {
 	Primary, Standby *tls.Conn
 	Timeout          time.Duration
+	// Padding groups message sizes in Bridge. Both ends must agree.
+	// Send and Receive retain their original finite-stream format.
+	Padding bool
 }
 
 var errIdentity = errors.New("continuity needs two verified TLS 1.3 connections to the same peer")

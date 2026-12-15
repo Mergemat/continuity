@@ -50,13 +50,18 @@ setup is excluded. Timestamps have millisecond resolution.
 
 1. Run `make linux` for static Linux amd64 and arm64 binaries. Choose the
    appropriate architecture. The same binary provides both roles.
-2. Generate each identity on the host where it will stay. Exchange only
+2. Generate each identity on the host where it will stay. On the server
+   supply the IPs the client will dial, for example
+   `-mode keygen -id server -ips 192.0.2.1,2001:db8::1`. Replace these
+   documentation addresses with the actual endpoints. The default
+   certificate covers loopback only. Exchange only
    the public `.pem` certificates using an authenticated channel. Compare
    the fingerprint printed by keygen with the received certificate
    using `openssl x509 -in peer.pem -noout -fingerprint -sha256`.
 3. Use a private test network or restrict the two listeners to the test
    client. Run `-mode serve` on one host and `-mode check` on the other.
-   Pass `-primary host:port` and `-standby host:port` in the same order.
+   Pass `-primary IP:port` and `-standby IP:port` in the same order.
+   Enclose IPv6 literals in brackets, for example `[::1]:18444`.
    The server binds those addresses and the client dials them. The server
    accepts one pair per run. A failed handshake can end a run.
 4. Both paths must work at startup. Test an uninterrupted run and then a
@@ -68,6 +73,26 @@ setup is excluded. Timestamps have millisecond resolution.
 Two ports on one address share the same IP failure. To test address loss
 use independently reachable paths to the same running receiver. A second
 unrelated server has no access to the receiver's live stream state.
+
+## Metadata and traffic cost
+
+The check client dials literal IPs. It validates each address against
+the pinned server certificate. This avoids a hostname lookup and omits
+the TLS server name extension. Older DNS-only server certificates need
+replacement. Generate a new server identity under a new prefix and
+distribute its public certificate through the trusted channel.
+
+Add `-pad` to both `serve` and `check` to try message padding. Go callers
+set `Pair.Padding` before calling `Bridge`. Padding is off by default.
+It groups nearby lengths, adding 1 to 255 bytes per proof, data frame,
+half-close or acknowledgement. Small messages can cost many times their
+original size. The option adds no deliberate delay or idle traffic.
+
+Observers still see IP addresses, ports, connection timing, traffic
+volume, parts of the TLS handshake and record lengths. The lack of SNI,
+paired connections and the padding distribution can themselves be
+distinctive. No tests establish resistance to network classification or
+blocking. An IP block can still prevent either handshake.
 
 ## Integration boundary
 
