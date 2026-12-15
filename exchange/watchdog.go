@@ -11,17 +11,18 @@ import (
 // Check for a usable reserve at the stall deadline instead of freezing
 // that decision at request creation.
 type watchdog struct {
-	mu        sync.Mutex
-	timer     *time.Timer
-	last      time.Time
-	partial   time.Time
-	race      *frameRace
-	fired     bool
-	replaying bool
-	interval  time.Duration
-	client    *Client
-	path      int
-	cancel    context.CancelFunc
+	mu            sync.Mutex
+	timer         *time.Timer
+	last          time.Time
+	partial       time.Time
+	fragmentBytes int
+	race          *frameRace
+	fired         bool
+	replaying     bool
+	interval      time.Duration
+	client        *Client
+	path          int
+	cancel        context.CancelFunc
 }
 
 func (c *Client) watch(i int, fast bool, cancel context.CancelFunc) *watchdog {
@@ -50,7 +51,7 @@ func (w *watchdog) enableRecovery(race *frameRace) {
 	if c.Stall > 0 && c.Stall < c.timeout {
 		w.interval = c.Stall
 		w.replaying = false
-		if c.HedgeFrames && c.frameHedges.Load() == 0 {
+		if c.HedgeFrames {
 			w.race = race
 		}
 	}
@@ -64,13 +65,14 @@ func (w *watchdog) progress() {
 	}
 	w.retireHedge()
 	w.partial = time.Time{}
+	w.fragmentBytes = 0
 	w.last = time.Now()
 	if w.timer == nil {
 		w.timer = time.AfterFunc(w.interval, w.tick)
 	} else {
 		after := w.interval
-		if w.race != nil && w.race.stop == nil && w.client.received.Load() > 0 {
-			after /= 2
+		if w.race.eligible(w.client.received.Load()) {
+			after = w.hedgeDelay()
 		}
 		w.timer.Reset(after)
 	}
@@ -79,13 +81,14 @@ func (w *watchdog) progress() {
 // One frame may require many socket reads. Update the silence clock,
 // but keep a fixed start for the first byte of an uncommitted frame.
 // The existing timer is already scheduled no later than either deadline.
-func (w *watchdog) fragment() {
+func (w *watchdog) fragment(n int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.fired {
 		return
 	}
 	now := time.Now()
+	w.fragmentBytes += n
 	if w.partial.IsZero() {
 		w.partial = now
 	} else if (w.interval < w.client.timeout || w.replaying) && !now.Before(w.partial.Add(w.interval)) && w.client.hasReserve(w.path) {
@@ -157,7 +160,7 @@ func (p *progressReader) Read(b []byte) (int, error) {
 	n, err := p.Reader.Read(b)
 	if n > 0 {
 		if p.framed {
-			p.timer.fragment()
+			p.timer.fragment(n)
 		} else {
 			p.timer.progress()
 		}

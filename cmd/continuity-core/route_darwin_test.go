@@ -146,8 +146,8 @@ func TestLabRoute(t *testing.T) {
 			if !*result.OK {
 				t.Error("verified payload but TCP session did not close cleanly")
 			}
-			if (recovery == "repeat" || recovery == "repeat-wan") && (result.FrameHedges != 1 || result.HedgeWins != 1 || result.FrameTimeouts != 11 || result.Retries != 11 || !result.H2Opened || !result.H3Opened) {
-				t.Error("expected one overlap and eleven cursor retries")
+			if (recovery == "repeat" || recovery == "repeat-wan") && (result.FrameHedges != 12 || result.HedgeWins != 12 || result.FrameTimeouts != 0 || result.Retries != 0 || !result.H2Opened || !result.H3Opened) {
+				t.Error("expected twelve winning reserve reads without a serial retry")
 			}
 			serial := result.FrameTimeouts == 1 && result.Retries >= 1 && result.HedgeWins == 0
 			early := result.FrameHedges == 1 && result.HedgeWins == 1 && result.FrameTimeouts == 0 && result.Retries == 0

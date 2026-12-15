@@ -299,3 +299,56 @@ The second run used three fewer requests. Latencies varied even before
 the first possible renewal. The fixed-policy run already had three
 replies over one second among its first 19 records. These observations
 cannot isolate the effect on latency or predict long-term reliability.
+
+## Reusing a successful recovery path
+
+The [repeat fixture](README.md#repeated-stalls-in-one-stream) interrupted
+the same 3200 KiB response size twelve times per run. Each trial had a
+fresh client session. The terminal session summary, byte count, SHA-256
+digests and EOF all passed in every row. Timed retries are distinct
+from overlapping reads.
+
+| Mac loopback | Application time | Longest read | Overlap wins | Timed retries | Requests |
+|---|---:|---:|---:|---:|---:|
+| `6f83a12`, one overlap | 46.138 s | 4000 ms | 1 | 11 | 30 |
+| Rearm after progress | 24.139 s | 2002 ms | 12 | 0 | 30 |
+| Earlier trickle recovery and path comparison | 13.157 s | 1996 ms | 12 | 0 | 30 |
+
+In a separate loopback test without fault injection, all 45 UDP echoes,
+an 8 KiB probe, a 2 MiB download and a 512 KiB upload verified. The
+Celare driver also passed two repetitions of all three packet cases
+with an initial cut and two subsequent interrupted headers.
+
+### Remote IPv6 results in run order
+
+One disposable gateway recorded 60 interruptions across five sequential
+runs. The client used the same profile throughout. The original binary
+used its original test harness. The changed versions required all twelve
+overlaps to win with zero serial retries. Both intermediate builds failed
+that performance check after losing their fifth overlap.
+
+| Client | Application time | Longest read | Overlap wins / attempts | Timed retries | Requests |
+|---|---:|---:|---:|---:|---:|
+| Rearm after progress | 121.412 s | 7613 ms | 4 / 5 | 8 | 33 |
+| `6f83a12` | 82.050 s | 6566 ms | 1 / 1 | 11 | 32 |
+| Earlier trickle recovery | 134.349 s | 8399 ms | 4 / 5 | 8 | 33 |
+| Compare recent winning paths | 47.401 s | 3535 ms | 12 / 12 | 0 | 32 |
+| Same binary, second run | 31.399 s | 2423 ms | 12 / 12 | 0 | 32 |
+
+In the third run the longest successful recovery read on HTTP/3 took
+4401 ms versus 856 ms on HTTP/2. In the fourth run eight recoveries
+used a new request on the current transport. In the fifth run neither
+transport took more than 893 ms to return the first complete recovery
+frame and all twelve recoveries changed transport. Both final runs
+passed with different path choices. The network varied between runs.
+These timings include artificial stalls and cannot establish normal
+throughput, performance on other networks or a fixed speedup. Request
+counts do not measure duplicate bytes in transport buffers.
+
+A separate simulated-clock test gives each replacement a one-second
+delay. Twelve interruptions then take 58 seconds on the original
+client and 25 seconds on the changed client, with 13 download GETs
+in both cases. If the faster transport stops responding entirely,
+the original four-second deadline still leads to a serial retry on the
+other transport. The test checks the exact cursor and contents and
+waits for cancellation of all outstanding reads.

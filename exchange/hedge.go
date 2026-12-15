@@ -9,23 +9,63 @@ import (
 	"time"
 )
 
+// Allow for one frame straddling a credit boundary. After a win the
+// next overlap requires nearly a full credit step of local delivery.
+const hedgeSpacing = ackStep - pageSize
+
+// Keep samples inside one download. Only complete winning reads qualify.
+// Prefer the other transport unless both have won recently and using it
+// would cost at least a quarter of the deadline and twice as much time.
+type resumeSample struct {
+	at   time.Time
+	cost time.Duration
+}
+type resumeHistory [4]resumeSample
+
+func (s *resumeHistory) choose(path int, now time.Time, limit time.Duration) int {
+	if s != nil {
+		a, b := s[path], s[path^1]
+		if now.Sub(a.at) < 30*time.Second && now.Sub(b.at) < 30*time.Second &&
+			b.cost >= limit/4 && b.cost >= 2*a.cost {
+			return path
+		}
+	}
+	return path ^ 1
+}
+
 // A hedged GET reads from the last committed cursor. It never writes
 // locally, acknowledges new data or changes the selected path. The main
 // download goroutine owns the winner after the watchdog has stopped.
 type frameRace struct {
-	parent context.Context
-	stop   context.CancelFunc
-	winner *firstStream
+	parent    context.Context
+	minCursor uint64
+	history   *resumeHistory
+	stop      context.CancelFunc
+	winner    *firstStream
+}
+
+// Zero disables speculation for the remainder of this download.
+func (h *frameRace) eligible(pos uint64) bool {
+	return h != nil && h.stop == nil && h.minCursor != 0 && pos >= h.minCursor
+}
+
+// A proven reserve gets more lead time on a later trickle. Large
+// partial reads retain the ordinary delay, as does the first race.
+func (w *watchdog) hedgeDelay() time.Duration {
+	if w.race.minCursor > 1 && w.fragmentBytes < 1024 {
+		return w.interval / 4
+	}
+	return w.interval / 2
 }
 
 // Called with the watchdog locked. Only the ordinary retry can change
 // addresses. Speculation is limited to the same authenticated endpoint.
 func (w *watchdog) hedge(now time.Time, left time.Duration) time.Duration {
 	h := w.race
-	if h == nil || h.stop != nil || w.partial.IsZero() || w.client.received.Load() == 0 {
+	if w.partial.IsZero() || !h.eligible(w.client.received.Load()) {
 		return left
 	}
-	due := w.interval/2 - now.Sub(w.partial)
+	due := w.hedgeDelay() - now.Sub(w.partial)
 	if due > 0 {
 		return min(left, due)
 	}
@@ -36,7 +76,8 @@ func (w *watchdog) hedge(now time.Time, left time.Duration) time.Duration {
 	ctx, cancel := context.WithCancel(h.parent)
 	h.stop = cancel
 	c.frameHedges.Add(1)
-	go w.fetch(ctx, w.path^1, c.received.Load(), now)
+	path := h.history.choose(w.path, now, w.interval)
+	go w.fetch(ctx, path, c.received.Load(), now)
 	return left
 }
 
@@ -107,7 +148,15 @@ func (w *watchdog) fetch(ctx context.Context, path int, pos uint64, start time.T
 	keep = true
 	res.Body = bufferedFrame{io.MultiReader(bytes.NewReader(frame), res.Body), res.Body}
 	h.winner = &firstStream{path, res, h.stop}
+	if h.history != nil {
+		now := time.Now()
+		h.history[path] = resumeSample{at: now, cost: now.Sub(start)}
+	}
 	if c.TraceDownload {
+		if path == w.path {
+			c.timings.sameTransportWins.Add(1)
+		}
+		c.recordResume(path, start)
 		c.hedgeWait.Store(start.Sub(w.partial).Milliseconds())
 		c.hedgeRead.Store(time.Since(start).Milliseconds())
 	}
@@ -118,7 +167,7 @@ func (w *watchdog) fetch(ctx context.Context, path int, pos uint64, start time.T
 }
 
 // FrameHedges reports speculative requests and accepted replacement
-// streams. Timings are populated only for a winner with tracing enabled.
+// streams. Timings are populated only for the latest winner with tracing enabled.
 func (c *Client) FrameHedges() (attempts, wins uint64, waitMs, readMs int64) {
 	return c.frameHedges.Load(), c.hedgeWins.Load(), c.hedgeWait.Load(), c.hedgeRead.Load()
 }

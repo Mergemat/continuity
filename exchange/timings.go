@@ -5,11 +5,16 @@ import (
 	"time"
 )
 
-// One download goroutine records these values. A diagnostic snapshot may
-// run concurrently. Keep only maxima and counts, never content or IDs.
+// SameTransportWins counts overlapping GETs that recovered on the
+// incumbent transport. Recorded only with tracing enabled.
+func (c *Client) SameTransportWins() uint64 { return c.timings.sameTransportWins.Load() }
+
+// Keep only maxima and counts, never content or IDs.
 type flowTimings struct {
+	sameTransportWins    atomic.Uint64
 	frame, write, credit atomic.Int64
 	heartbeats           atomic.Uint64
+	resume               [4]atomic.Int64
 }
 
 // DownloadTimings returns peak wait times in whole milliseconds. An
@@ -36,4 +41,22 @@ func (f *flowClock) finish() {
 		f.current.Store(ms)
 	}
 	f.current = nil
+}
+
+// ResumeWaits reports the longest successful recovery GET on each path,
+// from dispatch to the first complete data frame. Exclude initial opens,
+// renewals, failed attempts and time spent writing to the local endpoint.
+func (c *Client) ResumeWaits() (ms [4]int64) {
+	for i := range ms {
+		ms[i] = c.timings.resume[i].Load()
+	}
+	return ms
+}
+
+func (c *Client) recordResume(path int, start time.Time) {
+	dst := &c.timings.resume[path]
+	// Only the winning reader records a duration at each cursor.
+	if ms := time.Since(start).Milliseconds(); ms > dst.Load() {
+		dst.Store(ms)
+	}
 }

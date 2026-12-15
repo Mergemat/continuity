@@ -40,8 +40,8 @@ type Client struct {
 	stalls         atomic.Uint64
 	frameTimeouts  atomic.Uint64
 	replayTimeouts atomic.Uint64
-	// HedgeFrames permits a single overlapping cursor GET halfway through a
-	// partial frame timeout. Set before Connect.
+	// HedgeFrames allows a reserve GET before a partial frame
+	// timeout. Only a win and new local progress rearm it. Set before Connect.
 	HedgeFrames            bool
 	frameHedges, hedgeWins atomic.Uint64
 	hedgeWait, hedgeRead   atomic.Int64

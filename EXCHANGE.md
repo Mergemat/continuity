@@ -125,17 +125,16 @@ deadline consumes the existing retry budget for that cursor.
 
 After local delivery and credit enqueue, the next frame again qualifies
 for early recovery. Headers and heartbeats do not move the cursor.
-A new cursor never replenishes the one overlapping GET per download.
 Local write errors still terminate the transfer without replay.
 
 ### Overlapping a cursor read
 
 For a stream that has already delivered data, `Client.HedgeFrames`
-allows one additional GET during the entire download. Both relay
-clients enable it. After half of the early deadline (two seconds by
-default) on an incomplete frame, the client can request the last
-committed offset on the other authenticated transport at the same
-address. This requires cursor support on both paths. Silence before
+allows one additional GET at a time. Both relay clients enable it.
+After half of the early deadline (two seconds by default) on an
+incomplete frame, the client can request the last
+committed offset at the same address. The other authenticated
+transport is the default choice. This requires cursor support on both paths. Silence before
 the first byte, local writes, idle time between frames and a zero
 cursor do not qualify.
 
@@ -148,6 +147,30 @@ and acknowledgements. A heartbeat, partial frame or rejected response
 cannot win. A faster primary cancels the extra GET. If neither completes
 by the original deadline the ordinary retry policy still applies.
 
+After a win, another overlap requires 224 KiB of new local delivery
+from the winning cursor. This allows one 32 KiB frame of variation
+between consecutive 256 KiB credit boundaries. The staged frame
+counts only when the local write succeeds. With a delivered prefix
+of N positive bytes, the number of extra GETs is bounded by
+`1 + floor((N - 1) / 229376)`. The first losing overlap disables all
+further speculation for the download, including across ordinary retries
+and request renewals. The serial retry budget is unchanged.
+
+After a win and the required progress, a later incomplete frame with
+fewer than 1024 bytes including the header can start the reserve at
+one quarter of the deadline (one second by default). A larger fragment
+keeps the half-deadline delay. Neither case extends the deadline for
+the original frame.
+
+When both transports at this address have won a read in the last 30
+seconds, the client compares the most recent time each took to produce
+its first complete frame. It opens a new request on the current
+transport if the other took at least twice as long and consumed at
+least a quarter of the early deadline. This can recover a stalled
+request on a healthy connection. A connection-wide outage still
+uses ordinary failover at the original deadline. Samples are local
+to the download, even when transports are pooled.
+
 The extra reader stages at most one 32 KiB payload plus its header.
 Transport buffers and in-flight duplicate bytes may cost more. The
 server retains the same bounded cursor window and opens no additional
@@ -156,7 +179,7 @@ origin connection. The overlap uses the existing cursor protocol.
 Reproduce the partial-frame, heartbeat and backpressure cases with
 
 ```sh
-go test -race -count=20 -run '^Test(RepeatedRecovery|FrameRace|TrickleResume|DownloadWaits|CursorRetrySkipsLegacy|LivePartialFrame)$' ./exchange ./internal/link
+go test -race -count=20 -run '^Test(HedgeBudget|RepeatedRecovery|FrameRace|TrickleResume|DownloadWaits|CursorRetrySkipsLegacy|LivePartialFrame)$' ./exchange ./internal/link
 ```
 
 The synthetic clock test drips one byte per second into a header or

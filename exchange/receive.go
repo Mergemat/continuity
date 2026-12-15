@@ -45,11 +45,15 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 	timer := c.watch(path, fast, cancel)
 	defer timer.pause()
 	var res *http.Response
+	var resumeStart time.Time
 	if first != nil {
 		res = first.response
 		stop := context.AfterFunc(ctx, first.cancel)
 		defer stop()
 	} else {
+		if !fast && c.TraceDownload {
+			resumeStart = time.Now()
+		}
 		c.attempts.Add(1)
 		res, err = p.Transport.RoundTrip(req)
 		if err != nil {
@@ -70,7 +74,9 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 	body := &progressReader{Reader: res.Body, timer: timer, framed: true}
 	var header [4]byte
 	var rate pace
-	measure := fast && c.SlowDownloadKbps > 0 && c.SlowSwitches() == 0
+	// Each replacement has its own pace window. The first data frame
+	// primes the sample without charging its recovery time.
+	measure := c.SlowDownloadKbps > 0 && c.SlowSwitches() == 0
 	var start time.Time
 	var clock flowClock
 	if c.TraceDownload {
@@ -123,6 +129,10 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 		slow := measure && rate.observe(int(size), time.Since(start), c.SlowDownloadKbps)
 		if c.TraceDownload {
 			clock.finish()
+			if !resumeStart.IsZero() {
+				c.recordResume(path, resumeStart)
+				resumeStart = time.Time{}
+			}
 			clock.begin(&c.timings.write)
 		}
 		if err := writePart(ep, buf[:size]); err != nil {
@@ -173,9 +183,11 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 	if first != nil {
 		path = first.path
 	}
+	var history resumeHistory
+	nextHedge := uint64(1) // require a committed prefix
 	for {
 		before := c.received.Load()
-		race := frameRace{parent: ctx}
+		race := frameRace{parent: ctx, minCursor: nextHedge, history: &history}
 		err := c.receive(ctx, path, ep, updates, buf, tried == 0, first, &race)
 		first = nil
 		if win := race.winner; win != nil {
@@ -183,11 +195,18 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 				win.cancel()
 				win.response.Body.Close()
 			} else {
+				// The winner has staged a frame but has not delivered it.
+				nextHedge = c.received.Load() + hedgeSpacing
 				tried = 1 << path
 				path, first = win.path, win
 				failures = nil
 				continue
 			}
+		}
+		if race.stop != nil {
+			// A losing overlap spends the budget, even across retries
+			// and lease renewals. Only the winning branch above rearms it.
+			nextHedge = 0
 		}
 		if err == nil {
 			return nil

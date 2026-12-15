@@ -385,7 +385,8 @@ After the first frame of at least 4 KiB, the client measures network
 reads in successive windows of at least 96 KiB. Two consecutive windows
 must each take at least half a second and fall below the threshold.
 Heartbeats and frame reads of two seconds or longer reset the sample.
-Local writes and credit queue waits are excluded. Only a verified peer
+Local writes and credit queue waits are excluded. A recovered stream
+starts fresh measurement windows after its first data frame. Only a verified peer
 on the other transport at the same IP that negotiated continuous delivery
 is eligible. The replacement request starts after the last fully written
 frame. The original path remains available for failure recovery.
@@ -411,10 +412,12 @@ For streaming sessions, use these fields to distinguish where time went.
 |---|---|
 | `frameTimeouts` | Early stalls with part of a frame buffered. Included in `stalls`. |
 | `replayTimeouts` | Incomplete frames reaching the full timeout on a retry before any new payload was delivered. Separate from early stalls. |
-| `frameHedges` | Extra cursor GETs started during a partial frame, at most one per session. |
+| `frameHedges` | Extra cursor GETs started during partial frames. Another requires a win and 224 KiB of new local delivery. |
 | `hedgeWins` | Complete replacement frames selected before the ordinary timeout. These count separately from retries and stalls. |
-| `hedgeWaitMs` | On a win, time from the first fragment to launching the extra GET. |
-| `hedgeReadMs` | On a win, time from launch through staging the first verified frame. Includes scheduling, response headers and payload. |
+| `sameTransportWins` | Subset of `hedgeWins` that opened a fresh request on the current transport after comparing recent successful reads. |
+| `hedgeWaitMs` | For the most recent win, time from the first fragment to launching the extra GET. |
+| `maxH3ResumeMs`, `maxH2ResumeMs` | Longest successful recovery GET per transport across both addresses, from dispatch through the first complete data frame. Includes winning overlaps and ordinary retries. Excludes initial opens, renewals, failed reads and time writing locally. |
+| `hedgeReadMs` | For the most recent win, time from launch through staging the first verified frame. Includes scheduling, response headers and payload. |
 | `maxFrameReadMs` | Longest wait for a frame, including header, body and any wait for the sender. Includes interrupted reads and heartbeats. |
 | `maxLocalWriteMs` | Longest time writing a complete data frame to the local endpoint. |
 | `maxCreditQueueMs` | Longest wait for room in the local queue of credit updates. This excludes the remote response. |

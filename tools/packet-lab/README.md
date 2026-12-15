@@ -144,8 +144,12 @@ This uses one loopback address with HTTP/2 and HTTP/3. The temporary
 gateway's `-repeat-frames` option delays one frame after each 256 KiB
 boundary. A replacement GET starts with the next boundary after the
 requested cursor. The test checks a 3200 KiB reply with a 70 s deadline,
-the final digest and EOF, one winning overlap and eleven timed retries.
-With four-second stall detection, expect roughly 46 seconds on loopback.
+the final digest and EOF, twelve winning reserve reads and no serial
+retries. With four-second stall detection, expect roughly 13 seconds on
+loopback. The first reserve starts after two seconds and later trickles
+qualify after one second. A slow reserve can miss this
+strict performance target even if the full payload verifies. Check the
+payload and clean-close results separately.
 
 To test a cut followed by two stalled headers using the Celare driver,
 run the following from a compatible Celare checkout on macOS, adjusting
@@ -159,7 +163,9 @@ This separate test uses local sockets with a simulated tunnel. The first
 TCP connection must deliver its original random bytes and open the echo
 target exactly once. A successful summary must include one overlapping
 read, one early frame timeout and two retries across both transports.
-The remaining TCP and UDP checks run on the same managed packet core.
+The stalls in this fixture are roughly 128 KiB apart, below the 224 KiB
+threshold for a second overlap. The remaining TCP and UDP checks run on
+the same managed packet core.
 
 ## WAN recovery and idle sessions
 

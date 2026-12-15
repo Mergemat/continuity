@@ -166,7 +166,11 @@ func TestLivePartialFrame(t *testing.T) {
 				t.Fatal("payload mismatch")
 			}
 			if tc.hedge {
-				if stats["hedgeWins"] != uint64(1) || stats["frameHedges"] != uint64(1) || stats["hedgeWaitMs"].(int64) < 170 || c.Stalls() != uint64(tc.faults-1) || stats["retries"] != uint64(tc.faults-1) || c.FrameTimeouts() != uint64(tc.faults-1) {
+				minWait := int64(170)
+				if tc.faults > 1 {
+					minWait = 85
+				}
+				if stats["hedgeWins"] != uint64(tc.faults) || stats["frameHedges"] != uint64(tc.faults) || stats["hedgeWaitMs"].(int64) < minWait || c.Stalls() != uint64(0) || stats["retries"] != uint64(0) || c.FrameTimeouts() != uint64(0) {
 					t.Fatal("reserve did not win")
 				}
 			} else if stats["maxFrameReadMs"].(int64) < 340 || c.Stalls() != 1 || stats["frameTimeouts"] != uint64(1) {

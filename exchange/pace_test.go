@@ -32,6 +32,7 @@ func TestSlowStream(t *testing.T) {
 		{"disabled", false, true, false, []int{0}},
 		{"incompatible", true, false, false, []int{0}},
 		{"move once", true, true, false, []int{0, 1}},
+		{"slow after cut", true, true, false, []int{0, 1, 0}},
 		{"failed replacement", true, true, true, []int{0, 1, 0}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -48,7 +49,14 @@ func TestSlowStream(t *testing.T) {
 						}
 						_, raw, _ := strings.Cut(r.URL.Path, "/flow/")
 						pos, err := strconv.Atoi(raw)
-						if err != nil || (len(got) == 0 && pos != 0) || (len(got) > 0 && pos != 7*pageSize) {
+						want := 0
+						if len(got) > 0 {
+							want = 7 * pageSize
+							if tc.name == "slow after cut" {
+								want = pageSize + (len(got)-1)*7*pageSize
+							}
+						}
+						if err != nil || pos != want {
 							t.Fatalf("unexpected offset %q after %v", raw, got)
 						}
 						got = append(got, i)
@@ -60,7 +68,11 @@ func TestSlowStream(t *testing.T) {
 							binary.Write(&body, binary.BigEndian, uint32(pageSize))
 							body.Write(payload[j : j+pageSize])
 						}
-						binary.Write(&body, binary.BigEndian, endFrame)
+						if tc.name == "slow after cut" && len(got) == 1 {
+							body.Truncate(4 + pageSize)
+						} else {
+							binary.Write(&body, binary.BigEndian, endFrame)
+						}
 						resp.StatusCode = 200
 						resp.Header.Set(flowHeader, flowVersion)
 						resp.Body = io.NopCloser(pacedBody{&body})
