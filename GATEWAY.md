@@ -301,9 +301,14 @@ attachment it uses the alternate when only that handshake has completed.
 The HTTP/3 permission check and the first UDP flow can use the same
 authenticated transport. The check consumes no session slot.
 
-For datagrams, the first CONNECT response timeout scales with the measured round-trip
-time and variation, bounded between 550 ms and three seconds. One
-transport-level retry is allowed within a six-second overall budget.
+For datagrams, the first CONNECT response timeout scales with the measured
+round-trip time and variation, bounded between 550 ms and three seconds.
+If a pooled QUIC dial times out before CONNECT, the client can retry the
+handshake once within the original six seconds. With two addresses it
+reverses their order. This also covers a flow joining a nearly expired
+dial. A dial retry sets `openRetry` and `retryCause` without consuming
+an opening ID or a session slot. A CONNECT transport failure can still
+trigger one request retry within the remaining time.
 The untried address gets the first chance on a retry. The client can
 also redial the failed address on a fresh transport if it is the only
 one reachable. Explicit gateway rejections stop setup.

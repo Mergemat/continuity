@@ -73,12 +73,9 @@ func (p *udpPool) race(ctx context.Context, first *udpTransport, primary, other 
 // A failed connection can be on the only reachable family. Give a new
 // handshake there one probe interval after the other family's head start.
 // If both are still unavailable, retry that address first on a fresh dial.
-// No CONNECT has been sent, so the full recovery window is still usable.
-func (p *udpPool) sessionPath(ctx context.Context, primary, other string, previous *udpLink) (*udpTransport, string, error) {
-	if previous == nil {
-		return p.choose(ctx, primary, other)
-	}
-	if other != "" {
+// This consumes the remaining setup time without spending a CONNECT.
+func (p *udpPool) sessionPath(ctx context.Context, primary, other string, previous *udpLink, stats *udpStats) (*udpTransport, string, error) {
+	if previous != nil && other != "" {
 		probe, stop := context.WithTimeout(ctx, udpHeadStart+udpProbeTimeout(previous.path))
 		path, remote, err := p.choose(probe, primary, other)
 		stop()
@@ -88,7 +85,14 @@ func (p *udpPool) sessionPath(ctx context.Context, primary, other string, previo
 		primary, other = other, primary
 	}
 	path, remote, err := p.choose(ctx, primary, other)
+	// Cold flows can join a pooled handshake just before its own timeout.
+	// Give them the same bounded redial as a resume. The parent deadline
+	// and both CONNECT attempt numbers stay unchanged.
 	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		if previous == nil && stats != nil {
+			stats.openRetry = true
+			stats.retryCause = udpFailure(err)
+		}
 		if other != "" {
 			primary, other = other, primary
 		}
@@ -126,7 +130,7 @@ func (p *udpPool) openSession(parent context.Context, c ClientConfig, previous *
 	if p.ordered && p.pinned != nil {
 		return p.openRecords(ctx, primary, other, handle, epoch, opening, previous, stats)
 	}
-	path, remote, err := p.sessionPath(ctx, primary, other, previous)
+	path, remote, err := p.sessionPath(ctx, primary, other, previous, stats)
 	if err != nil {
 		return nil, err
 	}
@@ -138,8 +142,10 @@ func (p *udpPool) openSession(parent context.Context, c ClientConfig, previous *
 	}
 	p.retire(remote, path)
 	if previous == nil {
-		stats.openRetry = true
-		stats.retryCause = udpFailure(err)
+		if stats != nil {
+			stats.openRetry = true
+			stats.retryCause = udpFailure(err)
+		}
 	} else {
 		epoch++
 	}
