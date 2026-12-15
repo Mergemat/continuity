@@ -148,7 +148,7 @@ func TestDownloadWaits(t *testing.T) {
 			case <-updates:
 			}
 		}()
-		if err := c.receive(ctx, 0, ep, updates, make([]byte, pageSize), true, nil, &frameRace{parent: ctx}); err != nil {
+		if err := c.receive(ctx, 0, ep, updates, make([]byte, pageSize), true, true, nil, &frameRace{parent: ctx}); err != nil {
 			t.Fatal(err)
 		}
 		frame, local, queue, hb := c.DownloadTimings()

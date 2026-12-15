@@ -48,7 +48,10 @@ func simulateUploadReadGap(t *testing.T, kibit int) {
 	queue := make(chan *bufferedPUT, window)
 	c := uploadEOFClient(t, bufferedUploadPath(s, queue))
 	c.History = new(PathHistory)
-	data := make([]byte, window*chunk)
+	// In a full replay window a receipt may arrive just after releasing
+	// its queue credit. Leave room for all the 32 and 96 KiB reads
+	// before the first 128 KiB read, regardless of scheduling order.
+	data := make([]byte, (window+1)*chunk)
 	for i := range data {
 		data[i] = byte(i/1024 + i/(256<<10))
 	}
@@ -73,7 +76,7 @@ func simulateUploadReadGap(t *testing.T, kibit int) {
 	q.mu.Unlock()
 	if !src.blocked || src.src.Len() < chunk || !trained {
 		close(src.resume)
-		t.Fatal("failed to train an idle stream")
+		t.Fatalf("failed to train an idle stream: blocked=%t remaining=%d trained=%t", src.blocked, src.src.Len(), trained)
 	}
 	time.Sleep(time.Second)
 	start := time.Now()

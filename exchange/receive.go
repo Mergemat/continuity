@@ -19,7 +19,7 @@ func (c *Client) Streaming() bool {
 
 // A response may outlive the ordinary request timeout. Bound the time
 // without progress, pausing the network watchdog during local writes.
-func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates chan<- uint64, buf []byte, fast bool, first *firstStream, race *frameRace) error {
+func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates chan<- uint64, buf []byte, fast, initial bool, first *firstStream, race *frameRace) error {
 	if first != nil {
 		defer first.response.Body.Close()
 		defer first.cancel()
@@ -43,7 +43,7 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 		return err
 	}
 	req.Header.Set("Cache-Control", "no-store")
-	timer := c.watch(path, fast, cancel)
+	timer := c.watchRequest(path, fast, cancel, initial && fast && first == nil && cursor == 0)
 	defer timer.pause()
 	var res *http.Response
 	var resumeStart time.Time
@@ -193,10 +193,10 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 	}
 	var history resumeHistory
 	nextHedge := uint64(1) // require a committed prefix
-	for {
+	for initial := true; ; initial = false {
 		before := c.received.Load()
 		race := frameRace{parent: ctx, minCursor: nextHedge, history: &history}
-		err := c.receive(ctx, path, ep, updates, buf, tried == 0, first, &race)
+		err := c.receive(ctx, path, ep, updates, buf, tried == 0, initial, first, &race)
 		first = nil
 		if win := race.winner; win != nil {
 			if ctx.Err() != nil || errors.Is(err, errRejected) {

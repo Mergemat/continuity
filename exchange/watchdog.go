@@ -20,7 +20,7 @@ type watchdog struct {
 	race          *frameRace
 	fired         bool
 	replaying     bool
-	shortUpload   bool
+	checkUploads  bool
 	interval      time.Duration
 	client        *Client
 	path          int
@@ -31,12 +31,12 @@ func (c *Client) watch(i int, fast bool, cancel context.CancelFunc) *watchdog {
 	return c.watchRequest(i, fast, cancel, false)
 }
 
-func (c *Client) watchRequest(i int, fast bool, cancel context.CancelFunc, upload bool) *watchdog {
+func (c *Client) watchRequest(i int, fast bool, cancel context.CancelFunc, checkUploads bool) *watchdog {
 	interval := c.timeout
 	if fast && c.Stall > 0 && c.Stall < interval {
 		interval = c.Stall
 	}
-	w := &watchdog{client: c, path: i, interval: interval, cancel: cancel, shortUpload: upload}
+	w := &watchdog{client: c, path: i, interval: interval, cancel: cancel, checkUploads: checkUploads}
 	// A retry can wait the full request timeout for the first complete
 	// frame. Trickle reads must not keep an uncommitted retry alive forever.
 	w.replaying = !fast && c.Stall > 0 && c.Stall < c.timeout
@@ -52,6 +52,13 @@ func (w *watchdog) enableRecovery(race *frameRace) {
 	defer w.mu.Unlock()
 	if w.fired {
 		return
+	}
+	// Initial GET headers end the wait behind queued uploads. Set the new
+	// silence start under the same lock as the shorter deadline so a racing
+	// tick cannot charge the header wait against the first frame.
+	if w.checkUploads {
+		w.checkUploads = false
+		w.last = time.Now()
 	}
 	c := w.client
 	if c.Stall > 0 && c.Stall < c.timeout {
@@ -128,9 +135,9 @@ func (w *watchdog) tick() {
 		return
 	}
 	now := time.Now()
-	// A sequence of small writes can fill a link just like one large
-	// part. Do not replay the entire batch on the interactive deadline.
-	if w.shortUpload && w.client.History != nil && w.client.History.uploads.busy() {
+	// Short writes and the initial flow GET can sit behind a full upload
+	// window. Keep the original start and enforce the hard deadline.
+	if w.checkUploads && w.client.History != nil && w.client.History.uploads.busy() {
 		w.interval = w.client.timeout
 	}
 	limit := w.interval

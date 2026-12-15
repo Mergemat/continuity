@@ -92,7 +92,12 @@ a read or the wait for admission, a larger body is split into ordered
 parts. The last part retains any end-of-input indication. An isolated message of at
 most 1 KiB, the opening prefix and EOF do not consume this budget.
 A burst of short writes can fill the allowance. In that case the
-short request timer yields to the full deadline. When tracing,
+short request timer yields to the full deadline.
+The first cursor GET can sit behind the same queued data. While the
+uplink is busy, the initial wait for its response headers may use the
+ordinary request deadline measured from dispatch. Valid headers restore
+normal frame stall detection immediately. Retries and lease renewals
+keep their own rules, even when the cursor still equals zero. When tracing,
 `maxUploadQueueMs` measures the largest local wait for admission.
 The queue can cost an extra round trip on a new high-latency link.
 
