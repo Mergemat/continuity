@@ -46,6 +46,19 @@ checks the length and SHA-256 of the echo. A successful response reports
 metric counts the payload once even though it travels both ways. TLS
 setup is excluded. Timestamps have millisecond resolution.
 
+## Streaming HTTP/2
+
+Add `-h2` to both commands for the HTTP/2 transport. It uses one
+bidirectional POST per TLS connection. Both peers must negotiate h2 and
+verify the pinned identities as before. There is no HTTP/1 or cleartext
+fallback. Pairing and replay work across the two POST streams. Test with
+and without `-cut`. Adding `-pad` on both ends enables message padding.
+
+This experiment carries one interactive byte stream. It does not implement
+MASQUE, HTTP/3 or a system VPN. A streaming POST with mutual TLS has
+different traffic patterns from ordinary page loads. Using HTTP/2 provides
+no guarantee against traffic classification or blocking.
+
 ## Test on two hosts
 
 1. Run `make linux` for static Linux amd64 and arm64 binaries. Choose the
@@ -73,6 +86,26 @@ setup is excluded. Timestamps have millisecond resolution.
 Two ports on one address share the same IP failure. To test address loss
 use independently reachable paths to the same running receiver. A second
 unrelated server has no access to the receiver's live stream state.
+
+### Mixed IPv4 and IPv6 trials
+
+With `-fallback-ip` on the check client, a path using the other IP family
+gets up to 1.5 seconds to establish TCP. A failed TCP connection gets one
+retry on the fallback IP at the same port. Both server ports must be
+distinct. Make sure the retry port listens on the fallback address and
+the server certificate covers it. A TLS or protocol error terminates
+setup. The fallback is optional and applies only at startup.
+
+The fields `primaryFamily` and `standbyFamily` report the actual sockets.
+Check these before inferring that a trial exercised two different IP
+families. The reported initial echo includes the HTTP/2 exchange when
+enabled. The transfer rate excludes setup.
+
+On macOS the check client can explicitly select a network interface
+with `-interface NAME`. This can send the test **outside the current VPN**
+and expose the interface's public address to the test host. It affects
+only these test sockets. The default uses normal OS routing. Other
+platforms reject an explicit interface.
 
 ## Metadata and traffic cost
 

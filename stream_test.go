@@ -70,12 +70,15 @@ func identity(t *testing.T) (tls.Certificate, *x509.CertPool) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}, roots
 }
 
-func links(t *testing.T) (Pair, Pair) {
+func links(t *testing.T) (Pair, Pair) { t.Helper(); return tlsLinks(t, nil) }
+func tlsLinks(t *testing.T, alpn []string) (Pair, Pair) {
 	t.Helper()
 	serverCert, serverRoots := identity(t)
 	clientCert, clientRoots := identity(t)
 	serverConfig := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{serverCert}, ClientCAs: clientRoots, ClientAuth: tls.RequireAndVerifyClientCert, SessionTicketsDisabled: true}
 	clientConfig := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{clientCert}, RootCAs: serverRoots, ServerName: "test.local"}
+	serverConfig.NextProtos = alpn
+	clientConfig.NextProtos = alpn
 	l, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

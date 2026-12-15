@@ -42,6 +42,23 @@ the matching proof before sending application data on a path.
   unblocks outstanding operations. Timeouts should account for measured
   latency and loss. No fixed timeout is optimal for every link.
 
+### HTTP/2 carriage
+
+`BridgeHTTP2` uses two separate TLS connections with ALPN `h2`. Each
+connection carries a single streaming POST to `/` with status 200.
+Request and response both carry `application/octet-stream`. The server
+flushes its response headers before reading the request body. Both
+directions can then exchange proofs and frames. The authenticated
+connection pair supplies the same exporter inputs as raw mode.
+
+Prefix the selected interactive proof label with `http2-` before hashing.
+HTTP DATA boundaries have no framing significance. Side-specific
+half-close records remain inside the stream. The client waits for the
+server to close after the final acknowledgement, subject to the path
+timeout. Each connection is dedicated to this trial and is retired on
+failure or completion. The diagnostic does not reuse connections or
+support an HTTP intermediary that terminates TLS.
+
 ### Optional padding
 
 Both ends select padding before connecting. With padding enabled, replace

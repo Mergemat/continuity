@@ -57,7 +57,7 @@ func retire(c *tls.Conn) {
 	c.NetConn().Close()
 }
 
-func readPath(ctx context.Context, c *tls.Conn, index int, binding [32]byte, padding bool, out chan<- packet) error {
+func readPath(ctx context.Context, c io.Reader, index int, binding [32]byte, padding bool, out chan<- packet) error {
 	var proof [32]byte
 	if _, err := io.ReadFull(c, proof[:]); err != nil {
 		return err
@@ -174,7 +174,19 @@ func (d *direction) accept(p packet, queue chan<- packet) error {
 // It forwards one interactive stream in both directions until both peers
 // finish, the caller cancels, or neither path can make progress.
 func (p Pair) Bridge(parent context.Context, local Endpoint) error {
+	return p.bridge(parent, local, false, false)
+}
+
+func (p Pair) bridge(parent context.Context, local Endpoint, h2, server bool) error {
 	ctx, cancel := context.WithCancel(parent)
+	var streams [2]*httpStream
+	defer func() {
+		for _, s := range streams {
+			if s != nil {
+				s.finish()
+			}
+		}
+	}()
 	var workers sync.WaitGroup
 	closeAll := sync.OnceFunc(func() {
 		for _, c := range []*tls.Conn{p.Primary, p.Standby} {
@@ -194,14 +206,38 @@ func (p Pair) Bridge(parent context.Context, local Endpoint) error {
 	if p.Padding {
 		domain = "continuity-duplex-padded-v1\x00"
 	}
-	binding := sha256.Sum256(append([]byte(domain), proof...))
-	send := func(c *tls.Conn, b []byte) error {
+
+	links := [2]*tls.Conn{p.Primary, p.Standby}
+	if h2 {
+		domain = "http2-" + domain
+		var setup sync.WaitGroup
+		var failures [2]error
+		stopSetup := time.AfterFunc(p.Timeout, cancel)
+		for i, c := range links {
+			setup.Go(func() {
+				streams[i], failures[i] = openHTTP(ctx, c, server)
+				if failures[i] != nil {
+					cancel()
+				}
+			})
+		}
+		setup.Wait()
+		stopSetup.Stop()
+		if err := errors.Join(failures[:]...); err != nil {
+			return err
+		}
+	}
+	send := func(i int, b []byte) error {
 		if p.Padding {
 			b = padMessage(b)
 		}
-		return sendRecord(c, p.Timeout, b)
+		if h2 {
+			return streams[i].write(links[i], p.Timeout, b)
+		}
+		return sendRecord(links[i], p.Timeout, b)
 	}
-	links := [2]*tls.Conn{p.Primary, p.Standby}
+	binding := sha256.Sum256(append([]byte(domain), proof...))
+	ended := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
 	incoming := make(chan packet, 2*window+4)
 	outbound := make(chan packet)
 	toLocal := make(chan packet, window)
@@ -212,12 +248,17 @@ func (p Pair) Bridge(parent context.Context, local Endpoint) error {
 	var ready [2]bool
 	for i, c := range links {
 		workers.Go(func() {
-			err := readPath(ctx, c, i, binding, p.Padding, incoming)
+			defer close(ended[i])
+			var source io.Reader = c
+			if h2 {
+				source = streams[i].body
+			}
+			err := readPath(ctx, source, i, binding, p.Padding, incoming)
 			emit(ctx, incoming, packet{path: i, err: err})
 		})
 	}
 	for i, c := range links {
-		if err := send(c, binding[:]); err != nil {
+		if err := send(i, binding[:]); err != nil {
 			failed[i] = err
 			retire(c)
 		}
@@ -248,7 +289,7 @@ func (p Pair) Bridge(parent context.Context, local Endpoint) error {
 			continue
 		}
 		write := func(b []byte) bool {
-			failed[path] = send(links[path], b)
+			failed[path] = send(path, b)
 			return failed[path] == nil
 		}
 		if !active && ready[path] {
@@ -272,6 +313,18 @@ func (p Pair) Bridge(parent context.Context, local Endpoint) error {
 		// A failed final ACK must be retried on the standby before
 		// either direction can be considered complete.
 		if active && sentFinal && head == tail && rx.final && rx.committed+1 == rx.next {
+			if h2 && !server {
+				// A request-body write may still be in the HTTP transport buffer.
+				// Wait for the server to process our last ACK before retiring TLS.
+				deadline.Reset(p.Timeout)
+				select {
+				case <-ended[path]:
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-deadline.C:
+					return errors.New("HTTP exchange did not finish")
+				}
+			}
 			return nil
 		}
 		var src <-chan packet

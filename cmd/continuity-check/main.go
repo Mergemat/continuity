@@ -34,7 +34,10 @@ func main() {
 }
 
 func run() error {
+	fallback := flag.String("fallback-ip", "", "check only, retry TCP on this IP of the other family")
+	device := flag.String("interface", "", "check only, bind test sockets to this macOS interface")
 	ips := flag.String("ips", "127.0.0.1,::1", "comma-separated server IPs for keygen")
+	h2 := flag.Bool("h2", false, "use HTTP/2 on both paths")
 	pad := flag.Bool("pad", false, "pad interactive messages (enable on both ends)")
 	mode := flag.String("mode", "", "keygen, serve or check")
 	id := flag.String("id", "", "local certificate and key prefix")
@@ -63,9 +66,27 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	opts := dialOptions{device: *device}
+	if serve && (*device != "" || *fallback != "") {
+		return errors.New("dial options apply to check mode only")
+	}
+	if *fallback != "" {
+		opts.fallback, err = literalIP(*fallback)
+		if err != nil {
+			return err
+		}
+		_, p1, e1 := net.SplitHostPort(*primary)
+		_, p2, e2 := net.SplitHostPort(*standby)
+		if e1 != nil || e2 != nil || p1 == p2 {
+			return errors.New("fallback requires two distinct ports")
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), *lifetime)
 	defer cancel()
-	pair, err := paths(ctx, creds, serve, [2]string{*primary, *standby})
+	if *h2 {
+		creds.NextProtos = []string{"h2"}
+	}
+	pair, err := paths(ctx, creds, serve, [2]string{*primary, *standby}, opts)
 	if err != nil {
 		return err
 	}
@@ -73,9 +94,12 @@ func run() error {
 	pair.Padding = *pad
 	if serve {
 		r, w := io.Pipe()
+		if *h2 {
+			return pair.BridgeHTTP2(ctx, pipeEnd{r, w}, true)
+		}
 		return pair.Bridge(ctx, pipeEnd{r, w})
 	}
-	return check(ctx, pair, *size<<20, *cut)
+	return check(ctx, pair, *size<<20, *cut, *h2)
 }
 
 // The two endpoints generate different identities. Each peer receives
@@ -169,7 +193,7 @@ func credentials(id, peer string, server bool) (*tls.Config, error) {
 
 // Use two listeners so a client can use two independently routed addresses.
 // This is a single-use diagnostic endpoint, never a multi-user service.
-func paths(ctx context.Context, cfg *tls.Config, serve bool, addr [2]string) (continuity.Pair, error) {
+func paths(ctx context.Context, cfg *tls.Config, serve bool, addr [2]string, opts dialOptions) (continuity.Pair, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	type result struct {
@@ -180,7 +204,7 @@ func paths(ctx context.Context, cfg *tls.Config, serve bool, addr [2]string) (co
 	done := make(chan result, 2)
 	for i, a := range addr {
 		go func() {
-			c, err := handshake(ctx, cfg, serve, a)
+			c, err := handshake(ctx, cfg, serve, a, opts)
 			done <- result{i, c, err}
 		}()
 	}
@@ -213,7 +237,7 @@ func literalIP(text string) (netip.Addr, error) {
 	return ip.Unmap(), nil
 }
 
-func handshake(ctx context.Context, cfg *tls.Config, serve bool, addr string) (*tls.Conn, error) {
+func handshake(ctx context.Context, cfg *tls.Config, serve bool, addr string, opts dialOptions) (*tls.Conn, error) {
 	var c *tls.Conn
 	if serve {
 		l, err := new(net.ListenConfig).Listen(ctx, "tcp", addr)
@@ -231,20 +255,12 @@ func handshake(ctx context.Context, cfg *tls.Config, serve bool, addr string) (*
 	} else {
 		// Set a verified IP independently on each path. crypto/tls omits
 		// SNI for IP literals and still checks the pinned certificate's IP SAN.
-		host, _, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, err
-		}
-		ip, err := literalIP(host)
+		raw, ip, err := opts.connect(ctx, addr)
 		if err != nil {
 			return nil, err
 		}
 		cfg = cfg.Clone()
-		cfg.ServerName = ip.String()
-		raw, err := new(net.Dialer).DialContext(ctx, "tcp", addr)
-		if err != nil {
-			return nil, err
-		}
+		cfg.ServerName = ip
 		c = tls.Client(raw, cfg)
 	}
 	if err := c.HandshakeContext(ctx); err != nil {
@@ -262,7 +278,7 @@ type pipeEnd struct {
 func (p pipeEnd) Close() error      { return errors.Join(p.PipeReader.Close(), p.PipeWriter.Close()) }
 func (p pipeEnd) CloseWrite() error { return p.PipeWriter.Close() }
 
-func check(ctx context.Context, pair continuity.Pair, n int, cut bool) error {
+func check(ctx context.Context, pair continuity.Pair, n int, cut, h2 bool) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	in, send := io.Pipe()
@@ -270,7 +286,13 @@ func check(ctx context.Context, pair continuity.Pair, n int, cut bool) error {
 	defer send.Close()
 	defer receive.Close()
 	result := make(chan error, 1)
-	go func() { result <- pair.Bridge(ctx, pipeEnd{in, out}) }()
+	go func() {
+		if h2 {
+			result <- pair.BridgeHTTP2(ctx, pipeEnd{in, out}, false)
+			return
+		}
+		result <- pair.Bridge(ctx, pipeEnd{in, out})
+	}()
 	// Verify a round trip before fault injection so both paths have finished
 	// their TLS handshakes and the primary has carried application data.
 	start := time.Now()
@@ -307,5 +329,13 @@ func check(ctx context.Context, pair continuity.Pair, n int, cut bool) error {
 	if count != int64(n) || !bytes.Equal(want.Sum(nil), got.Sum(nil)) {
 		return errors.New("incomplete or incorrect echo")
 	}
-	return json.NewEncoder(os.Stdout).Encode(map[string]any{"verifiedBytes": count, "cutPrimary": cut, "initialEchoMs": ping.Milliseconds(), "transferMs": elapsed.Milliseconds(), "echoMbps": float64(n) * 8 / elapsed.Seconds() / 1e6})
+	family := func(c *tls.Conn) string {
+		if c.RemoteAddr().(*net.TCPAddr).IP.To4() != nil {
+			return "IPv4"
+		}
+		return "IPv6"
+	}
+	return json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"primaryFamily": family(pair.Primary), "standbyFamily": family(pair.Standby),
+		"http2": h2, "padded": pair.Padding, "verifiedBytes": count, "cutPrimary": cut, "initialEchoMs": ping.Milliseconds(), "transferMs": elapsed.Milliseconds(), "echoMbps": float64(n) * 8 / elapsed.Seconds() / 1e6})
 }

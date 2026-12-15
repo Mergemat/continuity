@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"net"
+	"net/netip"
 	"path/filepath"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ func TestIdentities(t *testing.T) {
 		valid                bool
 	}{
 		{"verified", alice, bob, true},
+		{"TCP fallback", alice, bob, true},
 		{"wrong IP", alice, wrongIP, false},
 		{"unknown client", eve, bob, false},
 		{"unknown server", alice, eve, false},
@@ -56,9 +58,17 @@ func TestIdentities(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer l.Close()
+			target := l.Addr().String()
+			opts := dialOptions{}
+			if test.name == "TCP fallback" {
+				_, port, _ := net.SplitHostPort(target)
+				target = net.JoinHostPort("::1", port)
+				opts.fallback = netip.MustParseAddr("127.0.0.1")
+			}
+			l.(*net.TCPListener).SetDeadline(time.Now().Add(2 * time.Second))
 			done := make(chan error, 1)
 			go func() {
-				c, err := handshake(ctx, clientCfg, false, l.Addr().String())
+				c, err := handshake(ctx, clientCfg, false, target, opts)
 				if c != nil {
 					defer c.NetConn().Close()
 				}
