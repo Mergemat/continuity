@@ -255,17 +255,21 @@ func (c *Client) open(ctx context.Context, prefix []byte) error {
 func (c *Client) SamePathRetries() uint64 { return c.redials.Load() }
 
 func (c *Client) do(ctx context.Context, method, key string, b []byte) ([]byte, int, error) {
-	return c.doWithCredit(ctx, method, key, b, 0)
+	return c.doRequest(ctx, method, key, b, 0, true)
 }
 
 // Only a cumulative credit POST can be superseded. A network failure on
 // such a request need not rotate the active path or disrupt the download.
 func (c *Client) doWithCredit(ctx context.Context, method, key string, b []byte, credit uint64) ([]byte, int, error) {
+	return c.doRequest(ctx, method, key, b, credit, true)
+}
+
+func (c *Client) doRequest(ctx context.Context, method, key string, b []byte, credit uint64, fast bool) ([]byte, int, error) {
 	first := c.Active()
 	var failures error
 	var tried attempts
 	for i := first; ; {
-		d, status, err := c.request(ctx, i, method, key, b, tried == 0)
+		d, status, err := c.request(ctx, i, method, key, b, fast && tried == 0)
 		if err == nil {
 			if tried != 0 {
 				c.active.CompareAndSwap(int32(first), int32(i))
@@ -382,15 +386,34 @@ func (c *Client) upload(ctx context.Context, ep Endpoint, abort context.CancelCa
 			}()
 		}
 		if err == io.EOF {
-			for len(pending) > 0 {
+			if size > 0 {
+				n++
+			}
+			// A final read returning data and EOF can fill the window.
+			// Reserve one slot for EOF and collect any ready receipts.
+			for len(pending) > 0 && (len(pending) == window || len(pending[0]) != 0) {
 				if e := wait(); e != nil {
 					return e
 				}
 			}
-			if size > 0 {
-				n++
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
 			}
-			_, _, e := c.do(ctx, "PUT", partKey(n), nil)
+			// The gateway holds EOF until it commits all earlier parts.
+			// Only a standalone EOF can use the short stall deadline.
+			_, _, e := c.doRequest(ctx, "PUT", partKey(n), nil, 0, len(pending) == 0)
+			if e != nil {
+				abort(e)
+			}
+			// An EOF acknowledgment cannot replace a missing data receipt.
+			for len(pending) > 0 {
+				if err := wait(); err != nil && e == nil {
+					e = err
+				}
+			}
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
+			}
 			return e
 		}
 	}

@@ -90,6 +90,12 @@ short request timer yields to the full deadline. When tracing,
 `maxUploadQueueMs` measures the largest local wait for admission.
 The queue can cost an extra round trip on a new high-latency link.
 
+A half-close uses an empty PUT with the next part number. It can
+overlap earlier data within the same eight-part replay window. The
+gateway commits those parts before delivering the half-close. The
+client waits for all their receipts, even if the EOF response arrives
+first. An overlapping EOF uses the full request deadline.
+
 Run the deterministic, concurrent and HTTP/2 socket tests with
 
 ```sh
