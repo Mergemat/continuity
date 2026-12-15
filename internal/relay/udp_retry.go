@@ -228,7 +228,7 @@ func (r *retryPeer) answer(ctx context.Context, s *packetSender, q retryQuery) {
 	for q.missing != 0 && ctx.Err() == nil {
 		id := q.high - uint32(bits.Len64(q.missing)-1)
 		q.missing &^= uint64(1) << (q.high - id)
-		if n := r.cache.take(time.Now(), id, b[5:]); n > 0 {
+		if n := r.cache.take(time.Now(), id, b[5:]); n > 0 && ctx.Err() == nil {
 			binary.BigEndian.PutUint32(b[1:], id)
 			if s.raw(b[:5+n]) == nil {
 				r.repeats.Add(1)
@@ -274,16 +274,30 @@ func (r *retryPeer) close() {
 	r.mu.Unlock()
 }
 
-// One worker owns all feedback and replay sends. No goroutine per
-// packet. When there is no retained traffic or gap the timer is off.
+// A slow replay must not keep a reverse-direction gap waiting until
+// it leaves the receipt window. One worker drains the bounded queue,
+// using its own copy of each payload while the timer can prune the cache.
 func (r *retryPeer) run(ctx context.Context, s *packetSender) {
+	var replay sync.WaitGroup
+	replay.Go(func() {
+		for ctx.Err() == nil {
+			select {
+			case <-ctx.Done():
+				return
+			case q := <-r.queries:
+				r.answer(ctx, s, q)
+			}
+		}
+	})
+	defer replay.Wait()
 	defer r.close()
+
 	timer := time.NewTimer(retryLifetime)
 	defer timer.Stop()
 	var b [13]byte
 	for ctx.Err() == nil {
 		q, last, tail, next := r.due(time.Now())
-		if q.missing != 0 {
+		if q.missing != 0 && ctx.Err() == nil {
 			b[0] = retryRequest
 			binary.BigEndian.PutUint32(b[1:], q.high)
 			binary.BigEndian.PutUint64(b[5:], q.missing)
@@ -292,7 +306,7 @@ func (r *retryPeer) run(ctx context.Context, s *packetSender) {
 				r.overhead.Add(13)
 			}
 		}
-		if tail {
+		if tail && ctx.Err() == nil {
 			b[0] = retryEnd
 			binary.BigEndian.PutUint32(b[1:], last)
 			if s.raw(b[:5]) == nil {
@@ -311,8 +325,6 @@ func (r *retryPeer) run(ctx context.Context, s *packetSender) {
 			return
 		case <-r.changed:
 		case <-tick:
-		case q := <-r.queries:
-			r.answer(ctx, s, q)
 		}
 	}
 }
