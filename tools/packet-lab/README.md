@@ -129,6 +129,37 @@ either direction, startup, buffering or a missed deadline. The first
 arrival time and the RTT of the earliest sent packet with a reply can
 differ. See [route trials](RESULTS.md) for one measured example.
 
+## UDP direction and repair trials
+
+```sh
+CONTINUITY_LAB_RECOVERY=udp-check sh tools/packet-lab/loopback.sh
+CONTINUITY_LAB_RECOVERY=udp sh tools/packet-lab/loopback.sh
+CONTINUITY_LAB_RECOVERY=udp-repair sh tools/packet-lab/loopback.sh
+```
+
+The first command omits probe 7 before sending and ignores valid echo
+25 after receipt. It requires exactly those omissions and is meant
+for loopback only. The other modes have no injected omissions. For
+the remote procedure above set `CONTINUITY_LAB_RECOVERY=udp` or
+`udp-repair` on the route test. Check `udpRepair` in the final UDP
+summary for actual negotiation. Set `CONTINUITY_LAB_BURST=1` to shorten
+the interval to 25 ms and the observation deadline to 4.25 seconds.
+
+A random 24-byte run ID links the probes to a receipt fetched over
+the private TCP target after the UDP window. The lab keeps three
+bitmaps per run for at most 64 runs. A missing receipt fails the
+test. The service retains no application payloads.
+
+* `before_echo` lists requests absent at the echo service at query time.
+* `echo_write_failed` lists requests without a successful echo write.
+* `after_echo` lists successful local echo writes without a matching
+  client reply by its deadline. This includes downstream gateway work,
+  fragmentation, transit and late arrivals.
+* `duplicate_requests` lists indices observed more than once by the service.
+
+These boundaries do not isolate a particular network hop or require
+synchronized clocks. Only synthetic lab runs carry probe identifiers.
+
 ## Incomplete frame recovery
 
 On macOS, the following isolated test starts a gateway with

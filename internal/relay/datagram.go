@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -66,27 +68,46 @@ type datagrams interface {
 type packetSender struct {
 	stream datagrams
 	seq    atomic.Uint32
+	split  *atomic.Uint64
+	repair *repairEncoder
 }
+
+// SendDatagram copies the frame before returning. Concurrent sends
+// (including replies from different peers) borrow separate buffers.
+var splitBuffers = sync.Pool{New: func() any { return new([splitAt + 5]byte) }}
 
 // Preserve single-frame delivery whenever the current path allows it.
 // On small paths, even a QUIC Initial may require two HTTP datagrams.
 func (s *packetSender) send(p []byte) error {
+	if len(p) > maxPacket {
+		return io.ErrShortBuffer
+	}
+	if s.repair != nil {
+		return s.repair.send(s, p)
+	}
+	return s.raw(p)
+}
+
+func (s *packetSender) raw(p []byte) error {
 	err := s.stream.SendDatagram(p)
 	if err == nil {
 		return nil
 	}
-	var tooLarge *quic.DatagramTooLargeError
-	if !errors.As(err, &tooLarge) || len(p) <= splitAt {
+	if _, ok := errors.AsType[*quic.DatagramTooLargeError](err); !ok || len(p) <= splitAt || len(p) > maxRepair {
 		return err
 	}
 	id := s.seq.Add(1)
-	var buf [splitAt + 5]byte
+	buf := splitBuffers.Get().(*[splitAt + 5]byte)
+	defer func() { clear(buf[:]); splitBuffers.Put(buf) }()
 	binary.BigEndian.PutUint32(buf[1:], id)
 	for i, part := range [][]byte{p[:splitAt], p[splitAt:]} {
 		buf[0] = byte(i + 1)
 		if err := s.stream.SendDatagram(append(buf[:5], part...)); err != nil {
 			return err
 		}
+	}
+	if s.split != nil {
+		s.split.Add(1)
 	}
 	return nil
 }
@@ -97,7 +118,12 @@ type fragment struct {
 	data []byte
 	when time.Time
 }
-type assembler [64]fragment
+type assembler struct {
+	slots          [64]fragment
+	packet         []byte
+	halves, joined uint64
+	repair         *repairDecoder
+}
 
 // One outstanding half per slot. Lost halves expire, collisions evict,
 // and neither fragments nor whole packets are ever retransmitted.
@@ -105,19 +131,24 @@ func (a *assembler) accept(b []byte, now time.Time) []byte {
 	if len(b) == 0 {
 		return nil
 	}
-	if b[0] == 0 {
-		if len(b) > maxPacket {
+	limit := maxPacket
+	if a.repair != nil {
+		limit = maxRepair
+	}
+	if b[0] == 0 || a.repair != nil && b[0] >= repairFirst {
+		if len(b) > limit {
 			return nil
 		}
 		return b
 	}
 	if len(b) <= 5 || b[0] > 2 ||
 		(b[0] == 1 && len(b) != 5+splitAt) ||
-		(b[0] == 2 && len(b) > 5+maxPacket-splitAt) {
+		(b[0] == 2 && len(b) > 5+limit-splitAt) {
 		return nil
 	}
 	id := binary.BigEndian.Uint32(b[1:])
-	slot := &a[id%uint32(len(a))]
+	a.halves++
+	slot := &a.slots[id%uint32(len(a.slots))]
 	if slot.kind == 0 || slot.id != id || slot.kind == b[0] || now.Sub(slot.when) > time.Second {
 		*slot = fragment{id, b[0], b[5:], now}
 		return nil
@@ -127,19 +158,41 @@ func (a *assembler) accept(b []byte, now time.Time) []byte {
 		first, last = last, first
 	}
 	*slot = fragment{}
-	return append(first, last...)
+	// Delivery is synchronous. The caller consumes the result before
+	// the next accept, so keep one scratch packet per fragmented stream.
+	if a.packet == nil {
+		a.packet = make([]byte, limit)
+	}
+	a.joined++
+	copy(a.packet, first)
+	copy(a.packet[len(first):], last)
+	return a.packet[:len(first)+len(last)]
 }
 
-func receivePackets(ctx context.Context, stream datagrams, extra ports.Set, deliver func(netip.AddrPort, []byte, []byte)) {
-	var a assembler
+// deliver must consume its slices before returning.
+func (a *assembler) receivePackets(ctx context.Context, stream datagrams, extra ports.Set, deliver func(netip.AddrPort, []byte, []byte)) {
+	if a.repair != nil {
+		a.repair.extra = extra
+	}
 	for ctx.Err() == nil {
 		b, err := stream.ReceiveDatagram(ctx)
 		if err != nil {
 			return
 		}
-		packet := a.accept(b, time.Now())
+		now := time.Now()
+		packet := a.accept(b, now)
+		var recovered []byte
+		if a.repair != nil {
+			packet, recovered = a.repair.accept(packet, now)
+		}
 		if dst, payload, ok := parseGrantedUDP(packet, extra); ok {
 			deliver(dst, packet, payload)
+		}
+		if recovered != nil {
+			if dst, payload, ok := parseGrantedUDP(recovered, extra); ok {
+				a.repair.recovered++
+				deliver(dst, recovered, payload)
+			}
 		}
 	}
 }

@@ -16,6 +16,7 @@ import (
 // destination flow gets its own CONNECT stream, reassembly and epoch.
 // Sharing stops at the authenticated QUIC transport.
 type udpPool struct {
+	repair    bool
 	ctx       context.Context
 	cancel    context.CancelFunc
 	cfg       *tls.Config

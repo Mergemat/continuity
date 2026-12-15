@@ -20,6 +20,7 @@ import (
 
 	"continuity.local/continuity/exchange"
 	"continuity.local/continuity/internal/identity"
+	"continuity.local/continuity/internal/labtrace"
 	"continuity.local/continuity/internal/link"
 	"continuity.local/continuity/internal/ports"
 	"continuity.local/continuity/internal/relay"
@@ -80,13 +81,14 @@ func serve(parent context.Context, listen, alternate, peer, id string, partial, 
 		return err
 	}
 	defer echo.Close()
+	var traces receipts
 	go func() {
 		for {
 			c, err := listener.Accept()
 			if err != nil {
 				return
 			}
-			go respond(c)
+			go traces.respond(c)
 		}
 	}()
 	go func() {
@@ -97,7 +99,8 @@ func serve(parent context.Context, listen, alternate, peer, id string, partial, 
 				return
 			}
 			if n > 0 && n <= 2048 {
-				echo.WriteToUDP(data[:n], src)
+				written, err := echo.WriteToUDP(data[:n], src)
+				traces.record(data[:n], err == nil && written == n)
 			}
 		}
 	}()
@@ -140,11 +143,18 @@ func serve(parent context.Context, listen, alternate, peer, id string, partial, 
 // A fresh 32-byte challenge and two big-endian lengths precede a bounded
 // upload. Return the challenge, a checksum of the upload, then download
 // bytes plus their checksum. No external application data is accepted.
-func respond(c net.Conn) {
+func (s *receipts) respond(c net.Conn) {
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(165 * time.Second))
 	var h [40]byte
 	if _, err := io.ReadFull(c, h[:]); err != nil {
+		return
+	}
+	if binary.BigEndian.Uint64(h[32:]) == labtrace.Query {
+		if r, ok := s.lookup(labtrace.ID(h[:24])); ok {
+			b := r.Encode([32]byte(h[:32]))
+			c.Write(b[:])
+		}
 		return
 	}
 	up, down := binary.BigEndian.Uint32(h[32:]), binary.BigEndian.Uint32(h[36:])

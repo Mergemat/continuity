@@ -59,6 +59,11 @@ With `stats` enabled, completed sessions emit JSON on standard error.
 The counters describe local handling and retries. They do not measure
 delivery to the final application.
 
+With UDP enabled, `"udp_repair": true` opts into
+[recovery of missing UDP replies](GATEWAY.md#optional-udp-reply-repair)
+when the gateway supports it. This costs additional bandwidth and
+defaults to off.
+
 ## Additional ports
 
 Set `"extended_ports": true` to request the gateway's

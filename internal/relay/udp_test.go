@@ -479,3 +479,47 @@ func TestUDPDisabled(t *testing.T) {
 		t.Fatal("UDP opt-in bypassed")
 	}
 }
+
+// Isolate encapsulation costs from socket and QUIC allocations.
+type fragmentSink struct {
+	datagrams
+	limit int
+}
+
+var errSplit = &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 1150}
+
+func (s fragmentSink) SendDatagram(p []byte) error {
+	if len(p) > s.limit {
+		return errSplit
+	}
+	return nil
+}
+
+func BenchmarkUDPSplit(b *testing.B) {
+	p := append(udpHeader(nil, testTarget), make([]byte, 1350)...)
+	path := &limitedPath{}
+	s := packetSender{stream: path}
+	if err := s.send(p); err != nil {
+		b.Fatal(err)
+	}
+	b.Run("send", func(b *testing.B) {
+		sender := packetSender{stream: fragmentSink{limit: 1150}}
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := sender.send(p); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("receive", func(b *testing.B) {
+		var a assembler
+		now := time.Now()
+		b.ReportAllocs()
+		for b.Loop() {
+			a.accept(path.packets[0], now)
+			if len(a.accept(path.packets[1], now)) != len(p) {
+				b.Fatal("missing packet")
+			}
+		}
+	})
+}

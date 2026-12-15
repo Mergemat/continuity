@@ -44,6 +44,10 @@ func (g *Gateway) serveUDP(w http.ResponseWriter, r *http.Request, device identi
 	if keep {
 		w.Header().Set(sessionHeader, id)
 	}
+	if v := r.Header.Values(repairHeader); len(v) == 1 && v[0] == repairVersion {
+		a.sender.repair = new(repairEncoder)
+		w.Header().Set(repairHeader, repairVersion)
+	}
 	s := h3.HTTPStream()
 	defer s.Close()
 	w.WriteHeader(http.StatusOK)
@@ -58,7 +62,7 @@ func (g *Gateway) serveUDP(w http.ResponseWriter, r *http.Request, device identi
 		closed <- readControl(s, id != "")
 		cancel()
 	}()
-	receivePackets(ctx, s, policy.Extra.UDP, func(dst netip.AddrPort, _, payload []byte) {
+	new(assembler).receivePackets(ctx, s, policy.Extra.UDP, func(dst netip.AddrPort, _, payload []byte) {
 		u.forward(a, dst, payload)
 	})
 	s.CancelRead(0)

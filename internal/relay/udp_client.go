@@ -20,6 +20,7 @@ import (
 )
 
 type udpLink struct {
+	repair bool
 	pool   *udpPool
 	path   *udpTransport
 	remote string
@@ -87,6 +88,9 @@ func (p *udpPool) attach(ctx context.Context, path *udpTransport, remote, handle
 		return nil, err
 	}
 	req.Proto = udpProtocol
+	if p != nil && p.repair {
+		req.Header.Set(repairHeader, repairVersion)
+	}
 	if handle != "" {
 		req.Header.Set(sessionHeader, handle)
 	}
@@ -105,6 +109,12 @@ func (p *udpPool) attach(ctx context.Context, path *udpTransport, remote, handle
 	}
 	if res.StatusCode != http.StatusOK {
 		return nil, ErrDenied
+	}
+	if v := res.Header.Values(repairHeader); len(v) > 0 {
+		if p == nil || !p.repair || len(v) != 1 || v[0] != repairVersion {
+			return nil, ErrDenied
+		}
+		link.repair = true
 	}
 	got := res.Header.Get(sessionHeader)
 	if len(res.Header.Values(sessionHeader)) > 1 || (got != "" && !validHandle(got)) || (epoch != 0 && got != handle) || (handle == "" && got != "") {
@@ -128,13 +138,17 @@ func (p *udpPool) attach(ctx context.Context, path *udpTransport, remote, handle
 }
 
 type udpClient struct {
-	pool                    *udpPool
-	extra                   ports.Set
-	receive                 func(netip.AddrPort, []byte) error
-	local                   *net.UDPConn
-	peer                    atomic.Pointer[netip.AddrPort]
-	current                 atomic.Pointer[udpLink]
-	sent, received, dropped atomic.Uint64
+	protected                     bool
+	parity, recovered, extraBytes uint64
+	pool                          *udpPool
+	extra                         ports.Set
+	receive                       func(netip.AddrPort, []byte) error
+	local                         *net.UDPConn
+	peer                          atomic.Pointer[netip.AddrPort]
+	current                       atomic.Pointer[udpLink]
+	sent, received, dropped       atomic.Uint64
+	split                         atomic.Uint64
+	joined, unpaired              uint64 // Only the current receive worker writes these.
 }
 
 func associate(parent context.Context, control net.Conn, expected netip.AddrPort, cfg *tls.Config, config ClientConfig) {
@@ -240,7 +254,22 @@ func (c *udpClient) deliver(src netip.AddrPort, packet, payload []byte) {
 func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled bool) {
 	var workers sync.WaitGroup
 	rxCtx, cancelRX := context.WithCancel(ctx)
-	workers.Go(func() { receivePackets(rxCtx, l.stream, c.extra, c.deliver); l.fail() })
+	workers.Go(func() {
+		var a assembler
+		if l.repair {
+			a.repair = new(repairDecoder)
+			c.protected = true
+		}
+		a.receivePackets(rxCtx, l.stream, c.extra, c.deliver)
+		if d := a.repair; d != nil {
+			c.parity += d.parity
+			c.recovered += d.recovered
+			c.extraBytes += d.extraBytes
+		}
+		c.joined += a.joined
+		c.unpaired += a.halves - 2*a.joined
+		l.fail()
+	})
 	pong := make(chan struct{}, 1)
 	ended := make(chan struct{})
 	workers.Go(func() {
@@ -320,6 +349,7 @@ func (c *udpClient) maintain(ctx context.Context, config ClientConfig, link *udp
 	for {
 		alternate = link.remote == config.AlternateRemote
 		baseline := c.sent.Load()
+		link.sender.split = &c.split
 		c.current.Store(link)
 		if resumes == 0 {
 			onReady()
@@ -383,6 +413,8 @@ func (s *udpStats) log(c *udpClient) {
 		"setupMs": s.setup.Milliseconds(), "initialAlternate": s.initialAlternate, "openRetry": s.openRetry,
 		"durationMs": time.Since(s.started).Milliseconds(), "sent": c.sent.Load(),
 		"received": c.received.Load(), "localDrops": c.dropped.Load(),
+		"udpRepair": c.protected, "parityReceived": c.parity, "recovered": c.recovered, "repairBytesReceived": c.extraBytes,
+		"splitSent": c.split.Load(), "reassembled": c.joined, "unpairedFragments": c.unpaired,
 		"resumes": s.resumes, "stalls": s.stalls, "resumable": s.resumable,
 	})
 }

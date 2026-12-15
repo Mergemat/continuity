@@ -25,7 +25,7 @@ case "${CONTINUITY_LAB_RECOVERY:-}" in
     repeat) set -- -repeat-frames; alt= ;;
     repeat-wan) set -- -repeat-frames; alt=; timeout=180s ;;
     soak) timeout=360s ;;
-    throughput) ;;
+    throughput|udp|udp-check|udp-repair) ;;
     "") ;;
     *) set -- -partial-frame ;;
 esac

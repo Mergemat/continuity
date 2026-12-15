@@ -247,6 +247,12 @@ local program could win that race. Closing TCP releases the association.
   Summaries omit opening IDs, handles and addresses. Packet counters
   measure local handoff. They cannot prove end-to-end delivery.
 
+UDP summaries also count successfully submitted split packets
+(`splitSent`), assembled inbound frames (`reassembled`) and valid halves
+left without a match (`unpairedFragments`). These include any repair
+frames. Duplicate halves, expiry and shutdown can leave unmatched
+fragments. These counters alone cannot determine path loss.
+
 ### UDP startup
 
 With two addresses the preferred family gets a 100 ms head start on
@@ -334,6 +340,40 @@ Each direction has 64 reassembly slots indexed by ID modulo 64.
 Only matching IDs within one second can combine. Slot collisions
 evict prior halves. Loss of one part loses the packet. There is no
 relay retransmission, ordering guarantee or traffic disguise.
+
+### Optional UDP reply repair
+
+The native packet client can request forward error correction on
+gateway replies with `"udp_repair": true` and `"udp": true`. The default
+is off. On each CONNECT, including resumption, the client requests
+`Continuity-UDP-Repair: xor6-1`. A supporting gateway echoes the value.
+An absent response selects ordinary datagrams. The client rejects an
+unsolicited, conflicting or repeated response. The uplink is unchanged.
+
+With this extension the gateway prefixes each original SOCKS packet
+with a type byte (3 through 8 in send order) and a big-endian 32-bit
+group number. It sends each immediately. Type 9 carries the same
+group number, the XOR of the six big-endian 16-bit lengths, then the
+bytewise XOR of the packets zero-extended to the longest length.
+The gateway skips parity if the group takes more than 500 ms or the
+parity including its header exceeds one third of the original packet
+bytes. Original headers add five bytes per reply even without parity.
+The ordinary 1050-byte split applies after encoding.
+
+Each attachment starts fresh. The receiver retains 16 groups, handles
+reordering and suppresses duplicates. Within one second of the first
+frame it can reconstruct one absent packet from five originals and
+parity. Every reconstructed packet is checked against the destination
+policy before delivery. A late original after recovery is ignored.
+Two missing originals in one group cannot be recovered together.
+This adds bandwidth and can worsen congestion on a saturated link.
+
+With stats enabled, `udpRepair` records whether any attachment negotiated
+repair. `parityReceived` counts accepted parity frames. `recovered`
+counts reconstructed packets that passed destination policy, including
+ones that might later arrive intact. `repairBytesReceived` counts
+received repair headers and parity before transport overhead. It
+excludes lost frames, duplicates, fragment headers and QUIC overhead.
 
 Run `go test -race -run 'TestUDP|TestInnerQUIC' ./internal/relay`
 to exercise local permissions, source binding, packet loss, reordered

@@ -21,6 +21,7 @@ import (
 // listener, user-supplied executable or direct-dial fallback.
 type NativeConfig struct {
 	ClientConfig
+	UDPRepair    bool   `json:"udp_repair,omitempty"`
 	Extended     bool   `json:"extended_ports,omitempty"`
 	DNSLinkLocal bool   `json:"dns_link_local,omitempty"`
 	DNSHTTPSIP   string `json:"dns_https_ip,omitempty"`
@@ -39,6 +40,9 @@ type Native struct {
 
 func NewNative(ctx context.Context, config NativeConfig) (*Native, error) {
 	c := config.ClientConfig
+	if config.UDPRepair && !c.UDP {
+		return nil, errors.New("UDP repair requires UDP")
+	}
 	if c.Listen != "" || c.LocalIdentity != "" || c.SOCKS || c.Interface == "" || c.BlocksOnly || c.SlowDownloadKbps < 0 || c.SlowDownloadKbps > 1000000 {
 		return nil, errors.New("packet mode requires a bound uplink and no local listener or block mode")
 	}
@@ -61,6 +65,7 @@ func NewNative(ctx context.Context, config NativeConfig) (*Native, error) {
 	}
 	if c.UDP {
 		n.udp = newUDPPool(ctx, cfg, c.Interface)
+		n.udp.repair = config.UDPRepair
 	}
 	return n, nil
 }

@@ -145,7 +145,8 @@ func testPacketProcess(t *testing.T, extended, failover bool) {
 		defer silent.Close()
 		remote, alt = blackhole.Addr().String(), remote
 	}
-	raw, _ := json.Marshal(relay.NativeConfig{Extended: extended, ClientConfig: relay.ClientConfig{Interface: "lo0", Identity: client, ServerCertificate: server + ".pem", Remote: remote, AlternateRemote: alt, UDP: true, QueueStart: true, Stats: true}})
+	repair := os.Getenv("CONTINUITY_PACKET_REPAIR") == "1"
+	raw, _ := json.Marshal(relay.NativeConfig{UDPRepair: repair, Extended: extended, ClientConfig: relay.ClientConfig{Interface: "lo0", Identity: client, ServerCertificate: server + ".pem", Remote: remote, AlternateRemote: alt, UDP: true, QueueStart: true, Stats: true}})
 	file := filepath.Join(tmp, "core.json")
 	if err = os.WriteFile(file, raw, 0600); err != nil {
 		t.Fatal(err)
@@ -286,6 +287,13 @@ func testPacketProcess(t *testing.T, extended, failover bool) {
 	peers := 0
 	fault.peers.Range(func(_, _ any) bool { peers++; return true })
 	t.Logf("UDP connections %d, independent flows %d", peers, fault.connects.Load())
+	var wantRepairs int64
+	if repair {
+		wantRepairs = int64(len(cases) * 2)
+	}
+	if fault.repairs.Load() != wantRepairs {
+		t.Fatalf("repair requested on %d flows, want %d", fault.repairs.Load(), wantRepairs)
+	}
 	if peers != 1 || fault.connects.Load() != int64(len(cases)*2) {
 		t.Fatal("unexpected UDP session count")
 	}
@@ -355,6 +363,7 @@ type interruptDownload struct {
 	*relay.Gateway
 	peers    sync.Map
 	connects atomic.Int64
+	repairs  atomic.Int64
 	repeat   bool
 	gets     atomic.Int32
 	hangs    atomic.Int32
@@ -364,6 +373,9 @@ type interruptDownload struct {
 func (g *interruptDownload) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodConnect {
 		g.peers.Store(r.RemoteAddr, true)
+		if r.Header.Get("Continuity-UDP-Repair") == "xor6-1" {
+			g.repairs.Add(1)
+		}
 		g.connects.Add(1)
 	}
 	if r.Method == http.MethodGet {

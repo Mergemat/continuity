@@ -415,3 +415,59 @@ The two alternating pairs produced 84/90 and 83/90 replies for the
 changed and baseline builds respectively. The longest sequence of
 missing packets in those pairs was two. The rate comparison applies
 to streaming TCP downloads only. UDP delivery remains best effort.
+
+## UDP direction and optional repair
+
+A further 42 launches of the macOS arm64 core sent 1,890 synthetic
+packets on one IPv6 route to a temporary Linux amd64 gateway. Each
+launch verified a private TCP receipt. There were no local drop
+reports, duplicate requests at the echo service or echo write errors.
+An omission after a successful echo write can include gateway work,
+network loss, buffering or a missed deadline. See the
+[receipt method](README.md#udp-direction-and-repair-trials).
+
+The first four runs on `efdcbde` delivered 165/180. Six more with
+fragment counters and buffer reuse delivered 253/270. Across those
+ten runs six requests were absent at the service and 26 echoes were
+absent at the client after a successful local echo write. The latter
+included eight small replies. Fragmentation alone cannot explain all
+of the missing replies.
+
+The next comparison alternated repair on, off, off, on. Each run sent
+45 probes with fresh process and association state. Every enabled run
+negotiated repair. The first series had three blocks of four runs, the
+second four. A recovered reply may also have arrived later intact.
+
+| Interval | Repair | Delivered | Missing before echo | Missing after echo | Reconstructed | Parity frames received |
+|---|---|---:|---:|---:|---:|---:|
+| 75 ms | Off | 254/270 | 1 | 15 | 0 | 0 |
+| 75 ms | On | 255/270 | 4 | 11 | 5 | 39 |
+| 25 ms | Off | 326/360 | 4 | 30 | 0 | 0 |
+| 25 ms | On | 322/360 | 13 | 25 | 13 | 46 |
+
+The enabled runs had fewer missing replies after the echo write and
+more missing requests before it. The total received was 577/630 with
+repair and 580/630 without. Differences between runs and a single
+uplink limit the inference. Leave repair off by default.
+
+A new client requesting repair from the earlier gateway fell back to
+plain UDP and delivered 38/45. The older core reached the new gateway
+with 44/45. After tightening malformed-frame validation, two further
+enabled runs delivered 84/90, including six reconstructed replies.
+These four checks are separate from the comparison.
+
+### Local cost
+
+On one Apple M5 Pro, three 300 ms benchmark samples on warmed in-memory
+paths gave medians of 76 ns per packet for plain framing and 223 ns
+for repair. The mixed group of six responses used 5,224 bytes plain
+and 6,621 with parity, an increase of 26.74% before fragmentation,
+HTTP/3 and QUIC. Neither path allocated per operation after warmup.
+Separately, splitting and joining a 1,350-byte payload initially
+allocated 1,160 and 1,792 bytes per operation respectively. With buffer
+reuse both measured zero bytes per operation after warmup. These
+benchmarks exclude transport allocations, sockets and network time.
+
+```sh
+go test -run '^$' -bench '^BenchmarkUDP(Repair|Split)$' -benchtime=300ms -count=3 ./internal/relay
+```

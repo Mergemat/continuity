@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"continuity.local/continuity/internal/labtrace"
 	"continuity.local/continuity/internal/relay"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -80,6 +81,9 @@ func TestLabRoute(t *testing.T) {
 	// Wait for the final TCP summary before stopping the managed child.
 	// The application sees EOF before the protocol finishes cleanup.
 	cfg.Stats = true
+	if recovery == "udp-repair" {
+		cfg.UDPRepair = true
+	}
 	logs := &routeLogs{finished: make(chan routeResult, 3)}
 	cmd.Stderr = logs
 	start := time.Now()
@@ -109,6 +113,8 @@ func TestLabRoute(t *testing.T) {
 	apps := appStack(t, ctx, wire)
 	want := 1
 	switch recovery {
+	case "udp", "udp-check", "udp-repair":
+		t.Run("receipt", func(t *testing.T) { routeUDP(t, ctx, apps, recovery) })
 	case "soak":
 		t.Run("soak", func(t *testing.T) { routeSoak(t, ctx, apps) })
 	case "repeat", "repeat-wan":
@@ -125,7 +131,7 @@ func TestLabRoute(t *testing.T) {
 			}
 		})
 	case "":
-		t.Run("datagrams", func(t *testing.T) { routeUDP(t, apps) })
+		t.Run("datagrams", func(t *testing.T) { routeUDP(t, ctx, apps, "") })
 		t.Run("probe", func(t *testing.T) { routeTCP(t, ctx, apps, 0, 8192) })
 		if os.Getenv("CONTINUITY_LAB_TRANSFER") == "1" {
 			t.Run("down", func(t *testing.T) { routeTCP(t, ctx, apps, 0, 2<<20) })
@@ -276,7 +282,7 @@ func routeTCPWithDeadline(t *testing.T, ctx context.Context, apps *stack.Stack, 
 	return elapsed
 }
 
-func routeUDP(t *testing.T, apps *stack.Stack) {
+func routeUDP(t *testing.T, ctx context.Context, apps *stack.Stack, mode string) {
 	t.Helper()
 	dst := tcpip.FullAddress{Addr: netip.MustParseAddr("1.1.1.1"), Port: 3478, NIC: 1}
 	c, err := gonet.DialUDP(apps, nil, &dst, ipv4.ProtocolNumber)
@@ -284,15 +290,25 @@ func routeUDP(t *testing.T, apps *stack.Stack) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	const count = 45
+	const count = labtrace.Count
+	var challenge [32]byte
+	rand.Read(challenge[:])
+	inject := mode == "udp-check"
+	interval := 75 * time.Millisecond
+	if mode != "" && os.Getenv("CONTINUITY_LAB_BURST") == "1" {
+		interval = 25 * time.Millisecond
+	}
 	var payload [count][]byte
 	for i := range count {
 		payload[i] = make([]byte, []int{32, 1200, 1350}[i%3])
 		rand.Read(payload[i])
 		payload[i][0] = byte(i)
+		if mode != "" {
+			labtrace.Tag(payload[i], labtrace.ID(challenge[:24]), i)
+		}
 	}
 	start := time.Now()
-	c.SetDeadline(start.Add(6500 * time.Millisecond))
+	c.SetDeadline(start.Add(count*interval + 3125*time.Millisecond))
 	var sent [count]time.Time
 	var received [count]time.Time
 	done := make(chan bool, 1)
@@ -308,6 +324,9 @@ func routeUDP(t *testing.T, apps *stack.Stack) {
 				done <- false
 				return
 			}
+			if inject && i == 25 {
+				continue
+			} // Hide one valid echo from the client.
 			if received[i].IsZero() {
 				received[i] = time.Now()
 				n++
@@ -317,10 +336,14 @@ func routeUDP(t *testing.T, apps *stack.Stack) {
 	}()
 	for i, b := range payload {
 		sent[i] = time.Now()
+		if inject && i == 7 {
+			time.Sleep(interval)
+			continue
+		}
 		if _, err = c.Write(b); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(75 * time.Millisecond)
+		time.Sleep(interval)
 	}
 	if !<-done {
 		t.Fatal("wrong echo")
@@ -349,11 +372,18 @@ func routeUDP(t *testing.T, apps *stack.Stack) {
 		times = append(times, delay)
 		sizes[i%3]++
 	}
+	if mode != "" {
+		receivedBits := labtrace.All
+		for _, i := range missing {
+			receivedBits &^= 1 << i
+		}
+		checkReceipt(t, ctx, apps, challenge, receivedBits, inject)
+	}
 	if len(times) == 0 {
 		t.Fatal("no UDP replies")
 	}
 	slices.Sort(times)
-	t.Logf("missing_indices=%v longest_gap_packets=%d", missing, longest)
+	t.Logf("interval_ms=%d missing_indices=%v longest_gap_packets=%d", interval.Milliseconds(), missing, longest)
 	t.Logf("echo=%d/%d by_size=%v first_echo_ms=%d first_rtt_ms=%d median_ms=%d p95_ms=%d", len(times), count, sizes, cold, first, times[len(times)/2], times[(95*len(times)-1)/100])
 }
 
@@ -421,4 +451,53 @@ func routeSoak(t *testing.T, ctx context.Context, apps *stack.Stack) {
 	afterIdle := times[48]
 	slices.Sort(times)
 	t.Logf("total_ms=%d after_idle_ms=%d median_ms=%.1f p95_ms=%d max_ms=%d", time.Since(start).Milliseconds(), afterIdle, float64(times[47]+times[48])/2, times[91], times[95])
+}
+
+// Query the same private echo service over a reliable application
+// connection after the UDP window closes. No wall clock sync is needed.
+func checkReceipt(t *testing.T, ctx context.Context, apps *stack.Stack, challenge [32]byte, received uint64, inject bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	dst := tcpip.FullAddress{Addr: netip.MustParseAddr("1.1.1.1"), Port: 8443, NIC: 1}
+	conn, err := gonet.DialContextTCP(ctx, apps, dst, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	deadline, _ := ctx.Deadline()
+	conn.SetDeadline(deadline)
+	query := binary.BigEndian.AppendUint64(challenge[:], labtrace.Query)
+	if _, err = io.Copy(conn, bytes.NewReader(query)); err != nil {
+		t.Fatal(err)
+	}
+	if err = conn.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	var reply labtrace.Reply
+	if _, err = io.ReadFull(conn, reply[:]); err != nil {
+		t.Fatal("missing UDP receipt", err)
+	}
+	var extra [1]byte
+	if n, err := conn.Read(extra[:]); n != 0 || err != io.EOF {
+		t.Fatal("invalid receipt termination", n, err)
+	}
+	r, err := reply.Decode(challenge, received)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, local, after := labtrace.All&^r.Seen, r.Seen&^r.Echoed, r.Echoed&^received
+	indices := func(bits uint64) []int {
+		var out []int
+		for i := range labtrace.Count {
+			if bits&(1<<i) != 0 {
+				out = append(out, i)
+			}
+		}
+		return out
+	}
+	t.Logf("before_echo=%v echo_write_failed=%v after_echo=%v duplicate_requests=%v", indices(before), indices(local), indices(after), indices(r.Duplicates))
+	if inject && (before != 1<<7 || local != 0 || after != 1<<25 || r.Duplicates != 0) {
+		t.Fatal("UDP loss attribution did not match injected omissions")
+	}
 }

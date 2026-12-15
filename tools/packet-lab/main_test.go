@@ -22,7 +22,7 @@ func TestRespond(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			client, server := net.Pipe()
 			defer client.Close()
-			go respond(server)
+			go new(receipts).respond(server)
 			client.SetDeadline(time.Now().Add(2 * time.Second))
 			var header [40]byte
 			copy(header[:], "0123456789abcdef0123456789abcdef")
@@ -62,7 +62,7 @@ func TestBoundedEcho(t *testing.T) {
 		client, server := net.Pipe()
 		client.SetDeadline(time.Now().Add(4 * time.Second))
 		done := make(chan struct{})
-		go func() { defer close(done); respond(server) }()
+		go func() { defer close(done); new(receipts).respond(server) }()
 		var h [40]byte
 		binary.BigEndian.PutUint64(h[32:], ^uint64(0))
 		if _, err := client.Write(h[:]); err != nil {
