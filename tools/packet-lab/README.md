@@ -12,7 +12,9 @@ three-way comparison. [High-rate bursts](BATCH.md) and [receive queues](QUEUES.m
 report deadline counts and local drops. See [timed replies](DIRECTION.md)
 for relative delay in each direction, [gateway timing](GATEWAY-UDP.md)
 for reply queues on Linux and [paced carriers](PACED.md) for the
-100-packet/s comparison. [Seeded synthetic loss](LOSS.md)
+100-packet/s comparison. The [second route](SECOND.md) repeats that test
+with Linux socket drop counters and adds six download checks.
+[Seeded synthetic loss](LOSS.md)
 and [sender history](RATE.md) cover retry cost and restoration delay
 under repeatable loss patterns.
 
