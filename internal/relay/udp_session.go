@@ -69,9 +69,24 @@ func udpOpening(h http.Header, session string) (token string, retry, valid bool)
 }
 
 type udpAttachment struct {
-	ready  atomic.Bool
-	sender packetSender
-	stop   context.CancelFunc
+	ready       atomic.Bool
+	sender      packetSender
+	stop        context.CancelFunc
+	retryWorker bool // registered before publication, released after the worker joins
+}
+
+const (
+	udpPeerLimit  = 8
+	maxRetiredUDP = 8
+)
+
+// Only one worker may read the socket. While that worker is submitting a
+// reply it publishes the attachment under udpSession.mu. A handover may
+// then transfer ownership of the socket without waiting for the old send.
+// Each HTTP request has its own attachment, including opening retries.
+type udpPeer struct {
+	*net.UDPConn
+	sending atomic.Pointer[udpAttachment]
 }
 
 // The gateway owns the destination sockets independently of the request.
@@ -86,7 +101,9 @@ type udpSession struct {
 	retried, used bool
 	epoch         uint64
 	resumable     bool
-	peers         map[netip.AddrPort]*net.UDPConn
+	peers         map[netip.AddrPort]*udpPeer
+	retryHandlers int // includes any retired retry senders still in QUIC
+	displaced     int // old writers still waiting for transport release
 	workers       sync.WaitGroup
 	idle, grace   *time.Timer
 }
@@ -142,7 +159,8 @@ func (g *Gateway) bindUDP(device identity.Pin, p Policy, h http.Header, a *udpAt
 	rand.Read(raw[:])
 	k := key{device, hex.EncodeToString(raw[:])}
 	ctx, cancel := context.WithCancel(g.ctx)
-	u := &udpSession{opening: opening, retried: retry, ctx: ctx, cancel: cancel, dial: p.DialUDP, active: a, resumable: id == "new", peers: make(map[netip.AddrPort]*net.UDPConn)}
+	u := &udpSession{opening: opening, retried: retry, ctx: ctx, cancel: cancel, dial: p.DialUDP, active: a, resumable: id == "new", peers: make(map[netip.AddrPort]*udpPeer)}
+	u.trackRetry(a)
 	u.idle = time.AfterFunc(udpIdle, cancel)
 	g.udp[k] = u
 	g.counts[device]++
@@ -176,6 +194,16 @@ func (g *Gateway) bindUDP(device identity.Pin, p Policy, h http.Header, a *udpAt
 	return u, id, http.StatusOK
 }
 
+// A retry worker can itself be waiting inside an old datagram send.
+// Keep it charged to the association until the handler has joined it.
+// Called before publication or under u.mu, before shutdown can wait.
+func (u *udpSession) trackRetry(a *udpAttachment) {
+	if a.retryWorker {
+		u.retryHandlers++
+		u.workers.Add(1)
+	}
+}
+
 // Epoch zero is reserved for the second attempt at opening. An
 // established session can only move via its server-issued resume handle.
 func (u *udpSession) replace(id string, epoch uint64, a *udpAttachment) (*udpSession, string, int) {
@@ -188,9 +216,23 @@ func (u *udpSession) replace(id string, epoch uint64, a *udpAttachment) (*udpSes
 		if u.epoch != 0 || u.retried || u.used {
 			return nil, "", http.StatusConflict
 		}
-		u.retried = true
 	} else if epoch <= u.epoch {
 		return nil, "", http.StatusConflict
+	}
+	// Reserve before changing the epoch, active request or grace timer.
+	// No new send can start while we hold the lock. Ongoing sends can
+	// still finish, in which case that reader continues on its own.
+	needed := u.displaced
+	for _, peer := range u.peers {
+		if peer.sending.Load() != nil {
+			needed++
+		}
+	}
+	if needed > maxRetiredUDP || a.retryWorker && u.retryHandlers >= 1+maxRetiredUDP {
+		return nil, "", http.StatusTooManyRequests
+	}
+	if epoch == 0 {
+		u.retried = true
 	}
 	if u.grace != nil {
 		u.grace.Stop()
@@ -199,13 +241,25 @@ func (u *udpSession) replace(id string, epoch uint64, a *udpAttachment) (*udpSes
 	if u.active != nil {
 		u.active.stop()
 	}
+	u.trackRetry(a)
 	u.active, u.epoch = a, epoch
+	for dst, peer := range u.peers {
+		if peer.sending.Swap(nil) != nil {
+			u.displaced++
+			u.workers.Go(func() { u.replies(peer, dst) })
+		}
+	}
 	return u, id, http.StatusOK
 }
 
 func (u *udpSession) detach(a *udpAttachment, keep bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if a.retryWorker {
+		a.retryWorker = false
+		u.retryHandlers--
+		u.workers.Done()
+	}
 	if u.active != a {
 		return
 	}
@@ -235,14 +289,14 @@ func (u *udpSession) forward(a *udpAttachment, dst netip.AddrPort, payload []byt
 	u.idle.Reset(udpIdle)
 	c := u.peers[dst]
 	if c == nil {
-		if len(u.peers) >= 8 {
+		if len(u.peers) >= udpPeerLimit {
 			return
 		}
-		var err error
-		c, err = u.dial(dst)
+		conn, err := u.dial(dst)
 		if err != nil {
 			return
 		}
+		c = &udpPeer{UDPConn: conn}
 		u.peers[dst] = c
 		u.workers.Go(func() { u.replies(c, dst) })
 	}
@@ -253,12 +307,17 @@ func (u *udpSession) forward(a *udpAttachment, dst netip.AddrPort, payload []byt
 	}
 }
 
-func (u *udpSession) replies(c *net.UDPConn, dst netip.AddrPort) {
+func (u *udpSession) replies(c *udpPeer, dst netip.AddrPort) {
+	owner := true
 	defer func() {
-		c.Close()
 		u.mu.Lock()
+		defer u.mu.Unlock()
+		if !owner {
+			u.displaced--
+			return
+		}
+		c.Close()
 		delete(u.peers, dst)
-		u.mu.Unlock()
 	}()
 	var b [maxPacket + 1]byte
 	header := udpHeader(b[:0], dst)
@@ -272,9 +331,21 @@ func (u *udpSession) replies(c *net.UDPConn, dst netip.AddrPort) {
 		}
 		u.mu.Lock()
 		a := u.active
+		if a == nil || !a.ready.Load() {
+			u.mu.Unlock()
+			continue
+		}
+		c.sending.Store(a)
 		u.mu.Unlock()
-		if a != nil && a.ready.Load() && a.sender.send(b[:len(header)+n]) != nil {
+		err = a.sender.send(b[:len(header)+n])
+		// A replacement won this race if the token is no longer ours.
+		// Never read, close or remove the new owner's socket on that path.
+		owner = c.sending.CompareAndSwap(a, nil)
+		if err != nil {
 			a.stop()
+		}
+		if !owner {
+			return
 		}
 	}
 }

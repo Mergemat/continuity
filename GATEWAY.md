@@ -304,6 +304,17 @@ The gateway rejects missing sessions and stale epochs. Successful
 reattachment retires the previous request. Neither an expired handle
 nor a delayed resume can create new destination sockets.
 
+An upstream socket normally has one reader. If an old transport is
+still sending a reply at handover, a fresh reader takes the same
+socket. The retiring reader cannot read again, close the socket or
+remove it after the old send returns. No old packet is replayed on
+the new attachment. Up to eight displaced readers and eight retiring
+selective handlers may wait for the old transports, per association.
+An additional handover that would exceed a limit gets HTTP 429 without
+consuming the epoch or interrupting the active attachment. Retiring
+workers still count toward the association's lifetime. A long transport
+shutdown can delay release of the device slot.
+
 The client samples outer QUIC receive counters every 150 ms. It saves
 the receive count after submitting each application packet. A reply
 earlier in the same sample cannot clear a later write. Once an interval

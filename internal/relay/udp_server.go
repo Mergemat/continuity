@@ -39,7 +39,7 @@ func (g *Gateway) serveUDP(w http.ResponseWriter, r *http.Request, device identi
 	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	a := &udpAttachment{stop: cancel}
+	a := &udpAttachment{stop: cancel, retryWorker: len(repair) == 1 && repair[0] == retryVersion}
 	u, id, status := g.bindUDP(device, policy, r.Header, a)
 	if status != http.StatusOK {
 		w.WriteHeader(status)
