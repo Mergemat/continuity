@@ -16,6 +16,7 @@ type watchdog struct {
 	last          time.Time
 	partial       time.Time
 	fragmentBytes int
+	slowBulk      bool
 	race          *frameRace
 	fired         bool
 	replaying     bool
@@ -57,7 +58,9 @@ func (w *watchdog) enableRecovery(race *frameRace) {
 	}
 }
 
-func (w *watchdog) progress() {
+func (w *watchdog) progress() { w.advance(false) }
+
+func (w *watchdog) advance(slowBulk bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.fired {
@@ -66,6 +69,7 @@ func (w *watchdog) progress() {
 	w.retireHedge()
 	w.partial = time.Time{}
 	w.fragmentBytes = 0
+	w.slowBulk = slowBulk
 	w.last = time.Now()
 	if w.timer == nil {
 		w.timer = time.AfterFunc(w.interval, w.tick)
@@ -91,6 +95,11 @@ func (w *watchdog) fragment(n int) {
 	w.fragmentBytes += n
 	if w.partial.IsZero() {
 		w.partial = now
+		// The previous wakeup may have seen silence before the
+		// header arrived. Keep the early deadline for this frame.
+		if w.slowBulk && w.race.eligible(w.client.received.Load()) {
+			w.timer.Reset(w.hedgeDelay())
+		}
 	} else if (w.interval < w.client.timeout || w.replaying) && !now.Before(w.partial.Add(w.interval)) && w.client.hasReserve(w.path) {
 		// A standby may have authenticated since the timer last ran.
 		w.expire(true)

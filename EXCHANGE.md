@@ -138,6 +138,12 @@ transport is the default choice. This requires cursor support on both paths. Sil
 the first byte, local writes, idle time between frames and a zero
 cursor do not qualify.
 
+For the first overlap, [automatic rate measurement](GATEWAY.md#slow-transfers)
+can shorten the delay to one eighth of the early deadline (500 ms by
+default). This requires two consecutive windows of at least 96 KiB
+each taking at least two seconds. The delay starts at the first fragment
+of the next incomplete frame. The original deadline still applies.
+
 The main reader keeps its stream. The extra GET can take over only if
 the response passes the ordinary TLS and cursor checks and contains a
 complete data frame at the still-current offset. The watchdog serializes

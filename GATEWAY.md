@@ -375,9 +375,34 @@ JSON to force legacy downloads during a comparison. See
 
 ### Slow transfers
 
+With the default zero threshold, pooled streaming clients compare
+recent network reads on the two transports at each gateway address.
+The first frame of at least 4 KiB primes the measurement. Subsequent
+frames of at least 4 KiB contribute to windows of at least 96 KiB.
+Heartbeats and smaller frames taking at least 500 ms reset the windows.
+Each replacement stream starts new windows. Measurements exclude
+local writes and credit queue waits.
+
+After a successful session including DELETE, the pool can retain one
+rate per path for 30 seconds. The rate covers all complete windows of
+the measured stream. If its last two windows each took at least 500 ms,
+the next opening can give the other transport up to 120 ms of priority.
+A measured alternative needs at least 1.5 times the rate. A previously
+authenticated alternative with no recent sample gets one trial per
+slow sample. The same preference applies when choosing a warm path
+for the combined initial request. Neither path is disabled.
+
+Two consecutive windows of at least two seconds each also allow
+[earlier recovery of an incomplete frame](EXCHANGE.md#overlapping-a-cursor-read).
+A slow origin or shared bottleneck can affect both transports. Sampling
+uses existing transfers, stores no destinations and leaves UDP unchanged.
+
+#### Manual threshold
+
 The optional client setting `"slow_download_kbps": 1350` enables one
 transport change during a continuous download. The value is a decimal
-kbit/s threshold. Zero (the default) disables the feature. Tune it from
+kbit/s threshold. A positive value replaces automatic rate comparison
+and earlier bulk recovery. Tune it from
 completed downloads on your link. A slow origin or a shared bottleneck
 can also reduce throughput, and switching may add latency.
 
@@ -393,8 +418,7 @@ frame. The original path remains available for failure recovery.
 
 For the next minute, new connections using the same pool give the other
 transport a head start of up to 120 ms, unless both are marked slow.
-The pool stores only expiration times in memory. No traffic is sent
-to measure speed in the background. The feature leaves UDP unchanged.
+This manual policy keeps expiration times in memory.
 
 ### Diagnostics
 
@@ -412,6 +436,8 @@ For streaming sessions, use these fields to distinguish where time went.
 |---|---|
 | `frameTimeouts` | Early stalls with part of a frame buffered. Included in `stalls`. |
 | `replayTimeouts` | Incomplete frames reaching the full timeout on a retry before any new payload was delivered. Separate from early stalls. |
+| `bulkHeadStarts` | Opening HEAD requests delayed by recent bulk transfer measurements. |
+| `bulkHedges` | Subset of `frameHedges` launched early after two very slow windows. |
 | `frameHedges` | Extra cursor GETs started during partial frames. Another requires a win and 224 KiB of new local delivery. |
 | `hedgeWins` | Complete replacement frames selected before the ordinary timeout. These count separately from retries and stalls. |
 | `sameTransportWins` | Subset of `hedgeWins` that opened a fresh request on the current transport after comparing recent successful reads. |

@@ -138,6 +138,8 @@ func (p *Pool) Stats(c *exchange.Client) map[string]any {
 		"stalls": c.Stalls(), "frameTimeouts": c.FrameTimeouts(), "replayTimeouts": c.ReplayTimeouts(), "slowSwitches": c.SlowSwitches(),
 	}
 	if c.TraceDownload && c.Streaming() {
+		m["bulkHeadStarts"] = c.BulkHeadStarts()
+		m["bulkHedges"] = c.BulkHedges()
 		m["sameTransportWins"] = c.SameTransportWins()
 		resume := c.ResumeWaits()
 		m["maxH3ResumeMs"] = max(resume[0], resume[2])

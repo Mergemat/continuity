@@ -52,7 +52,9 @@ for DNS too. Unsupported destinations have no direct forwarding path.
 The host can still send traffic outside the device if routing is incomplete.
 
 `queue_start` opts into the combined initial upload on a verified warm
-path for TCP/443. `slow_download_kbps` is optional. Both default to off.
+path for TCP/443 and defaults to off. Leaving `slow_download_kbps` at
+zero selects [automatic rate comparison](GATEWAY.md#slow-transfers)
+on pooled streams. A positive value sets a manual threshold.
 With `stats` enabled, completed sessions emit JSON on standard error.
 The counters describe local handling and retries. They do not measure
 delivery to the final application.

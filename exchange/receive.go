@@ -76,7 +76,8 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 	var rate pace
 	// Each replacement has its own pace window. The first data frame
 	// primes the sample without charging its recovery time.
-	measure := c.SlowDownloadKbps > 0 && c.SlowSwitches() == 0
+	automatic := c.History != nil && c.SlowDownloadKbps == 0
+	measure := automatic || c.SlowDownloadKbps > 0 && c.SlowSwitches() == 0
 	var start time.Time
 	var clock flowClock
 	if c.TraceDownload {
@@ -142,6 +143,11 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 		if c.TraceDownload {
 			clock.finish()
 		}
+		// Retain completed windows on both sides of a transport change.
+		// The pool sees them only after the upload and DELETE also succeed.
+		if automatic && size >= 4096 && rate.windows >= 2 && rate.bytes == 0 {
+			c.samples[path] = rate.sample()
+		}
 		pos := c.received.Add(uint64(size))
 		if pos/ackStep != (pos-uint64(size))/ackStep {
 			if c.TraceDownload {
@@ -160,10 +166,10 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 			timer.enableRecovery(race)
 			fast = true
 		}
-		if slow && c.canMove(path) {
+		if slow && c.SlowSwitches() == 0 && c.canMove(path) {
 			return errSlow
 		}
-		timer.progress()
+		timer.advance(automatic && size >= 4096 && rate.trickleWindows >= 2 && c.frameHedges.Load() == 0)
 	}
 }
 

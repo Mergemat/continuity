@@ -42,6 +42,9 @@ func (c *Client) StartPath() (int, bool) {
 	defer h.mu.Unlock()
 	now := time.Now()
 	for _, i := range []int{h.last, h.last ^ 1, h.last ^ 2, h.last ^ 3} {
+		if c.SlowDownloadKbps == 0 && c.usable(i^1) && now.Before(h.startUntil[i^1]) && h.slower(i, now) {
+			continue
+		}
 		if c.usable(i) && now.Before(h.startUntil[i]) && !now.Before(h.until[i]) {
 			return i, true
 		}

@@ -29,6 +29,7 @@ type Client struct {
 	// authenticated alternate transport after two slow receive windows.
 	SlowDownloadKbps int
 	History          *PathHistory
+	samples          [4]bulkSample // download worker hands this to connect through done
 	slowSwitches     atomic.Uint64
 	negotiated       [4]atomic.Bool
 	streaming        atomic.Bool
@@ -215,6 +216,10 @@ func (c *Client) open(ctx context.Context, prefix []byte) error {
 		}
 		go func() {
 			c.headStart(ctx, i)
+			if err := ctx.Err(); err != nil {
+				done <- trial{i, err}
+				return
+			}
 			_, _, err := c.request(ctx, i, "HEAD", "", nil, false)
 			done <- trial{i, err}
 		}()
@@ -412,9 +417,6 @@ func (c *Client) connect(parent context.Context, ep Endpoint, target string, rea
 	defer func() { cancel(nil); stop(); closeEP() }()
 	c.target = target
 	err := c.open(ctx, prefix)
-	if err == nil && c.History != nil {
-		defer func() { c.History.mu.Lock(); c.History.last = c.Active(); c.History.mu.Unlock() }()
-	}
 	if ready != nil {
 		err = errors.Join(err, ready(err))
 	}
@@ -452,5 +454,8 @@ func (c *Client) connect(parent context.Context, ep Endpoint, target string, rea
 		return failure
 	}
 	_, _, err = c.do(ctx, "DELETE", "", nil)
+	if err == nil && c.History != nil {
+		c.rememberSuccess()
+	}
 	return err
 }

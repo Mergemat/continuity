@@ -327,12 +327,18 @@ func routeUDP(t *testing.T, apps *stack.Stack) {
 	}
 	var times []int64
 	var sizes [3]int
+	var missing []int
+	var gap, longest int
 	first := int64(-1)
 	cold := int64(-1)
 	for i, r := range received {
 		if r.IsZero() {
+			missing = append(missing, i)
+			gap++
+			longest = max(longest, gap)
 			continue
 		}
+		gap = 0
 		delay := r.Sub(sent[i]).Milliseconds()
 		if cold < 0 || r.Sub(start).Milliseconds() < cold {
 			cold = r.Sub(start).Milliseconds()
@@ -347,6 +353,7 @@ func routeUDP(t *testing.T, apps *stack.Stack) {
 		t.Fatal("no UDP replies")
 	}
 	slices.Sort(times)
+	t.Logf("missing_indices=%v longest_gap_packets=%d", missing, longest)
 	t.Logf("echo=%d/%d by_size=%v first_echo_ms=%d first_rtt_ms=%d median_ms=%d p95_ms=%d", len(times), count, sizes, cold, first, times[len(times)/2], times[(95*len(times)-1)/100])
 }
 

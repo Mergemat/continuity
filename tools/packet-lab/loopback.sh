@@ -25,6 +25,7 @@ case "${CONTINUITY_LAB_RECOVERY:-}" in
     repeat) set -- -repeat-frames; alt= ;;
     repeat-wan) set -- -repeat-frames; alt=; timeout=180s ;;
     soak) timeout=360s ;;
+    throughput) ;;
     "") ;;
     *) set -- -partial-frame ;;
 esac
@@ -52,6 +53,10 @@ cat >"$tmp/profile.json" <<JSON
     "stats": true
 }
 JSON
+if [ "${CONTINUITY_LAB_RECOVERY:-}" = throughput ]; then
+    CONTINUITY_THROUGHPUT_LAB="$tmp/profile.json" go test -v -count=1 -timeout=420s -run '^TestLabThroughput$' ./internal/link
+    exit
+fi
 CONTINUITY_CORE_BINARY="${CONTINUITY_CORE_BINARY:-$PWD/dist/continuity-core}" \
 CONTINUITY_PACKET_LAB="$tmp/profile.json" CONTINUITY_LAB_TRANSFER=1 \
 go test -v -count=1 -timeout="$timeout" -run '^TestLabRoute$' ./cmd/continuity-core

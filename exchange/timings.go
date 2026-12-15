@@ -11,6 +11,8 @@ func (c *Client) SameTransportWins() uint64 { return c.timings.sameTransportWins
 
 // Keep only maxima and counts, never content or IDs.
 type flowTimings struct {
+	bulkHeadStarts       atomic.Uint64
+	bulkHedges           atomic.Uint64
 	sameTransportWins    atomic.Uint64
 	frame, write, credit atomic.Int64
 	heartbeats           atomic.Uint64
@@ -60,3 +62,10 @@ func (c *Client) recordResume(path int, start time.Time) {
 		dst.Store(ms)
 	}
 }
+
+// BulkHedges counts early reserve requests on sustained slow downloads.
+// These requests are included in FrameHedges.
+func (c *Client) BulkHedges() uint64 { return c.timings.bulkHedges.Load() }
+
+// BulkHeadStarts counts opening requests deferred by recent transfer rates.
+func (c *Client) BulkHeadStarts() uint64 { return c.timings.bulkHeadStarts.Load() }

@@ -49,9 +49,12 @@ func (h *frameRace) eligible(pos uint64) bool {
 	return h != nil && h.stop == nil && h.minCursor != 0 && pos >= h.minCursor
 }
 
-// A proven reserve gets more lead time on a later trickle. Large
-// partial reads retain the ordinary delay, as does the first race.
+// Sustained slow delivery can advance the first race. After a win,
+// only small fragments get an earlier start on later races.
 func (w *watchdog) hedgeDelay() time.Duration {
+	if w.slowBulk {
+		return w.interval / 8
+	}
 	if w.race.minCursor > 1 && w.fragmentBytes < 1024 {
 		return w.interval / 4
 	}
@@ -76,6 +79,9 @@ func (w *watchdog) hedge(now time.Time, left time.Duration) time.Duration {
 	ctx, cancel := context.WithCancel(h.parent)
 	h.stop = cancel
 	c.frameHedges.Add(1)
+	if w.slowBulk {
+		c.timings.bulkHedges.Add(1)
+	}
 	path := h.history.choose(w.path, now, w.interval)
 	go w.fetch(ctx, path, c.received.Load(), now)
 	return left

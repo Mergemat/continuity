@@ -352,3 +352,66 @@ in both cases. If the faster transport stops responding entirely,
 the original four-second deadline still leads to a serial retry on the
 other transport. The test checks the exact cursor and contents and
 waits for cancellation of all outstanding reads.
+
+## Ordinary downloads and rate history
+
+A separate trial on the same day used a disposable IPv6 gateway,
+synthetic data and no injected faults. Each cell is a verified 640 KiB
+download in seconds, measured from opening through EOF. Each row
+used the same pool across all six sessions and separate history per
+mode. The [comparison](README.md#compare-download-transports)
+uses the Exchange client directly. These times exclude session teardown
+and the packet stack. All 18 sessions also closed successfully.
+
+| Client | H2 | H3 | Auto | H3 | H2 | Auto |
+|---|---:|---:|---:|---:|---:|---:|
+| `e77632b` | 7.898 | 4.203 | 4.361 | 8.300 | 5.245 | 10.390 |
+| Rate history only | 6.229 | 36.683 | 2.405 | 37.746 | 3.521 | 2.646 |
+| Rate history and early overlap | 8.265 | 23.803 | 2.443 | 43.711 | 1.693 | 2.713 |
+
+Both automatic sessions used H3 in the first row and H2 in each later
+row. Neither automatic session in the last row needed a rate hint or
+overlap. The 43.711 s H3 session completed without a single stall
+timeout. Its challenge response had arrived in 1.489 s. Setup time
+alone was a poor predictor of transfer time. The large variation, warm
+connections and small sample preclude attributing the difference between
+rows to the policy.
+
+Three additional trials forced only the first opening handshake.
+Every session passed the content and shutdown checks.
+
+| First opening | First transfer | Free choice | Free choice |
+|---|---:|---:|---:|
+| H3, initial overlap implementation | H3 to H2 in 15.207 s | H2 3.362 s | H2 3.923 s |
+| H3, retained samples on both paths | H3 6.856 s | H2 to H3 in 5.957 s | H3 12.811 s |
+| H2, retained samples on both paths | H2 3.501 s | H2 1.156 s | H2 1.420 s |
+
+In the first row one early reserve read won without a timeout. In
+the second row a rate hint gave H2 a head start on the next opening,
+then one stall required a retry on H3. The policy can pick a path
+that later slows down. It does not guarantee the faster transport.
+
+A separate simulated-clock test delivers 17 frames of 32 KiB. At
+900 ms per primary frame a reserve delivering each frame in 100 ms
+finishes the transfer in 7.8 s. At 800 ms per reserve frame the
+primary wins and finishes in 15.3 s. At 200 ms per primary frame
+there is no extra GET. The test checks exact content and cursor.
+
+### Packet core on the same route
+
+Ten fresh Darwin packet core launches each sent 45 UDP echoes and
+verified an 8192-byte TCP response. All TCP sessions completed. The
+core reported 450 sends, 414 replies and zero local drops. The missing
+36 replies cannot be localized from the client counters.
+
+| Order | Core | Echo replies per launch |
+|---|---|---|
+| 1–2 | Automatic comparison | 38, 37 |
+| 3–4 | `e77632b` | 40, 45 |
+| 5–8 | Automatic, baseline, baseline, automatic | 43, 42, 41, 41 |
+| 9–10 | Automatic with unavailable peer check | 42, 45 |
+
+The two alternating pairs produced 84/90 and 83/90 replies for the
+changed and baseline builds respectively. The longest sequence of
+missing packets in those pairs was two. The rate comparison applies
+to streaming TCP downloads only. UDP delivery remains best effort.

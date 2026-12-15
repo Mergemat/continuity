@@ -19,6 +19,39 @@ Set `LAB_PORT` to a free TCP and UDP port above 1023 if 48723 is busy.
 The script uses both loopback families, makes new credentials and removes
 its private working directory on exit.
 
+## Compare download transports
+
+On macOS use the loopback fixture to check the comparison itself.
+
+```sh
+CONTINUITY_LAB_RECOVERY=throughput sh tools/packet-lab/loopback.sh
+CONTINUITY_LAB_RECOVERY=throughput CONTINUITY_LAB_FIRST=h3 sh tools/packet-lab/loopback.sh
+```
+
+For a remote trial run this command between steps 3 and 5 below with
+a fresh gateway and no injected faults.
+
+```sh
+CONTINUITY_THROUGHPUT_LAB="$work/profile.json" \
+go test -count=1 -timeout=420s -v -run '^TestLabThroughput$' ./internal/link
+```
+
+This exercises Exchange directly over the primary address. The packet
+device, application TCP stack and route selection are outside this test.
+Each session downloads 640 KiB of synthetic payload and checks the
+challenge, both SHA-256 digests, EOF and successful close. The default
+order is HTTP/2, HTTP/3, automatic, HTTP/3, HTTP/2, automatic. The
+transport pool is shared and each mode has independent rate history.
+Later sessions can benefit from warm connections.
+
+Set `CONTINUITY_LAB_FIRST=h2` or `h3` for three automatic sessions instead.
+Only the first opening handshake is constrained. Both transports remain
+available for data recovery. The other two sessions start freely.
+`total_ms` runs from opening to EOF, excluding DELETE. `ack_ms` ends
+at the challenge response, and `body_ms` covers the remaining time.
+`mbps` uses total time. `bulk` counts early overlapping reads after
+slow windows and `hints` counts delayed opening requests.
+
 ## Remote route test
 
 Use a gateway you administer. A bound uplink exposes the source address
@@ -68,6 +101,10 @@ classification or explain why a route is unavailable.
    CONTINUITY_LAB_TRANSFER=1 \
    go test -v -count=1 -timeout=90s -run '^TestLabRoute$' ./cmd/continuity-core
    ```
+
+   The UDP test logs zero-based missing indices and the longest run of
+   consecutive misses at its deadline. A passing test can still have
+   missing replies. Compare the counts with the final UDP core summary.
 
 5. Stop the lab and remove the disposable files on each host. The
    gateway lifetime is limited to 15 minutes. A normal exit removes its
