@@ -72,11 +72,17 @@ part acknowledged in under 500 ms can triple the next read, up to
 128 KiB. A wait over two seconds can halve the read down to 8 KiB.
 Shorter request timeouts reduce both thresholds proportionally.
 
-The pool also estimates throughput from its last eight successful
+The pool also estimates throughput from up to eight recent successful
 upload receipts. It adds their bytes and measures from the earliest
 dispatch, including network wait. This permits growth even when
 round trips routinely take over 500 ms. The estimate can admit up to
 four seconds of measured throughput. The hard pool ceiling is 1 MiB.
+At the initial allowance, a receipt for at least 32 KiB confirms
+recovery if it takes less than both four seconds and one eighth of
+the request timeout. The pool then discards samples older than four
+seconds from dispatch, or one third of the timeout if shorter. This
+keeps a past stall from depressing the estimate after recovery.
+
 The sender consumes ready receipts in sequence before the next read.
 A full part can grow up to threefold into an existing allowance,
 using at most half the pool per read. This does not multiply the

@@ -90,15 +90,28 @@ func (q *uploadBudget) observe(n int, start time.Time, timeout time.Duration) in
 	}
 	q.recent[q.next] = uploadSample{start, n}
 	q.next = (q.next + 1) % window
+	// At the initial allowance, a fresh 32 KiB receipt can prove
+	// recovery if eight such transfers would fit the deadline.
+	// Discard both the time and the bytes of older samples together.
+	now := time.Now()
+	horizon := min(timeout/3, 4*time.Second)
+	recovered := q.limit == initialUpload && n >= uploadStart && now.Sub(start) < min(timeout/window, horizon)
 	bytes := 0
-	for _, s := range q.recent {
-		if s.size > 0 && s.start.Before(start) {
+	for i, s := range q.recent {
+		if s.size == 0 {
+			continue
+		}
+		if recovered && now.Sub(s.start) > horizon {
+			q.recent[i] = uploadSample{}
+			continue
+		}
+		if s.start.Before(start) {
 			start = s.start
 		}
 		bytes += s.size
 	}
-	duration := max(time.Since(start), time.Microsecond)
-	budget := float64(bytes) * float64(min(timeout/3, 4*time.Second)) / float64(duration)
+	duration := max(now.Sub(start), time.Microsecond)
+	budget := float64(bytes) * float64(horizon) / float64(duration)
 	full := min(float64(window*chunk), budget)
 	q.limit = max(q.limit, int(full)/uploadFloor*uploadFloor)
 	return q.limit / window
