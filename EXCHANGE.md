@@ -77,6 +77,11 @@ upload receipts. It adds their bytes and measures from the earliest
 dispatch, including network wait. This permits growth even when
 round trips routinely take over 500 ms. The estimate can admit up to
 four seconds of measured throughput. The hard pool ceiling is 1 MiB.
+The sender consumes ready receipts in sequence before the next read.
+A full part can grow up to threefold into an existing allowance,
+using at most half the pool per read. This does not multiply the
+shared allowance. All charged parts still enter the same byte queue.
+
 An idle pool starts at 64 KiB when a new flow arrives. A gap of
 500 ms with no data in flight also resets the estimate on an existing
 flow. Outstanding data can still take the full request deadline.

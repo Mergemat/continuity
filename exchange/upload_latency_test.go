@@ -17,20 +17,22 @@ import (
 // Payload bytes share one serializer. Propagation overlaps serialization
 // of later parts and we ignore request headers and TLS overhead.
 func TestUploadLatency(t *testing.T) {
-	for _, size := range []int{256 << 10, 2 << 20} {
-		for _, policy := range []string{"pooled", "fixed32", "prePool"} {
-			t.Run(fmt.Sprintf("%dKiB/%s", size>>10, policy), func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) {
-					simulateUploadLatency(t, size, policy)
+	for _, rtt := range []time.Duration{100 * time.Millisecond, 400 * time.Millisecond, 700 * time.Millisecond, time.Second} {
+		for _, size := range []int{256 << 10, 2 << 20} {
+			for _, policy := range []string{"pooled", "fixed32", "prePool"} {
+				t.Run(fmt.Sprintf("%s/%dKiB/%s", rtt, size>>10, policy), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						simulateUploadLatency(t, rtt, size, policy)
+					})
 				})
-			})
+			}
 		}
 	}
-}
 
-func simulateUploadLatency(t *testing.T, size int, policy string) {
+}
+func simulateUploadLatency(t *testing.T, rtt time.Duration, size int, policy string) {
 	const rate = 2 << 20
-	const rtt = 400 * time.Millisecond
+
 	ctx, cancel := context.WithCancelCause(t.Context())
 	defer cancel(nil)
 	dst := &memory{src: bytes.NewReader(nil)}
@@ -131,9 +133,14 @@ func simulateUploadLatency(t *testing.T, size int, policy string) {
 	if policy == "pooled" && beforeAck > initialUpload {
 		t.Fatal("cold upload exceeded its initial allowance")
 	}
-	// Allow two extra RTTs to ramp up on this empty path. A stalled
-	// window or a serialized EOF on the 2 MiB transfer exceeds that.
-	if policy == "pooled" && elapsed > ideal+2*rtt {
+	// With a bandwidth-delay product over the 1 MiB ceiling, even a
+	// full window will stall. Allow extra turns for the ramp and a
+	// second window. Fixed 32 KiB reads miss both long-RTT bounds.
+	limit := ideal + 2*rtt
+	if rtt > 500*time.Millisecond && size > window*chunk {
+		limit += rtt * 3 / 2
+	}
+	if policy == "pooled" && elapsed > limit {
 		t.Fatal("slow upload ramp or EOF")
 	}
 	if policy != "pooled" && (elapsed-lastAck != rtt || beforeAck != window*(32<<10)) {

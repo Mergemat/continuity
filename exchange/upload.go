@@ -59,6 +59,14 @@ func (q *uploadBudget) refresh(first bool) {
 	}
 }
 
+// The replay window is a count, not a requirement to divide every
+// byte allowance eight ways. Permit a pair of full reads when the
+// budget would otherwise leave a high-latency link idle. Every actual
+// dispatch still acquires its own bytes from the shared queue.
+func readLimit(perSlot int) int {
+	return min(chunk, perSlot*(window/2))
+}
+
 // Reuse recent capacity cautiously. A slow link can replace a fast one
 // between two requests. Also respect a concurrent session's backoff.
 func (q *uploadBudget) part(capacity int) int {
@@ -72,13 +80,13 @@ func (q *uploadBudget) part(capacity int) int {
 // aggregate throughput from at most eight successful receipts, including
 // the full wait from the earliest dispatch. Count each byte once, even
 // when the requests overlap. Allow at most four seconds of measured work.
-func (q *uploadBudget) observe(n int, start time.Time, timeout time.Duration) {
+func (q *uploadBudget) observe(n int, start time.Time, timeout time.Duration) int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if n > q.limit {
 		// A read from before a reduction is running alone. Do not let
 		// it immediately undo the lower budget for all other clients.
-		return
+		return uploadFloor
 	}
 	q.recent[q.next] = uploadSample{start, n}
 	q.next = (q.next + 1) % window
@@ -93,6 +101,7 @@ func (q *uploadBudget) observe(n int, start time.Time, timeout time.Duration) {
 	budget := float64(bytes) * float64(min(timeout/3, 4*time.Second)) / float64(duration)
 	full := min(float64(window*chunk), budget)
 	q.limit = max(q.limit, int(full)/uploadFloor*uploadFloor)
+	return q.limit / window
 }
 
 func (q *uploadBudget) busy() bool {

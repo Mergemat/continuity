@@ -320,7 +320,10 @@ func (c *Client) upload(ctx context.Context, ep Endpoint, abort context.CancelCa
 		return sample.err
 	}
 	for n := first; ; n++ {
-		if len(pending) == window {
+		// A byte-limited pool can run out of credit well before the
+		// eight-part replay window fills. Consume contiguous receipts
+		// as soon as they are ready so a fast path can grow immediately.
+		for len(pending) > 0 && (len(pending) == window || len(pending[0]) != 0) {
 			if err := wait(); err != nil {
 				return err
 			}
@@ -329,7 +332,7 @@ func (c *Client) upload(ctx context.Context, ep Endpoint, abort context.CancelCa
 			return context.Cause(ctx)
 		}
 		if budget != nil {
-			capacity = min(capacity, max(uploadStart, budget.part(chunk)))
+			capacity = min(capacity, readLimit(budget.part(chunk)))
 		}
 		b := make([]byte, capacity)
 		size, err := ep.Read(b)
@@ -377,10 +380,17 @@ func (c *Client) upload(ctx context.Context, ep Endpoint, abort context.CancelCa
 					abort(e)
 				}
 				if charge {
+					single := next
 					if e == nil {
-						budget.observe(size, start, c.timeout)
+						share := budget.observe(size, start, c.timeout)
+						if next == len(b) && size == len(b) && share > uploadFloor {
+							// Long propagation can make even a fast link miss
+							// the single-receipt growth threshold. Grow into
+							// measured aggregate credit, never past it.
+							next = max(next, min(readLimit(share), len(b)*uploadGrowth))
+						}
 					}
-					budget.release(size, len(b), next)
+					budget.release(size, len(b), single)
 				}
 				done <- feedback{next, len(b), e}
 			}()
