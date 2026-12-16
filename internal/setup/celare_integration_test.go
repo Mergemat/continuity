@@ -71,9 +71,18 @@ func TestCelareCLIIntegration(t *testing.T) {
 				return data
 			}
 			c := celareCLI{binary, dir}
+			var version struct{ Version string }
+			if err := json.Unmarshal(cli("version"), &version); err != nil {
+				t.Fatal(err)
+			}
+			support := routingSupport(version.Version)
 			var original []byte
 			wantRules := 0
 			switch tc.initial {
+			case "fresh":
+				if support == celareSharedRules {
+					wantRules = 1
+				}
 			case "empty":
 				if err := os.MkdirAll(dir, 0700); err != nil {
 					t.Fatal(err)
@@ -87,16 +96,24 @@ func TestCelareCLIIntegration(t *testing.T) {
 				if tc.initial == "custom" {
 					cli("rules", "add", "block", "example.org")
 					cli("rules", "add", "direct", "--port", "22")
-					wantRules += 2
+					cli("rules", "add", "direct", "geosite:cn", "geoip:cn", "--dns", "223.5.5.5")
+					cli("rules", "add", "proxy", "example.net", "--dns", "https://8.8.8.8/dns-query")
+					wantRules += 4
 				}
 				original = read(file)
-				if _, err := c.check(ctx, o); !errors.Is(err, errNeedsFullTunnel) {
-					t.Fatal("expected routing decision", err)
+				if support < celareSharedRules {
+					want := errNeedsFullTunnel
+					if support == celareBasic {
+						want = errUpdateCelare
+					}
+					if err := c.addProfile(ctx, o, tc.ip); !errors.Is(err, want) || !bytes.Equal(original, read(file)) {
+						t.Fatal("rules changed before opt-in or wrong compatibility result", err)
+					}
+					if support == celareBasic {
+						return
+					}
+					o.fullTunnel = true
 				}
-				if err := c.addProfile(ctx, o, tc.ip); !errors.Is(err, errNeedsFullTunnel) || !bytes.Equal(original, read(file)) {
-					t.Fatal("rules changed before opt-in")
-				}
-				o.fullTunnel = true
 			}
 			if _, err := c.check(ctx, o); err != nil {
 				t.Fatal(err)

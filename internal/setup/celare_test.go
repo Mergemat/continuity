@@ -45,11 +45,13 @@ if [ "$1 ${2-}" = "$TEST_FAIL" ]; then
 fi
 case "$1" in
   version) printf '%s\n' "$TEST_VERSION"; exit 0;;
+  status) printf '%s\n' "$TEST_STATUS"; exit 0;;
   config)
     case "$2" in
       check) test -f "$cfg";;
-      init) test "$3" = "--continuity"; test ! -e "$cfg"; mkdir -p "$CELARE_CONFIG_DIR"
-        printf '%s' "$TEST_DEFAULTS" > "$cfg";;
+      init) test ! -e "$cfg"; mkdir -p "$CELARE_CONFIG_DIR"
+        if [ "$#" = 2 ]; then printf '%s' "$TEST_STARTER" > "$cfg"
+        else test "$3" = "--continuity"; printf '%s' "$TEST_DEFAULTS" > "$cfg"; fi;;
       *) exit 1;;
     esac;;
   nodes)
@@ -81,6 +83,8 @@ func newCelareTest(t *testing.T) (string, string) {
 	t.Setenv("TEST_VERSION", `{"ok":true,"data":{"version":"0.3.1"}}`)
 	t.Setenv("TEST_NAME", "Home")
 	t.Setenv("TEST_RESULT", `{"ok":true,"data":{"results":[{"node":"Home","ok":true}]}}`)
+	t.Setenv("TEST_STARTER", celareStarter)
+	t.Setenv("TEST_STATUS", `{"ok":true,"data":{"version":"0.4.0","state":"down"}}`)
 	t.Setenv("TEST_DEFAULTS", celareDefaults)
 	t.Setenv("TEST_LOG", log)
 	t.Setenv("TEST_DIR", dir)
@@ -277,14 +281,16 @@ func TestCelareRetryAfterInterruptedAdd(t *testing.T) {
 }
 
 func TestCelareVersion(t *testing.T) {
-	for _, v := range []string{"0.3.0", "v0.3.0+build", "0.3.1", "0.13.0", "1.0.0"} {
-		if !supportsCelare(v, 0) {
-			t.Errorf("rejected %s", v)
-		}
-	}
-	for _, v := range []string{"dev", "0.2.99", "0.3.0-rc.1", "0.3", "bad.4.0", "0.3.00"} {
-		if supportsCelare(v, 0) {
-			t.Errorf("accepted %s", v)
+	for want, versions := range map[celareRouting][]string{
+		celareBasic:       {"0.3.0", "v0.3.0+build"},
+		celareFullTunnel:  {"0.3.1", "0.3.2", "0.3.99"},
+		celareSharedRules: {"0.4.0", "v0.4.0+build.2", "0.4.1", "0.13.0", "1.0.0"},
+		celareUnsupported: {"dev", "", "0.2.99", "0.3.0-rc.1", "0.3", "bad.4.0", "0.3.00", "0.4.0-rc.1", "0.4.9-dirty", "0.4.0+.", "0.4", "0.4.0 suffix", "18446744073709551616.0.0"},
+	} {
+		for _, v := range versions {
+			if got := routingSupport(v); got != want {
+				t.Errorf("routing support for %q = %d, want %d", v, got, want)
+			}
 		}
 	}
 	bin, dir := newCelareTest(t)

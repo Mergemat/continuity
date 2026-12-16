@@ -1,11 +1,28 @@
 # Native packet core for macOS
 
 `continuity-core` is a foreground process for a trusted host application.
-The parent supplies a packet device and handles address assignment, routes,
+The parent supplies a packet device or a private flow channel and handles routes,
 system DNS and recovery after exit. The core does not install or edit them.
 The packet stack uses gVisor. Exchange owns the remote sessions, retry
 policy, replay window, acknowledgements and path selection. The transport
 uses TLS and HTTP/2 or HTTP/3. There is no local proxy listener.
+
+## Shared routing on macOS
+
+With shared rules, Celare 0.4.0 owns the TUN and applies the same rule table
+it uses for its other profiles. Only proxy flows reach `continuity-core --managed-flows`.
+The core runs as the device owner, checks the authenticated gateway grant and
+keeps the normal flow limit. It has no direct fallback.
+
+The parent sends the same JSON line and lifetime commands as `--managed`.
+Descriptor 3 is a private connected Unix datagram socket pair. Each request
+carries one connected socket descriptor via SCM_RIGHTS and a binary header
+with version 1, IP protocol 6 or 17, a big-endian 16-bit port and four or
+sixteen address bytes. TCP uses a stream socket pair and UDP uses a datagram
+pair. The first byte on the new channel is 1 for local admission or 0 for
+a denied flow. Admission does not confirm the remote destination is reachable.
+Malformed requests may close without a reply. No port is opened on localhost.
+The original packet mode remains available without shared rules.
 
 ## Parent contract
 

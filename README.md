@@ -8,7 +8,7 @@ Continuity runs the gateway and the Mac packet engine. Celare handles the menu b
 
 ## Pair your VPS
 
-1. On your Mac, install [Celare 0.3.1+](https://github.com/Mergemat/celare/releases/latest) with `brew install --cask mergemat/tap/celare`.
+1. On your Mac, install [Celare 0.4.0+](https://github.com/Mergemat/celare/releases/latest) with `brew install --cask mergemat/tap/celare`.
 2. In Celare, choose **+ → Set up Continuity**, enter your VPS IP or SSH alias and click **Pair VPS**.
 3. Wait for the HTTPS test to pass. Select **My VPS** to use it. If disconnected, click **Connect**.
 
@@ -17,8 +17,7 @@ Allow TCP and UDP on port 8443. Celare can install Continuity through Homebrew.
 Your private keys stay on their own machines. Pairing leaves your current VPN connected.
 
 In **Advanced**, choose **All public ports** for apps beyond web browsing.
-If setup finds incompatible rules, **Use separate routing** skips them, including
-blocks, only on this profile. [Check what changes](INSTALL.md#routing-and-dns).
+Your [Celare rules](INSTALL.md#routing-and-dns) apply by default. Leave **Use separate routing** off to keep blocks and direct routes.
 
 Prefer Terminal? Replace `YOUR_VPS` with your SSH host.
 

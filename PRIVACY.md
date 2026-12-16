@@ -10,7 +10,7 @@ classify its traffic, throttle it or block the address.
 | --- | --- |
 | Wi-Fi operator or access provider | Your IP, gateway IP and port, TCP or UDP, connection times, packet sizes, direction and handshake metadata. A typical setup uses both protocols on 8443. |
 | VPS and its operator | Device certificate, destination addresses and ports, traffic sizes and any plaintext forwarded beyond the gateway. Use end-to-end HTTPS for sensitive requests. |
-| DNS resolver | Queries sent to that resolver and the gateway's outgoing IP. The default separate routing option uses 1.1.1.1. |
+| DNS resolver | Queries sent to that resolver and the source IP of the chosen route, either the gateway or your own network. |
 | Destination | The gateway's outgoing IP for tunneled traffic. Logins, cookies and app identifiers still identify you. |
 
 ## What protects the connection
@@ -34,7 +34,12 @@ The experimental padding in the legacy checker does not apply to a paired VPN.
 
 ## DNS and disconnects
 
-The packet core reserves TCP and UDP port 53 for its virtual DNS endpoints.
+With shared rules, Celare handles system DNS and routes queries according to
+your policy. A direct rule exposes the destination to your network. A direct
+DNS resolver also sees your own IP. Unencrypted direct DNS can reveal names
+to the network. Applications can use a different DNS resolver.
+
+In packet mode the core reserves TCP and UDP port 53 for its virtual DNS endpoints.
 It sends [DNS over HTTPS](https://www.rfc-editor.org/rfc/rfc8484.html#section-8) through
 the authenticated tunnel. A failed upstream lookup returns a DNS error. The core
 has no direct resolver fallback. Programs that use their own encrypted DNS may

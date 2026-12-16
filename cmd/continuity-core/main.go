@@ -1,5 +1,5 @@
-// Command continuity-core owns an inherited macOS packet device, never
-// the host's DNS or routes. The parent decides when to install routes.
+// Command continuity-core owns an inherited macOS packet device or flow
+// channel. The parent owns the host's DNS and routes.
 package main
 
 import (
@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"syscall"
 
 	"github.com/Mergemat/continuity/internal/buildinfo"
+	"github.com/Mergemat/continuity/internal/flowbridge"
 	"github.com/Mergemat/continuity/internal/packet"
 	"github.com/Mergemat/continuity/internal/relay"
 )
@@ -33,11 +35,12 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) != 1 {
-		return errors.New("usage: continuity-core CONFIG.json (inherited utun on fd 3)")
+		return errors.New("usage: continuity-core CONFIG.json | --managed | --managed-flows (inherited fd 3)")
 	}
 	var control *bufio.Scanner
 	var input io.Reader
-	if args[0] == "--managed" {
+	flows := args[0] == "--managed-flows"
+	if args[0] == "--managed" || flows {
 		control = bufio.NewScanner(os.Stdin)
 		if !control.Scan() {
 			return errors.New("missing managed configuration")
@@ -69,7 +72,14 @@ func run(ctx context.Context, args []string) error {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	dev, err := inherited()
+	var dev packet.Device
+	var bridge *net.UnixConn
+	if flows {
+		bridge, err = flowbridge.Open(3)
+		dev = bridge
+	} else {
+		dev, err = inherited()
+	}
 	if err != nil {
 		return err
 	}
@@ -88,12 +98,17 @@ func run(ctx context.Context, args []string) error {
 		}
 		return packet.Serve(ctx, dev, n, cfg.Limit)
 	}
-	return manage(ctx, cancel, control, dev, n, cfg.Limit)
+	return manage(ctx, cancel, control, os.Stdout, n.Check, func(ready func()) error {
+		if flows {
+			return flowbridge.ServeReady(ctx, bridge, n, cfg.Limit, ready)
+		}
+		return packet.ServeReady(ctx, dev, n, cfg.Limit, ready)
+	})
 }
 
 // stdin is also the parent lifetime signal. The only post-start command
 // rechecks the existing gateway bindings after routes change.
-func manage(ctx context.Context, cancel context.CancelFunc, control *bufio.Scanner, dev packet.Device, n *relay.Native, limit int) error {
+func manage(ctx context.Context, cancel context.CancelFunc, control *bufio.Scanner, out io.Writer, verify func(context.Context) error, serve func(func()) error) error {
 	check := make(chan struct{}, 1)
 	go func() {
 		defer cancel()
@@ -110,19 +125,22 @@ func manage(ctx context.Context, cancel context.CancelFunc, control *bufio.Scann
 	}()
 	started := make(chan struct{})
 	done := make(chan error, 1)
-	go func() { done <- packet.ServeReady(ctx, dev, n, limit, func() { close(started) }); cancel() }()
+	go func() {
+		done <- serve(func() { close(started) })
+		cancel()
+	}()
 	select {
 	case err := <-done:
 		return err
 	case <-started:
 	}
 	for {
-		if err := n.Check(ctx); err != nil {
+		if err := verify(ctx); err != nil {
 			cancel()
 			<-done
 			return err
 		}
-		if _, err := fmt.Fprintln(os.Stdout, "continuity-ready-v1"); err != nil {
+		if _, err := fmt.Fprintln(out, "continuity-ready-v1"); err != nil {
 			cancel()
 			<-done
 			return err

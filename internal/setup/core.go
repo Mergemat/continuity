@@ -60,6 +60,13 @@ func fileDigest(file string) ([32]byte, error) {
 	return result, nil
 }
 
+// Compare the installed file to the verified release before and after an
+// update. Never run the installed helper to decide whether it supports flows.
+func matchesCore(path string, want [sha256.Size]byte) bool {
+	got, err := fileDigest(path)
+	return err == nil && got == want
+}
+
 func safeRootFile(info os.FileInfo) bool {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	return ok && st.Uid == 0 && info.Mode()&(os.ModeSymlink|os.ModeSetuid|os.ModeSetgid|0022) == 0
@@ -104,7 +111,7 @@ func ensureCore(ctx context.Context, source string, app bool) error {
 		if !st.Mode().IsRegular() || !safeRootFile(st) {
 			return errors.New("refusing to replace an untrusted continuity-core installation")
 		}
-		if actual, err := fileDigest(corePath); err == nil && actual == want && st.Mode().Perm() == 0755 {
+		if st.Mode().Perm() == 0755 && matchesCore(corePath, want) {
 			return nil
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -119,7 +126,7 @@ func ensureCore(ctx context.Context, source string, app bool) error {
 	if err != nil || !st.Mode().IsRegular() || !safeRootFile(st) || st.Mode().Perm() != 0755 {
 		return errors.New("could not verify installed core permissions")
 	}
-	if actual, err := fileDigest(corePath); err != nil || actual != want {
+	if !matchesCore(corePath, want) {
 		return errors.New("the installed core checksum is different from the release")
 	}
 	return nil

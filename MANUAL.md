@@ -1,4 +1,4 @@
-# Manual setup with Celare 0.3.1
+# Manual setup with Celare 0.4.0
 
 For one Mac and a Linux VPS, [pair over SSH](INSTALL.md) to skip these steps.
 
@@ -10,7 +10,7 @@ See [device port grants](GATEWAY.md#device-port-grants) for additional ports.
 
 ## 1. Verify the downloads
 
-Download the [release](https://github.com/Mergemat/continuity/releases/tag/v0.1.1)
+Download the [release](https://github.com/Mergemat/continuity/releases/tag/v0.2.0)
 archive for each machine and `checksums.txt` into a fresh directory.
 On Linux choose `linux-amd64` for x86_64 or `linux-arm64` for aarch64.
 On the Mac choose `macos-universal`.
@@ -22,7 +22,7 @@ signatures and have not been notarized by Apple.
 
 ```sh
 target=macos-universal
-archive="continuity-0.1.1-$target.tar.gz"
+archive="continuity-0.2.0-$target.tar.gz"
 grep -F "  $archive" checksums.txt | shasum -a 256 -c - &&
   mkdir unpacked && tar -xzf "$archive" -C unpacked &&
   cd unpacked && shasum -a 256 -c SHA256SUMS &&
@@ -88,7 +88,7 @@ For a second address see [dual-stack setup](GATEWAY.md#configure-separate-machin
 
 ## 4. Connect the Mac
 
-Install [Celare](https://github.com/Mergemat/celare/releases/tag/v0.3.1)
+Install [Celare](https://github.com/Mergemat/celare/releases/tag/v0.4.0)
 or update its Homebrew cask. Run `celare version` and
 `celare service status`. The app, CLI and service should agree on the
 version. Use `celare service install` if the service needs updating.
@@ -105,10 +105,10 @@ codesign --verify --strict --all-architectures ./continuity-core &&
   sudo install -o root -g wheel -m 0755 ./continuity-core /Library/PrivilegedHelperTools/continuity-core
 ```
 
-For a **new** dedicated installation, use `celare config init --continuity`
-before the first import. For an existing installation, review [separate routing](INSTALL.md#routing-and-dns).
-If you want that behavior, add `--full-tunnel` after `nodes add` below. It skips
-global rules, including blocks, only when this profile is in use.
+For a new installation, use `celare config init` to keep the local direct rule.
+Existing configurations keep their [routing rules](INSTALL.md#routing-and-dns).
+Only add `--full-tunnel` to `nodes add` if you want this profile to skip all
+rules, including blocks.
 
 ```sh
 celare nodes add 'continuity://laptop@192.0.2.10:8443?udp=1&stream=1#Lab'

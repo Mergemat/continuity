@@ -26,6 +26,8 @@ const help = `Set up a Linux VPS and add it to Celare on this Mac.
 Use an existing root SSH login. Host keys and passwords are handled by
 OpenSSH. The gateway needs systemd 247+, Python 3.8+ and access to GitHub.
 The final probe leaves your active connection in place.
+Celare 0.4.0+ uses your existing routing rules by default. Shared routing
+requires one public IP resolver over HTTPS for global DNS.
 
   --name NAME       Profile in Celare (default My VPS)
   --port N          Gateway TCP and UDP port (default 8443)
@@ -254,7 +256,7 @@ func setup(ctx context.Context, o options, stdin io.Reader, out io.Writer, progr
 	fmt.Fprintln(out, "Your active VPN, SSH settings and firewall rules stay unchanged.")
 	if o.dry {
 		if !o.fullTunnel {
-			fmt.Fprintln(out, "If your rules conflict, setup will ask about a separate full tunnel before making changes.")
+			fmt.Fprintln(out, "Celare 0.4.0+ shares existing routing rules by default. A separate full tunnel requires your consent.")
 		}
 		fmt.Fprintln(out, "\nDry run. No files changed and no connection made.")
 		return nil

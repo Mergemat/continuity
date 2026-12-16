@@ -29,8 +29,9 @@ var (
 	errConfigFile      = errors.New("check ownership and permissions for the Celare directory (0700) and config.toml (0600). Use a regular file without symlinks")
 	errProfileTaken    = errors.New("a different Celare profile already uses this name. Review celare nodes list and choose another --name")
 	errNeedsFullTunnel = errors.New("your Celare routing settings cannot be used for this profile. Run setup interactively or choose --full-tunnel to ignore global rules, including blocks, only for this profile")
-	errUpdateCelare    = errors.New("full-tunnel profiles require Celare 0.3.1 or later. When a brief VPN interruption is safe, run brew upgrade --cask mergemat/tap/celare")
-	celareVersion      = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
+	errUpdateCelare    = errors.New("setup requires Celare 0.3.0+, full-tunnel profiles need 0.3.1+ and shared rules need 0.4.0+. When a brief VPN interruption is safe, run brew upgrade --cask mergemat/tap/celare")
+	errNoService       = errors.New("the Celare service is unreachable")
+	celareVersion      = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$`)
 )
 
 const (
@@ -54,31 +55,80 @@ func (c celareCLI) run(ctx context.Context, dst any, failure error, args ...stri
 		return ctx.Err()
 	}
 	var result struct {
-		OK   bool
-		Data json.RawMessage
-		Next []string
+		OK    bool
+		Data  json.RawMessage
+		Next  []string
+		Error struct{ Code string }
 	}
-	if err != nil || json.Unmarshal(out, &result) != nil || !result.OK || len(result.Data) == 0 ||
-		string(result.Data) == "null" || dst != nil && json.Unmarshal(result.Data, dst) != nil {
+	if json.Unmarshal(out, &result) != nil {
 		return failure
 	}
 	if slices.Contains(result.Next, "celare service install") {
 		return errServiceOutdated
 	}
+	if !result.OK && result.Error.Code == "daemon_unreachable" && len(args) == 1 && args[0] == "status" {
+		return errNoService
+	}
+	if err != nil || !result.OK || len(result.Data) == 0 ||
+		string(result.Data) == "null" || dst != nil && json.Unmarshal(result.Data, dst) != nil {
+		return failure
+	}
 	return nil
 }
 
-func supportsCelare(version string, minPatch uint64) bool {
+// A version or development label we cannot recognize grants no capabilities.
+type celareRouting uint8
+
+const (
+	celareUnsupported celareRouting = iota
+	celareBasic
+	celareFullTunnel
+	celareSharedRules
+)
+
+func routingSupport(version string) celareRouting {
 	m := celareVersion.FindStringSubmatch(version)
 	if m == nil {
-		return false
+		return celareUnsupported
 	}
-	minor, err := strconv.ParseUint(m[2], 10, 64)
-	if err != nil {
-		return false
+	major, majorErr := strconv.ParseUint(m[1], 10, 64)
+	minor, minorErr := strconv.ParseUint(m[2], 10, 64)
+	patch, patchErr := strconv.ParseUint(m[3], 10, 64)
+	switch {
+	case majorErr != nil || minorErr != nil || patchErr != nil:
+		return celareUnsupported
+	case major > 0 || minor >= 4:
+		return celareSharedRules
+	case minor == 3 && patch >= 1:
+		return celareFullTunnel
+	case minor == 3:
+		return celareBasic
+	default:
+		return celareUnsupported
 	}
-	patch, err := strconv.ParseUint(m[3], 10, 64)
-	return err == nil && (m[1] != "0" || minor > 3 || minor == 3 && (patch > minPatch || patch == minPatch && m[4] == ""))
+}
+
+func (c celareCLI) routing(ctx context.Context) (celareRouting, error) {
+	var cli, service struct{ Version string }
+	if err := c.run(ctx, &cli, errUpdateCelare, "version"); err != nil {
+		return celareUnsupported, err
+	}
+	support := routingSupport(cli.Version)
+	if support == celareUnsupported {
+		return support, errUpdateCelare
+	}
+	if support == celareSharedRules {
+		// Fresh installations can save and probe a profile before installing
+		// the daemon. A running daemon must positively identify its build.
+		err := c.run(ctx, &service, errServiceOutdated, "status")
+		if err != nil && !errors.Is(err, errNoService) {
+			return celareUnsupported, err
+		}
+		if err == nil && service.Version != cli.Version {
+			return celareUnsupported, errServiceOutdated
+		}
+	}
+	return support, nil
 }
 
 type celareConfig struct {
@@ -88,7 +138,7 @@ type celareConfig struct {
 		Name, Link string
 		FullTunnel bool `toml:"full_tunnel"`
 	} `toml:"node"`
-	Rules []struct{} `toml:"rule"`
+	Rules []struct{ Action, DNS string } `toml:"rule"`
 }
 
 // This permission belongs to a local Celare entry. It never comes from the link.
@@ -155,19 +205,48 @@ func readCelare(dir string) (*celareConfig, error) {
 	return &cfg, nil
 }
 
-func (cfg *celareConfig) needsFullTunnel() bool {
-	return len(cfg.Rules) != 0 || cfg.Default != "" && cfg.Default != "proxy" ||
-		len(cfg.DNS) > 0 && (len(cfg.DNS) != 1 || !celareDNS(cfg.DNS[0]))
+// Celare validates the individual rules. A direct rule's DNS server stays
+// on the direct path. A proxied lookup must use DoH since the gateway never
+// grants port 53, even with --all-ports.
+func (cfg *celareConfig) checkRouting(support celareRouting, fullTunnel bool) error {
+	if support == celareUnsupported || support < celareFullTunnel && fullTunnel {
+		return errUpdateCelare
+	}
+	if cfg == nil || fullTunnel {
+		return nil
+	}
+	incompatible := errNeedsFullTunnel
+	if support < celareFullTunnel {
+		incompatible = errUpdateCelare
+	}
+	if len(cfg.DNS) > 0 && (len(cfg.DNS) != 1 || !celareDNS(cfg.DNS[0])) {
+		return incompatible
+	}
+	if support < celareSharedRules && (len(cfg.Rules) > 0 || cfg.Default != "" && cfg.Default != "proxy") {
+		return incompatible
+	}
+	switch cfg.Default {
+	case "", "proxy", "direct", "block":
+	default:
+		return errCelareConfig
+	}
+	for _, r := range cfg.Rules {
+		if r.DNS != "" && r.Action != "direct" && !celareDNS(r.DNS) {
+			return incompatible
+		}
+	}
+	return nil
 }
 
 func celareDNS(s string) bool {
 	u, err := url.Parse(s)
 	if err != nil || u.Scheme != "https" || u.User != nil || u.Path != "/dns-query" ||
-		u.RawQuery != "" || u.Fragment != "" || u.Port() != "" && u.Port() != "443" {
+		u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || strings.Contains(s, "#") ||
+		strings.HasSuffix(u.Host, ":") || u.Port() != "" && u.Port() != "443" {
 		return false
 	}
 	ip, err := netip.ParseAddr(u.Hostname())
-	return err == nil && relay.ValidResolverIP(ip)
+	return err == nil && ip.Is6() == strings.HasPrefix(u.Host, "[") && relay.ValidResolverIP(ip)
 }
 
 func (cfg *celareConfig) profile(name, device, query string) (netip.AddrPort, error) {
@@ -198,6 +277,7 @@ func (cfg *celareConfig) profile(name, device, query string) (netip.AddrPort, er
 }
 
 type profileState struct {
+	support    celareRouting
 	hasConfig  bool
 	previous   netip.AddrPort
 	fullTunnel bool
@@ -211,14 +291,11 @@ func (c celareCLI) check(ctx context.Context, o options) (profileState, error) {
 		strings.IndexFunc(o.name, unicode.IsControl) >= 0 || !utf8.ValidString(o.name) {
 		return state, errors.New("choose a valid Celare device and a non-empty profile name without slashes or control characters")
 	}
-	var v struct{ Version string }
-	upgrade := errors.New("install or update Celare to version 0.3.0 or later and retry setup")
-	if err := c.run(ctx, &v, upgrade, "version"); err != nil {
+	support, err := c.routing(ctx)
+	if err != nil {
 		return state, err
 	}
-	if !supportsCelare(v.Version, 0) {
-		return state, upgrade
-	}
+	state.support = support
 	cfg, err := readCelare(c.dir)
 	if err != nil {
 		return state, err
@@ -244,15 +321,11 @@ func (c celareCLI) check(ctx context.Context, o options) (profileState, error) {
 	if _, err := os.Lstat(filepath.Join(c.dir, "config.toml.tmp")); !errors.Is(err, os.ErrNotExist) {
 		return state, errors.New("review the existing Celare config.toml.tmp before changing profiles")
 	}
-	incompatible := cfg != nil && cfg.needsFullTunnel()
-	if (state.fullTunnel || incompatible) && !supportsCelare(v.Version, 1) {
-		return state, errUpdateCelare
-	}
-	if incompatible && !state.fullTunnel {
-		if state.previous.IsValid() {
+	if err := cfg.checkRouting(support, state.fullTunnel); err != nil {
+		if errors.Is(err, errNeedsFullTunnel) && state.previous.IsValid() {
 			return state, errors.New("this profile uses shared routing that is incompatible with Continuity. Setup will not change an existing profile or your global rules")
 		}
-		return state, errNeedsFullTunnel
+		return state, err
 	}
 	return state, nil
 }
@@ -283,7 +356,11 @@ func (c celareCLI) addProfile(ctx context.Context, o options, ip string) error {
 		return nil
 	}
 	if !state.hasConfig {
-		if err := c.run(ctx, nil, errors.New("could not create Celare's configuration. Check celare config path and retry setup"), "config", "init", "--continuity"); err != nil {
+		args := []string{"config", "init"}
+		if state.support < celareSharedRules {
+			args = append(args, "--continuity")
+		}
+		if err := c.run(ctx, nil, errors.New("could not create Celare's configuration. Check celare config path and retry setup"), args...); err != nil {
 			return err
 		}
 	}
@@ -304,10 +381,7 @@ func (c celareCLI) addProfile(ctx context.Context, o options, ip string) error {
 	if got, err := cfg.profile(o.name, o.device, query); err != nil || got != want {
 		return failed
 	}
-	if !state.fullTunnel && cfg.needsFullTunnel() {
-		return errNeedsFullTunnel
-	}
-	return nil
+	return cfg.checkRouting(state.support, state.fullTunnel)
 }
 
 // ProbeProfile uses Celare's isolated engine. The process may succeed even
@@ -320,8 +394,13 @@ func ProbeProfile(ctx context.Context, binary, configDir, name string) error {
 	if cfg == nil {
 		return errCelareConfig
 	}
-	if cfg.needsFullTunnel() && !cfg.fullTunnel(name) {
-		return errNeedsFullTunnel
+	c := celareCLI{binary, configDir}
+	support, err := c.routing(ctx)
+	if err != nil {
+		return err
+	}
+	if err := cfg.checkRouting(support, cfg.fullTunnel(name)); err != nil {
+		return err
 	}
 	if endpoint, err := cfg.profile(name, "", ""); err != nil || !endpoint.IsValid() {
 		return errors.New("could not find the configured Continuity profile. Review celare nodes list")
@@ -333,7 +412,6 @@ func ProbeProfile(ctx context.Context, binary, configDir, name string) error {
 		}
 	}
 	failed := errors.New("Celare could not verify the new profile. Check the core installation and gateway connectivity, then retry celare nodes test for this profile")
-	c := celareCLI{binary, configDir}
 	if err := c.run(ctx, &data, failed, "nodes", "test", "--timeout", "15s", "--", name); err != nil {
 		return err
 	}
