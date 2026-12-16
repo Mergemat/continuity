@@ -260,7 +260,9 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 				return errSlow
 			}
 		}
-		timer.advance(automatic && size >= 4096 && rate.trickleWindows >= 2 && c.hedgeWins.Load() == 0)
+		bulk := automatic && size >= 4096
+		timer.advance(bulk && rate.trickleWindows >= 2 && c.hedgeWins.Load() == 0,
+			bulk && rate.burst && rate.wait < fastWindow)
 		if automatic && c.PreferH2 && size >= 4096 {
 			if window := rate.comparisonWindow(); window > 0 {
 				timer.compareThroughput(window)
@@ -308,7 +310,7 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 		path = first.path
 	}
 	var history resumeHistory
-	var moved, lastQUIC, returning bool
+	var moved, lastQUIC, lastH2, returning bool
 	nextHedge := uint64(1) // require a committed prefix
 	for initial := true; ; initial = false {
 		before := c.received.Load()
@@ -319,8 +321,8 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 		}
 		// Evidence for the final retry applies only to the immediately
 		// following request. A new uplink or hedge invalidates it.
-		afterQUIC := lastQUIC
-		lastQUIC, returning = false, false
+		afterQUIC, afterH2 := lastQUIC, lastH2
+		lastQUIC, lastH2, returning = false, false, false
 		var retryBy time.Time
 		if tried != 0 && (c.uplink != nil || len(c.paths) == 4 && c.PreferH2) && first == nil {
 			retryBy = time.Now().Add(c.timeout)
@@ -348,6 +350,10 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 					c.opening.transport.WithdrawOpening()
 				}
 				// The winner has staged a frame but has not delivered it.
+				// A speed comparison can win while HTTP/2 is healthy.
+				// Only remember silence followed by successful delivery.
+				lastH2 = race.silentPair && path == 1 && win.path == 0 && win.trialRTT == 0 &&
+					c.provenPair(c.received.Load()-before)
 				nextHedge = race.minCursor
 				fallback = -1
 				tried = 1 << path
@@ -455,8 +461,20 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 		// download. Never reopen the destination or replay an upload.
 		if !withdrawn && race.timedOut {
 			delivered := c.received.Load() - before
-			lastQUIC = ok && path == 0 && next == 1 && c.canReturnToQUIC(delivered)
-			if !ok && afterQUIC && path == 1 && delivered == 0 && c.ready[0].Load() && c.negotiated[0].Load() {
+			pair := ok && c.provenPair(delivered)
+			lastQUIC = pair && path == 0 && next == 1
+			lastH2 = pair && path == 1 && next == 0
+			// Both paths have stalled after delivering data. Use the
+			// pool's recovery connection for the existing HTTP/2 retry.
+			if afterH2 && lastQUIC {
+				c.useRecoveryHTTP2(next)
+			}
+			// A silent HTTP/2 reserve already spent the same retry in
+			// parallel. Both paths still have to expire at this cursor.
+			expiredReserve := path == 0 && race.silentPair && race.spent == 1<<1 &&
+				c.originalPool() && c.provenPair(delivered)
+			expiredRetry := afterQUIC && path == 1 && delivered == 0 && c.ready[0].Load() && c.negotiated[0].Load()
+			if !ok && (expiredReserve || expiredRetry) {
 				fallback, withdrawn, returning = 0, true, true
 			}
 		}
@@ -487,6 +505,9 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 				continue
 			}
 			return failures
+		}
+		if next == path && race.timedOut && tried&repeated != 0 {
+			c.recoverHTTP2(path)
 		}
 		if next == fallback {
 			fallback = -1

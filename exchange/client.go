@@ -393,6 +393,42 @@ func (c *Client) doWithCredit(ctx context.Context, method, key string, b []byte,
 	return c.doRequest(ctx, method, key, b, credit, true)
 }
 
+// A slow HTTP/2 response can queue other streams behind it. Keep
+// trying the usual reserve first. Only an already authorized retry of
+// the stalled exchange can use the bounded recovery connection.
+func (c *Client) recoverHTTP2(i int) {
+	if !c.hasReserve(i) {
+		c.useRecoveryHTTP2(i)
+	}
+}
+
+// Carrier health and pending requests belong to one network generation.
+func (c *Client) originalPool() bool {
+	if c.attached.Load() != nil {
+		return false
+	}
+	if u, _ := c.changed(); u != nil {
+		return false
+	}
+	select {
+	case <-c.retired:
+		return false
+	default:
+		return true
+	}
+}
+
+func (c *Client) useRecoveryHTTP2(i int) {
+	if i != 1 || len(c.paths) != 2 || !c.PreferH2 || c.History == nil || c.BlocksOnly ||
+		c.SlowDownloadKbps != 0 || c.paths[0].Address != c.paths[1].Address ||
+		!c.usable(i) || !c.originalPool() {
+		return
+	}
+	if t, ok := c.paths[i].Transport.(interface{ UseRecoveryConn() }); ok {
+		t.UseRecoveryConn()
+	}
+}
+
 func (c *Client) doRequest(ctx context.Context, method, key string, b []byte, credit uint64, fast bool) ([]byte, int, error) {
 	// The receiver stores active before attached. Read in reverse
 	// order so a concurrent move uses the published preference.
@@ -433,6 +469,7 @@ func (c *Client) doRequest(ctx context.Context, method, key string, b []byte, cr
 		if u != nil && u != c.attached.Load() && tried == 0 && (method == http.MethodPut || credit != 0) {
 			pending = time.Now().Add(c.timeout)
 		}
+		sent := time.Now()
 		d, status, err := c.part(ctx, i, method, key, b, fast && tried == 0, credit)
 		if err == nil {
 			if restored {
@@ -468,6 +505,10 @@ func (c *Client) doRequest(ctx context.Context, method, key string, b []byte, cr
 		}
 		failures = errors.Join(failures, fmt.Errorf("path %d %s %s: %w", i, method, key, err))
 		next, ok := c.retry(i, &tried)
+		if ok && next == i && rebinds == 0 && c.Streaming() && time.Since(sent) >= c.timeout &&
+			(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+			c.recoverHTTP2(i)
+		}
 		if !ok && oldPart && i != first && c.resumedFrame[first/2].Load() > before &&
 			c.Active() == first && c.usable(first) && c.ready[first].Load() && c.compatible(first) {
 			// All other paths failed, but the original H2 has delivered

@@ -227,7 +227,7 @@ func TestMissedHeartbeatComparison(t *testing.T) {
 				}
 				w := c.watch(1, true, cancel)
 				w.enableRecovery(&frameRace{parent: ctx, minCursor: 1})
-				w.advance(false)
+				w.advance(false, false)
 				switch mode {
 				case "family first":
 					time.Sleep(3100 * time.Millisecond)

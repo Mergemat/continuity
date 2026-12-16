@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Mergemat/continuity/exchange"
 )
 
 // An authenticated HTTP/3 throughput win can leave an older TCP socket
@@ -23,6 +25,7 @@ type carrier struct {
 	cancel        context.CancelFunc
 	tried, closed bool
 	fresh         *http.ClientConn
+	bounded       *http.Transport
 }
 
 // A verified standby HEAD or an authenticated cursor retry can
@@ -52,6 +55,7 @@ func (c *carrier) SlowCarrier() time.Time {
 type direct struct {
 	c        *carrier
 	recovery atomic.Pointer[relief]
+	limited  atomic.Bool
 }
 
 // A completed speed comparison may retire an idle pool socket only.
@@ -74,9 +78,45 @@ func (d *direct) WithdrawResume() bool {
 	return !d.c.closed && d.recovery.CompareAndSwap(r, nil)
 }
 
+// UseRecoveryConn affects only this exchange. Active readers and
+// unrelated sessions keep their original connection and receive window.
+func (d *direct) UseRecoveryConn() { d.limited.Store(true) }
+
+// Share at most one additional TCP connection per pinned address. A
+// smaller receive window limits how much data can queue ahead of another
+// stream's headers or upload receipt on a slow link.
+func (c *carrier) recoverRequest(req *http.Request) (*http.Response, error) {
+	c.mu.Lock()
+	if c.closed || !c.matches(req) {
+		c.mu.Unlock()
+		if req.Body != nil {
+			req.Body.Close()
+		}
+		return nil, net.ErrClosed
+	}
+	if c.bounded == nil {
+		t := c.Transport.Clone()
+		t.MaxConnsPerHost = 1
+		if t.HTTP2 == nil {
+			t.HTTP2 = new(http.HTTP2Config)
+		}
+		t.HTTP2.MaxReceiveBufferPerConnection = 128 << 10
+		t.HTTP2.MaxReceiveBufferPerStream = 64 << 10
+		c.bounded = t
+	}
+	t := c.bounded
+	c.mu.Unlock()
+	return t.RoundTrip(req)
+}
+
 func (d *direct) RoundTrip(req *http.Request) (*http.Response, error) {
 	if r := d.recovery.Load(); r != nil {
 		return r.RoundTrip(req)
+	}
+	if d.limited.Load() && (req.Method == http.MethodGet || req.Method == http.MethodHead || req.Method == http.MethodDelete ||
+		req.Method == http.MethodPut && req.ContentLength >= 0 && req.ContentLength <= exchange.MaxPrefix ||
+		req.Method == http.MethodPost && req.ContentLength == 0) {
+		return d.c.recoverRequest(req)
 	}
 	return d.c.Transport.RoundTrip(req)
 }
@@ -86,7 +126,7 @@ func (d *direct) ResumeFlow(req *http.Request, valid func(*http.Response) bool) 
 	if r == nil || r.selected.Load() != nil || !time.Now().Before(r.until) {
 		return d.RoundTrip(req)
 	}
-	if req.Method != http.MethodGet || req.Body != nil || req.ContentLength != 0 || valid == nil || !r.matches(req) {
+	if req.Method != http.MethodGet || req.Body != nil || req.ContentLength != 0 || valid == nil || !r.c.matches(req) {
 		if req.Body != nil {
 			req.Body.Close()
 		}
@@ -107,8 +147,11 @@ func (c *carrier) next() http.RoundTripper {
 func (c *carrier) close() {
 	c.mu.Lock()
 	c.closed = true
-	cc, stop := c.fresh, c.cancel
+	cc, stop, bounded := c.fresh, c.cancel, c.bounded
 	c.mu.Unlock()
+	if bounded != nil {
+		bounded.CloseIdleConnections()
+	}
 	if stop != nil {
 		stop()
 	}
@@ -125,13 +168,13 @@ func (c *carrier) close() {
 	c.CloseIdleConnections()
 }
 
-func (r *relief) matches(req *http.Request) bool {
-	return req.URL != nil && req.URL.Scheme == "https" && req.URL.Host == r.c.address && req.Host == r.c.address
+func (c *carrier) matches(req *http.Request) bool {
+	return req.URL != nil && req.URL.Scheme == "https" && req.URL.Host == c.address && req.Host == c.address
 }
 
 func (r *relief) RoundTrip(req *http.Request) (*http.Response, error) {
 	c := r.c
-	if !r.matches(req) {
+	if !r.c.matches(req) {
 		if req.Body != nil {
 			req.Body.Close()
 		}

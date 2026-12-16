@@ -60,7 +60,11 @@ func (l *gatedListener) Accept() (net.Conn, error) {
 func TestDualAddress(t *testing.T) {
 	for _, scenario := range []string{"ipv4", "ipv6", "silent", "all paths", "missing IPv6 SAN"} {
 		t.Run(scenario, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			limit, requestTimeout := 10*time.Second, 4*time.Second
+			if scenario == "silent" {
+				limit, requestTimeout = 20*time.Second, 12*time.Second
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), limit)
 			defer cancel()
 			dir := t.TempDir()
 			server, device := filepath.Join(dir, "server"), filepath.Join(dir, "device")
@@ -115,9 +119,13 @@ func TestDualAddress(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer pool.Close()
-			c := pool.Client(4 * time.Second)
+			c := pool.Client(requestTimeout)
 			if scenario == "silent" {
-				c.Stall = 300 * time.Millisecond
+				// The gateway sends idle heartbeats every two seconds.
+				// A shorter stall interval would retire the healthy reserve
+				// during a slow upload. Exercise the managed client deadlines.
+				c.Stall = 4 * time.Second
+				c.TraceDownload = true
 			}
 			local := listener(t)
 			app, err := net.DialTCP("tcp", nil, local.Addr().(*net.TCPAddr))
@@ -196,8 +204,29 @@ func TestDualAddress(t *testing.T) {
 			}
 			began := time.Now()
 			transfer(back, app, (2<<20)+187)
-			if scenario == "silent" && (c.Stalls() == 0 || time.Since(began) > 3*time.Second) {
-				t.Fatal("failed to recover before full timeout", pool.Stats(c))
+			if scenario == "silent" {
+				if c.Stalls() != 1 || time.Since(began) > c.Stall+2*time.Second || pool.Family(c.Active()) == start {
+					t.Fatal("failed to recover before full timeout", pool.Stats(c))
+				}
+				// Let the recovered stream go idle. It must deliver a fresh
+				// heartbeat without another retry or a return to the muted path.
+				_, _, _, before := c.DownloadTimings()
+				wait := time.NewTimer(c.Stall)
+				defer wait.Stop()
+				for {
+					_, _, _, beats := c.DownloadTimings()
+					if beats > before {
+						break
+					}
+					select {
+					case <-wait.C:
+						t.Fatal("no heartbeat on recovered stream", pool.Stats(c))
+					case <-time.After(10 * time.Millisecond):
+					}
+				}
+				if c.Stalls() != 1 || pool.Family(c.Active()) == start {
+					t.Fatal("lost recovered stream while idle", pool.Stats(c))
+				}
 			}
 			transfer(app, back, (1<<20)+281)
 			app.CloseWrite()

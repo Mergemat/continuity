@@ -13,6 +13,7 @@ type pace struct {
 	bytes              int
 	wait               time.Duration
 	slow               bool
+	burst              bool
 	windows            int
 	totalBytes         int64
 	totalWait          time.Duration
@@ -22,6 +23,7 @@ type pace struct {
 }
 
 const paceWindow = 96 << 10
+const fastWindow = 250 * time.Millisecond
 
 func (p *pace) observe(size int, wait time.Duration, kbps int) bool {
 	// Manual switching treats long pauses as new samples. For the
@@ -50,6 +52,9 @@ func (p *pace) observe(size int, wait time.Duration, kbps int) bool {
 	// Estimate the faster of two consecutive network-only samples. A
 	// peer has to beat both, including the cost of getting back in sync.
 	window := p.wait * paceWindow / time.Duration(p.bytes)
+	// A single burst can be buffered locally. Require two complete
+	// windows of fresh delivery before treating silence as unusual.
+	p.burst = p.previous > 0 && p.previous < fastWindow && window > 0 && window < fastWindow
 	p.previous, p.estimate = window, min(p.previous, window)
 	p.windows++
 	p.totalBytes += int64(p.bytes)

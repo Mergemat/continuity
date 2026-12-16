@@ -17,8 +17,10 @@ type watchdog struct {
 	partial       time.Time
 	delivered     time.Time
 	reserveUntil  time.Time
+	reservePath   int
 	fragmentBytes int
 	slowBulk      bool
+	burst         bool
 	comparing     bool
 	retryReceipt  uint64 // earliest cursor for one retry after a short receipt timeout
 	untilCursor   uint64
@@ -89,10 +91,10 @@ func (w *watchdog) enableRecovery(race *frameRace) {
 	}
 }
 
-func (w *watchdog) progress()             { w.mark(false, false) }
-func (w *watchdog) advance(slowBulk bool) { w.mark(slowBulk, true) }
+func (w *watchdog) progress()                    { w.mark(false, false, false) }
+func (w *watchdog) advance(slowBulk, burst bool) { w.mark(slowBulk, burst, true) }
 
-func (w *watchdog) mark(slowBulk, data bool) {
+func (w *watchdog) mark(slowBulk, burst, data bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.fired {
@@ -101,7 +103,7 @@ func (w *watchdog) mark(slowBulk, data bool) {
 	w.retireHedge()
 	w.partial = time.Time{}
 	w.fragmentBytes = 0
-	w.slowBulk = slowBulk
+	w.slowBulk, w.burst = slowBulk, burst
 	w.last = time.Now()
 	w.reserveUntil = time.Time{}
 	w.delivered = time.Time{}
@@ -169,14 +171,27 @@ func (w *watchdog) pause() bool {
 	return w.fired
 }
 
+// A pending heartbeat GET is the regular retry sent early. It gets
+// one request deadline and spends the attempted peer only if that
+// deadline actually expires without progress at the same cursor.
+func (w *watchdog) hasPendingPeer() bool {
+	if !w.race.silentPair {
+		return w.otherFamily()
+	}
+	// A concurrent receipt may already have selected this transport.
+	// The unchanged pool and the verified peer still own this GET.
+	c, i := w.client, w.reservePath
+	return c.originalPool() && c.usable(i) && c.ready[i].Load() && c.negotiated[i].Load()
+}
+
 // An early response can fail before or after the ordinary stall deadline.
 // Stop extending the wait as soon as its request has finished.
 func (w *watchdog) finishReserve() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if !w.reserveUntil.IsZero() && !w.last.IsZero() && !w.fired && time.Since(w.last) >= w.interval {
-		if !time.Now().Before(w.reserveUntil) {
-			w.race.spent = 1 << (w.path ^ 2)
+		if !time.Now().Before(w.reserveUntil) && w.hasPendingPeer() {
+			w.race.spent = 1 << w.reservePath
 		}
 		w.timer.Reset(0)
 	}
@@ -217,13 +232,13 @@ func (w *watchdog) tick() {
 		limit = w.client.timeout
 	}
 	left := limit - now.Sub(w.last)
-	// The normal same-transport retry is already in flight. Let it use
+	// The normal standby retry is already in flight. Let it use
 	// its ordinary timeout from dispatch while the original can still
 	// win. Never cancel and resend it just because four seconds elapsed.
-	if left <= 0 && !w.reserveUntil.IsZero() && w.partial.IsZero() && w.otherFamily() {
+	if left <= 0 && !w.reserveUntil.IsZero() && w.partial.IsZero() && w.hasPendingPeer() {
 		left = w.reserveUntil.Sub(now)
 		if left <= 0 {
-			w.race.spent = 1 << (w.path ^ 2)
+			w.race.spent = 1 << w.reservePath
 		}
 	}
 	if !w.partial.IsZero() && (w.returned || limit < w.client.timeout || w.replaying && w.hasReserve()) {

@@ -40,6 +40,7 @@ type frameRace struct {
 	timedOut   bool // request watchdog fired without a winning stream
 	returned   bool // resumed the working path after both carriers timed out
 	reserved   bool
+	silentPair bool // pending heartbeat recovery on the same pinned address
 	parent     context.Context
 	minCursor  uint64
 	history    *resumeHistory
@@ -75,17 +76,36 @@ func (w *watchdog) missedHeartbeat(now time.Time, left time.Duration) time.Durat
 	c, h := w.client, w.race
 	if w.delivered.IsZero() || w.comparing || w.interval != 4*time.Second || !c.PreferH2 ||
 		!h.eligible(c.received.Load()) || c.frameHedges.Load() != 0 ||
-		h.parent.Err() != nil || !w.otherFamily() {
+		h.parent.Err() != nil {
 		return left
 	}
-	if due := 2950*time.Millisecond - now.Sub(w.delivered); due > 0 {
+	delay, peer := 2950*time.Millisecond, w.path^2
+	if !w.otherFamily() {
+		// A fast download on a single pinned address has missed a
+		// heartbeat. Use the ordinary alternate GET once. The first
+		// path remains valid until the reserve delivers a complete frame.
+		if !w.burst || w.returned || len(c.paths) != 2 || c.paths[0].Address != c.paths[1].Address ||
+			c.History == nil || c.History.uploads.busy() || c.SlowDownloadKbps != 0 ||
+			c.stalls.Load() != 0 || !c.canMove(w.path) || !c.originalPool() {
+			return left
+		}
+		delay, peer = 2250*time.Millisecond, w.path^1
+	}
+	if due := delay - now.Sub(w.delivered); due > 0 {
 		return min(left, due)
 	}
-	w.reserveUntil = now.Add(c.timeout)
+	h.silentPair = peer == w.path^1
+	// An HTTP/2 retry would queue behind the same TCP stream. Keep
+	// its original GET alive, as for an alternate address. A QUIC
+	// attempt on this address may resume on an independent stream.
+	if !h.silentPair || peer == 1 {
+		w.reservePath = peer
+		w.reserveUntil = now.Add(c.timeout)
+	}
 	ctx, cancel := context.WithCancel(h.parent)
 	h.stop = cancel
 	c.frameHedges.Add(1)
-	go w.fetch(ctx, cancel, w.path^2, c.received.Load(), now, 0)
+	go w.fetch(ctx, cancel, peer, c.received.Load(), now, 0)
 	return left
 }
 
@@ -142,9 +162,7 @@ func (w *watchdog) fetch(ctx context.Context, cancel context.CancelFunc, path in
 	c, h := w.client, w.race
 	limit := min(estimate*3/4, 2*time.Second)
 	other := path == w.path^2
-	if other {
-		defer w.finishReserve()
-	}
+	reserve := other || limit == 0 && h.silentPair && path == 1
 	keep := false
 	defer func() {
 		if !keep {
@@ -185,6 +203,17 @@ func (w *watchdog) fetch(ctx context.Context, cancel context.CancelFunc, path in
 		timeout = time.AfterFunc(limit, cancel)
 		defer timeout.Stop()
 	}
+	// Retire an unsuccessful reserve before closing its response.
+	// Slow transport cleanup is not evidence of a second path timeout.
+	var body io.Closer
+	defer func() {
+		if reserve {
+			w.finishReserve()
+		}
+		if !keep && body != nil {
+			body.Close()
+		}
+	}()
 	p := c.route(path)
 	req, err := http.NewRequestWithContext(ctx, "GET", "https://"+p.Address+"/"+c.id+"/flow"+partKey(pos), nil)
 	if err != nil {
@@ -206,11 +235,7 @@ func (w *watchdog) fetch(ctx context.Context, cancel context.CancelFunc, path in
 	if err != nil {
 		return
 	}
-	defer func() {
-		if !keep {
-			res.Body.Close()
-		}
-	}()
+	body = res.Body
 	if shift != 0 {
 		if !exact(res.Header, offsetHeader, strconv.FormatUint(shift, 10)) {
 			return
@@ -219,7 +244,7 @@ func (w *watchdog) fetch(ctx context.Context, cancel context.CancelFunc, path in
 		// streams and the winner will be reframed at its actual cursor.
 		res.Header.Del(offsetHeader)
 	}
-	if !validFlow(res) || (other || limit > 0) && res.ProtoMajor != 3-path%2 {
+	if !validFlow(res) || (other || limit > 0 || h.silentPair) && res.ProtoMajor != 3-path%2 {
 		return
 	}
 	c.confirmCredit(pos)
@@ -259,11 +284,11 @@ func (w *watchdog) fetch(ctx context.Context, cancel context.CancelFunc, path in
 	if ctx.Err() != nil || w.fired || w.last.IsZero() || c.received.Load() < pos {
 		return
 	}
-	if other {
-		if !w.otherFamily() || !time.Now().Before(w.reserveUntil) {
+	if reserve {
+		if !w.hasPendingPeer() || !time.Now().Before(w.reserveUntil) {
 			return
 		}
-	} else if !c.canMove(w.path) {
+	} else if !c.canMove(w.path) || limit == 0 && h.silentPair && !c.originalPool() {
 		return
 	}
 	// The foreground may have committed more bytes during a throughput
@@ -320,7 +345,7 @@ func (w *watchdog) fetch(ctx context.Context, cancel context.CancelFunc, path in
 		c.recordResume(path, start)
 		if limit > 0 {
 			c.hedgeWait.Store(0)
-		} else if other {
+		} else if reserve || h.silentPair {
 			c.hedgeWait.Store(start.Sub(w.delivered).Milliseconds())
 		} else {
 			c.hedgeWait.Store(start.Sub(w.partial).Milliseconds())

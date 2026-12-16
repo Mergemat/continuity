@@ -163,6 +163,9 @@ func (c *Client) start(parent context.Context, i int, data []byte) error {
 	if err != nil {
 		if parent.Err() == nil {
 			c.forgetStart(i, sent)
+			if timer.fired && timer.interval == c.timeout {
+				c.recoverHTTP2(i)
+			}
 			if timer.fired && timer.interval < c.timeout && c.prefixStandby(i) {
 				c.noteSlow(i)
 			}

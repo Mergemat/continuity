@@ -305,6 +305,28 @@ After local delivery and credit enqueue, the next frame again qualifies
 for early recovery. Headers and heartbeats do not move the cursor.
 Local write errors still terminate the transfer without replay.
 
+### When HTTP/2 is backed up
+
+HTTP/2 streams share an ordered TCP connection. A large download on a
+lossy link can hold up an unrelated receipt long enough to exhaust
+both attempts. A managed client on one address can use a separate
+HTTP/2 connection for an existing retry in two cases.
+
+- A request times out and the session has no usable alternate.
+- HTTP/2 stalls, HTTP/3 takes over and also stalls after delivering
+  data. Each path must have delivered at least 1 KiB.
+
+The pool opens that connection on demand for the same address, TLS
+identity and network interface. It shares one extra connection across
+affected exchanges. Its receive windows are 128 KiB per connection and
+64 KiB per stream. These limit the data queued ahead of small replies
+but can hold back a large transfer after congestion clears.
+
+The existing request and retry limits still apply. The gateway sees
+the same session ID and committed cursor or numbered upload part.
+Healthy exchanges keep their original transport. A network change
+invalidates the old pool's recovery decision.
+
 ### Overlapping a cursor read
 
 For a stream that has already delivered data, `Client.HedgeFrames`
@@ -325,18 +347,27 @@ default). This requires two consecutive windows of at least 96 KiB
 each taking at least two seconds. The delay starts at the first fragment
 of the next incomplete frame. The original deadline still applies.
 
-**Missed heartbeat.** On a managed stream with two gateway IPs and
-the default four-second early deadline, a data frame followed by 2.95
-seconds of silence can trigger a GET over the other IP. The gateway
-normally sends a heartbeat every two seconds. The reserve must have
-already authenticated and negotiated cursor delivery over the same
-transport. A heartbeat clears the trigger. Local backpressure, ordinary
-idle time, partial frames and an earlier overlapping GET disqualify it.
-A speed comparison blocks this reserve while active. A completed
-receipt alone has not used the overlapping GET.
-The first stream stays open. This request uses the time normally
-allowed for the same-transport retry, starting when the GET leaves.
-An unanswered request consumes that attempt.
+**Missed heartbeat.** The gateway normally sends a heartbeat every
+two seconds. With the default four-second stall threshold, a managed
+stream can start a second GET while the first one remains open. The
+reserve must already have authenticated and negotiated cursor delivery.
+
+- On a single gateway IP, two consecutive 96 KiB windows below 250 ms
+  each qualify a fast download. After 2.25 seconds of silence, it can
+  try the other transport. A busy upload, a previous stall, a manual
+  threshold or a change of network disables this early attempt.
+- With two gateway IPs, 2.95 seconds of silence after delivery can
+  trigger a GET over the same transport on the other IP.
+
+A heartbeat clears the trigger. Local backpressure, ordinary idle
+time, partial frames and an earlier overlapping GET disqualify it.
+A speed comparison blocks this reserve while active.
+
+A pending HTTP/2 GET or a GET to the other address uses the normal
+retry deadline from dispatch. The client avoids queueing a second GET
+behind the first on the same TCP connection. A QUIC attempt on the
+same address keeps the original four-second stall threshold because
+a new QUIC stream can make progress independently.
 
 **Slow delivery.** A managed stream can also compare sustained delivery
 with the other transport on the same IP. See [slow transfers](GATEWAY.md#slow-transfers)

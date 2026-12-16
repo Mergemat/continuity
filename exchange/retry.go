@@ -27,9 +27,9 @@ func (c *Client) hasReserve(i int) bool {
 }
 
 // The managed packet client orders each pair [HTTP/3, HTTP/2]. Only
-// remember QUIC after at least 1 KiB reached the local socket on this
+// remember a stalled path after at least 1 KiB reached the socket on this
 // attempt. Dual addresses have a separate recovery budget.
-func (c *Client) canReturnToQUIC(delivered uint64) bool {
+func (c *Client) provenPair(delivered uint64) bool {
 	return delivered >= 1024 && c.PreferH2 && c.History != nil && c.HedgeFrames &&
 		c.SlowDownloadKbps == 0 && c.Stall == 4*time.Second && c.Streaming() &&
 		len(c.paths) == 2 && c.paths[0].Address == c.paths[1].Address &&
