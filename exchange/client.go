@@ -532,10 +532,13 @@ func (c *Client) doRequest(ctx context.Context, method, key string, b []byte, cr
 				failures = errors.Join(failures, err)
 			}
 			if rebinds < maxRebinds && (method == http.MethodPut || method == http.MethodDelete || credit != 0) {
-				if next, j := c.awaitUplink(ctx, u, err, by); next != nil {
-					if credit > 0 && c.confirmed.Load() >= credit {
-						return nil, 0, nil
-					}
+				next, j := c.awaitUplink(ctx, u, err, by)
+				// A verified cursor GET or newer receipt can cover this POST
+				// during the wait, even if no further uplink is published.
+				if credit > 0 && c.confirmed.Load() >= credit && ctx.Err() == nil && !errors.Is(err, errRejected) {
+					return nil, 0, nil
+				}
+				if next != nil {
 					u, i, fast = next, j, false
 					rebinds++
 					c.retries.Add(1)
