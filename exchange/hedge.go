@@ -37,6 +37,7 @@ func (s *resumeHistory) choose(path int, now time.Time, limit time.Duration) int
 // locally, acknowledges new data or changes the selected path. The main
 // download goroutine owns the winner after the watchdog has stopped.
 type frameRace struct {
+	partial    bool // received some but not all bytes of a data payload
 	timedOut   bool // request watchdog fired without a winning stream
 	returned   bool // resumed the working path after both carriers timed out
 	reserved   bool

@@ -170,7 +170,10 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 		if size > pageSize {
 			return errRejected
 		}
-		if _, err := io.ReadFull(body, buf[:size]); err != nil {
+		if n, err := io.ReadFull(body, buf[:size]); err != nil {
+			if race != nil {
+				race.partial = n > 0
+			}
 			return err
 		}
 		timer.pause()
@@ -474,7 +477,15 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 			expiredReserve := path == 0 && race.silentPair && race.spent == 1<<1 &&
 				c.originalPool() && c.provenPair(delivered)
 			expiredRetry := afterQUIC && path == 1 && delivered == 0 && c.ready[0].Load() && c.negotiated[0].Load()
-			if !ok && (expiredReserve || expiredRetry) {
+			// H2 delivered a prefix before stalling. The H3 replay received
+			// authenticated payload but timed out before finishing its first
+			// frame. A silent or rejected H3 never qualifies. Spend the same
+			// fallback at this exact cursor on the original verified H2 address.
+			partialRetry := afterH2 && path == 0 && race.partial && delivered == 0 && c.originalPool() &&
+				c.usable(1) && c.ready[1].Load() && c.negotiated[1].Load()
+			if !ok && partialRetry {
+				fallback, withdrawn, returning = 1, true, true
+			} else if !ok && (expiredReserve || expiredRetry) {
 				fallback, withdrawn, returning = 0, true, true
 			}
 		}

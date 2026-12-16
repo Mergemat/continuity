@@ -287,12 +287,20 @@ also bounds assembly of a single incomplete frame on the retry. A
 trickle of fragments cannot postpone it indefinitely. Exhausting the
 deadline consumes the existing retry budget for that cursor.
 
-For a managed HTTP/3 and HTTP/2 pair on one address, two consecutive
-timeouts can leave a working destination stranded. If HTTP/3 delivered
-at least 1 KiB before timing out, and HTTP/2 then times out without
-advancing that cursor, the client may return once to HTTP/3. This uses
-the same single fallback as retirement of a standby connection. A
-rejection, user cancellation, or a disabled path cannot trigger it.
+On one managed address, two consecutive timeouts can leave a working
+destination stranded. The client can return once to the first transport
+if it delivered at least 1 KiB before its timeout and the second transport
+timed out at the same cursor.
+
+- When HTTP/3 went first, an HTTP/2 timeout can trigger the return.
+- When HTTP/2 went first, HTTP/3 must also have delivered part of a data
+  frame's payload. A header, heartbeat or silence alone does not qualify.
+  The client discards the partial frame and requests the missing bytes
+  over the original HTTP/2 connection. This can add up to 12 seconds
+  if that connection is still stalled.
+
+Both directions share the single fallback used for standby retirement.
+A rejection, user cancellation or disabled return path ends the attempt.
 The target session and committed offset stay the same.
 
 On that return, after the first committed frame, four seconds of silence
