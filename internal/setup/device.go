@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"time"
 
 	"github.com/Mergemat/continuity/internal/identity"
 	"golang.org/x/sys/unix"
@@ -75,33 +76,44 @@ func prepareDevice(configDir, device string) ([]byte, *x509.Certificate, error) 
 // SaveGateway pins the verified gateway for this device. Reconfiguration
 // may confirm a pin but must never silently replace it.
 func SaveGateway(configDir, device, ip string, certPEM []byte) error {
+	_, err := savePairing(configDir, device, ip, certPEM)
+	return err
+}
+
+// Report the earlier deadline for the pair verified under the directory
+// lock. A retry can succeed with very little time left on either certificate.
+func savePairing(configDir, device, ip string, certPEM []byte) (time.Time, error) {
 	addr, err := identity.LiteralIP(ip)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	gateway, err := verifyLeaf(certPEM, x509.ExtKeyUsageServerAuth, addr.String())
 	if err != nil {
-		return fmt.Errorf("gateway certificate: %w", err)
+		return time.Time{}, fmt.Errorf("gateway certificate: %w", err)
 	}
 	dir, err := openDeviceDir(configDir, device, false)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	defer unix.Close(dir)
 	local, pinned, err := devicePins(dir, false)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	if bytes.Equal(gateway.RawSubjectPublicKeyInfo, local.RawSubjectPublicKeyInfo) {
-		return errors.New("gateway and device must have different keys")
+		return time.Time{}, errors.New("gateway and device must have different keys")
 	}
 	if pinned != nil {
 		if !gateway.Equal(pinned) {
-			return errors.New("gateway certificate changed, refusing to replace the existing pin")
+			return time.Time{}, errors.New("gateway certificate changed, refusing to replace the existing pin")
 		}
-		return nil
+	} else if err := installPEM(dir, "gateway.pem", publicPEM(gateway)); err != nil {
+		return time.Time{}, err
 	}
-	return installPEM(dir, "gateway.pem", publicPEM(gateway))
+	if local.NotAfter.Before(gateway.NotAfter) {
+		return local.NotAfter.UTC(), nil
+	}
+	return gateway.NotAfter.UTC(), nil
 }
 
 // A managed pin must cover exactly the requested IPs, even after an
@@ -153,6 +165,17 @@ func verifyLeaf(raw []byte, usage x509.ExtKeyUsage, ip string) (*x509.Certificat
 	return leaf, err
 }
 
+var errPairingExpired = errors.New("pairing certificate has expired. Check the clocks on the Mac and gateway. Setup and upgrades cannot renew certificates. See https://github.com/Mergemat/continuity/blob/main/INSTALL.md#maintenance-and-removal")
+
+// Classify only an expired local pin. X.509 uses the same reason when
+// the certificate is not yet valid. Never interpret arbitrary error text.
+func savedCertificateError(err error) error {
+	if invalid, ok := errors.AsType[x509.CertificateInvalidError](err); ok && invalid.Reason == x509.Expired && invalid.Cert != nil && time.Now().After(invalid.Cert.NotAfter) {
+		return errPairingExpired
+	}
+	return err
+}
+
 func devicePins(dir int, create bool) (local, pinned *x509.Certificate, err error) {
 	key, err := readPEM(dir, "device.key")
 	if err != nil {
@@ -186,7 +209,7 @@ func devicePins(dir int, create bool) (local, pinned *x509.Certificate, err erro
 	}
 	local, err = verifyLeaf(cert, x509.ExtKeyUsageClientAuth, "")
 	if err != nil {
-		return nil, nil, fmt.Errorf("device.pem: %w", err)
+		return nil, nil, fmt.Errorf("device.pem: %w", savedCertificateError(err))
 	}
 	if _, err = tls.X509KeyPair(cert, key); err != nil {
 		return nil, nil, fmt.Errorf("device identity: %w", err)
@@ -194,7 +217,7 @@ func devicePins(dir int, create bool) (local, pinned *x509.Certificate, err erro
 	if gateway != nil {
 		pinned, err = verifyLeaf(gateway, x509.ExtKeyUsageServerAuth, "")
 		if err != nil {
-			return nil, nil, fmt.Errorf("gateway.pem: %w", err)
+			return nil, nil, fmt.Errorf("gateway.pem: %w", savedCertificateError(err))
 		}
 		if len(pinned.IPAddresses) == 0 || bytes.Equal(local.RawSubjectPublicKeyInfo, pinned.RawSubjectPublicKeyInfo) {
 			return nil, nil, errors.New("expected a distinct gateway certificate with an IP address")

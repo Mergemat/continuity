@@ -388,7 +388,8 @@ func setup(ctx context.Context, o options, stdin io.Reader, out io.Writer, progr
 		return err
 	}
 	progress(3, "Verifying the gateway certificate and saving the Celare profile")
-	if err = SaveGateway(dir, o.device, gateway.ip, gateway.pem); err != nil {
+	expires, err := savePairing(dir, o.device, gateway.ip, gateway.pem)
+	if err != nil {
 		return fmt.Errorf("gateway identity: %w", err)
 	}
 	if err = c.addProfile(ctx, o, gateway.ip); err != nil {
@@ -404,7 +405,7 @@ func setup(ctx context.Context, o options, stdin io.Reader, out io.Writer, progr
 		}
 		return fmt.Errorf("%w: %w\nThe profile is saved. Check TCP and UDP port %d on your VPS and provider firewall, then run celare nodes test %q", errSetupProbe, err, o.port, o.name)
 	}
-	fmt.Fprintln(out, "\nThe HTTPS check passed. Certificates are valid for up to 90 days.")
+	fmt.Fprintf(out, "\nThe HTTPS check passed. Pairing expires at %s. Repeating setup does not renew it.\n", expires.Format("2006-01-02 15:04:05 UTC"))
 	var service struct{ Installed, Running, Reachable bool }
 	if err := c.run(ctx, &service, errors.New("unable to read Celare service status"), "service", "status"); err != nil || !service.Installed || !service.Running || !service.Reachable {
 		fmt.Fprintln(out, "Before connecting, run celare service install. Replacing an existing service may interrupt an active VPN.")

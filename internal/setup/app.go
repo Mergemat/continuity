@@ -45,6 +45,8 @@ func appRun(out io.Writer, run func(func(int, string)) error) error {
 		code = "probe_failed"
 	case errors.Is(err, errAdmin):
 		code = "admin_required"
+	case errors.Is(err, errPairingExpired):
+		code = "pairing_expired"
 	case errors.Is(err, errProfileTaken):
 		code = "profile_taken"
 	case errors.Is(err, errServiceOutdated), errors.Is(err, errUpdateCelare):

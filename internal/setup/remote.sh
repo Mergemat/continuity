@@ -58,14 +58,22 @@ release_024 = {
     'arm64': ('d7d44c509c53a3e63a08eb2121f0ca061ecd84d2e4d73284d52ead9c25bbb2c1',
               '859dc3fbf569af511c2c680635119228c1c1207da4e580ddc62d05de70a1d80f'),
 }
+release_026 = {
+    'amd64': ('f137d19c736c7636fbe7a6b04bf366cca4f0cb6fb83ac69b072324f3afe73d60',
+              '2fb5b609974f88a9577f253c7899ed06ea88d8ed49683ebbe8255b9de785af2d'),
+    'arm64': ('72fd9cb626b1ac54a4d4370810793c05170a4eb4ff364eaafe9d13db3bdb939e',
+              '50f31a8eda5f44203577fb4e98bb440a0d7f61e158f72db1f7e95d67f8040f13'),
+}
 # Entries here share the exact unit, configuration and manifest schema.
 # Never infer compatible versions from untrusted files on the server.
-target_release = '0.2.6'
+target_release = '0.2.7'
 compatible = {'0.2.2': {'0.2.1': release_021},
               '0.2.3': {'0.2.1': release_021, '0.2.2': release_022},
               '0.2.4': {'0.2.1': release_021, '0.2.2': release_022, '0.2.3': release_023},
+              '0.2.6': {'0.2.1': release_021, '0.2.2': release_022, '0.2.3': release_023,
+                        '0.2.4': release_024},
               target_release: {'0.2.1': release_021, '0.2.2': release_022, '0.2.3': release_023,
-                               '0.2.4': release_024}}
+                               '0.2.4': release_024, '0.2.6': release_026}}
 service = f"""# Managed by Continuity setup
 [Unit]
 Description=Continuity gateway

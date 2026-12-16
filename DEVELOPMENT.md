@@ -43,8 +43,8 @@ transports and confirms that repeating setup keeps the same process and
 receipt. The source
 fixtures are local builds with version labels and test-only pins. For tests
 with actual earlier release bytes, set `CONTINUITY_TEST_RELEASES` to a directory
-containing `download-ct21`, `download-ct22` and `download-ct23` with the corresponding Linux
-release archives. Set `CONTINUITY_TEST_TARGETS` to the folder containing
+containing `download-ct21`, `download-ct22`, `download-ct23`, `download-ct24`
+and `download-ct26` with the corresponding Linux release archives. Set `CONTINUITY_TEST_TARGETS` to the folder containing
 `continuity-linux-amd64` and `continuity-linux-arm64` for the new candidate.
 
 ## Try it locally
@@ -208,7 +208,7 @@ See [the wire format and failure model](PROTOCOL.md) for details.
 
 Use Go 1.27.5 and the macOS command-line tools. Download and verify
 modules with `go mod download` and `go mod verify`. Run `make test`,
-`make release VERSION=0.2.6` and `sh tools/release/verify.sh 0.2.6 dist`.
+`make release VERSION=0.2.7` and `sh tools/release/verify.sh 0.2.7 dist`.
 Each executable reports the release version and exact commit with
 `--version`. To refresh dependency notices after a dependency update,
 run `python3 tools/release/notices.py > THIRD_PARTY_NOTICES`.
@@ -239,7 +239,7 @@ before publishing them with SHA-256 checksums. To update the Homebrew formula,
 check out the tag and use the actual published archives.
 
 ```sh
-version=0.2.6
+version=0.2.7
 out=$(mktemp -d)
 gh release download "v$version" --repo Mergemat/continuity --dir "$out" &&
   sh tools/release/verify.sh "$version" "$out" &&

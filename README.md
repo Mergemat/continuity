@@ -10,7 +10,7 @@ Continuity runs the gateway and the Mac packet engine. Celare handles the menu b
 
 1. On your Mac, install [Celare 0.4.0+](https://github.com/Mergemat/celare/releases/latest) with `brew install --cask mergemat/tap/celare`.
 2. In Celare, choose **+ → Set up Continuity**, enter your VPS IP or SSH alias and click **Pair VPS**.
-3. Wait for the HTTPS test to pass. Select **My VPS** to use it. If disconnected, click **Connect**.
+3. After the HTTPS test, right-click **My VPS** to [try it for a minute](INSTALL.md#try-it-with-rollback) if connected. Otherwise, select it and click **Connect**.
 
 You’ll need macOS 14+, a Linux VPS with root SSH access, Python 3.8+ and systemd 247+.
 Allow TCP and UDP on port 8443. Celare can install Continuity through Homebrew.
@@ -32,7 +32,7 @@ continuity setup root@YOUR_VPS --all-ports
 ## What to expect
 
 Continuity uses its own [Exchange protocol](EXCHANGE.md) over HTTP/3 and HTTP/2 to resume interrupted streams.
-With Celare 0.4.4 and the [updated Mac core](INSTALL.md#update-the-mac-core), a download can
+With Celare 0.4.4+ and the [updated Mac core](INSTALL.md#update-the-mac-core), a download can
 continue when you change networks. The new network must reach the same gateway.
 Continuity requires a matching client and gateway. Xray links and mobile clients are unsupported.
 

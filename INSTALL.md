@@ -103,15 +103,21 @@ together to use shared rules. Setup never silently removes your rules.
 
 ## Try it with rollback
 
-In Celare, choosing a new profile while connected immediately switches your VPN. For a reversible test, run
+While connected in Celare 0.4.5+, right-click **My VPS** and choose **Try for 1 Minute**.
+A regular click switches immediately. Trials use your routing rules and can interrupt open connections.
+
+After an HTTPS check, choose **Keep** or **Revert**. If the check fails or the timer runs out,
+Celare tries to restore your previous VPN even if the menu is closed. If it cannot reconnect,
+it disconnects. There is no kill switch.
+
+In Terminal, replace `Home` with the active profile name.
 
 ```sh
-celare connect "My VPS" --confirm 60s
+celare connect --try-from="Home" --probe https://www.gstatic.com/generate_204 -- "My VPS"
 ```
 
-Check the apps you use, then run `celare confirm ID` with the ID printed by the command.
-Run `celare revert ID` or let the minute expire to roll back. Keep a separate way to reach the VPS.
-There is no kill switch.
+Run `celare confirm ID` or `celare revert ID` with the returned ID.
+Earlier versions have a simpler timer with `celare connect --confirm 60s -- "My VPS"`.
 
 ## If setup stops
 
@@ -129,13 +135,13 @@ A saved profile must still have its device identity, original gateway certificat
 and known SSH host key. If a file is missing, restore the original pairing from
 a trusted backup. Setup cannot reset the pin for a saved profile.
 
-Continuity 0.2.6 can recheck existing 0.2.1–0.2.4 pairings. A normal retry
+Continuity 0.2.7 can recheck 0.2.1–0.2.4 and 0.2.6 pairings. A normal retry
 verifies the running gateway, executable, permissions and certificates. It
 leaves that server version installed.
 
 ## Switching networks
 
-With Celare 0.4.4 and a 0.2.6 Mac core, keep your usual profile selected.
+With Celare 0.4.4+ and a 0.2.6+ Mac core, keep your usual profile selected.
 When you change networks the Mac checks the new route to your gateway
 before moving traffic. It can resume active downloads without reconnecting
 to the destination. Some apps may still need to retry. An IPv6-only
@@ -192,9 +198,20 @@ without another restart. This cannot renew an expired certificate.
 The VPS keeps state under `/opt/continuity-gateway/state`. The Mac stores the pairing in
 `~/.config/celare/continuity/mac-…/`. Keep both directories private.
 Setup pairs one Mac per gateway for 90 days. Repeating setup does not renew certificates.
-Check dates with `openssl x509 -in FILE.pem -noout -enddate`.
-For [manual rotation](MANUAL.md#maintenance), schedule downtime and keep a verified backup of both sides.
-Changing managed files makes the automated installer stop on the next run.
+The earlier of `device.pem` and `gateway.pem` determines the deadline. Celare
+and `celare nodes list` warn in the last seven days. Check either date with
+`openssl x509 -in FILE.pem -noout -enddate`.
+
+After expiry, a connection may still appear to work until a new handshake
+is needed. Check the clocks on both machines. Keep independent SSH access
+and a verified backup on each side. Setup and gateway upgrades cannot
+replace the pair. Renaming the profile alone still uses the same identity.
+
+To keep automated management, pair a fresh VPS under a different SSH
+destination and profile name, then test it before retiring the old gateway.
+For [manual rotation](MANUAL.md#maintenance) on the same VPS, schedule
+downtime and verify both new public pins. Changing managed files makes
+the automated installer stop on the next run.
 
 To retire the gateway, first disconnect or switch profiles. On the VPS run
 `systemctl disable --now continuity-gateway.service`. To finish uninstalling, archive the state privately,
