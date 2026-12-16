@@ -37,9 +37,15 @@ macos:
 	work=$$(mktemp -d "$$DIST/.macos-XXXXXXXX"); \
 	trap 'rm -rf "$$work"' EXIT; \
 	mkdir "$$work/macos-universal"; \
-	for bin in $(COMMANDS) continuity-core; do \
+	for bin in continuity-core $(COMMANDS); do \
+		flags="$(GO_LDFLAGS)"; \
+		if [ "$$bin" = continuity ]; then \
+			row=$$(shasum -a 256 "$$work/macos-universal/continuity-core"); \
+			pin=$${row%% *}; test "$${#pin}" -eq 64; \
+			flags="$$flags -X github.com/Mergemat/continuity/internal/buildinfo.MacCoreSHA256=$$pin"; \
+		fi; \
 		for arch in arm64 amd64; do \
-			CGO_ENABLED=0 GOOS=darwin GOARCH=$$arch $(GO) build $(FLAGS) -o "$$work/$$arch" ./cmd/$$bin; \
+			CGO_ENABLED=0 GOOS=darwin GOARCH=$$arch $(GO) build -trimpath -buildvcs=false -ldflags="$$flags" -o "$$work/$$arch" ./cmd/$$bin; \
 		done; \
 		out="$$work/macos-universal/$$bin"; \
 		lipo -create "$$work/arm64" "$$work/amd64" -output "$$out"; \

@@ -55,8 +55,12 @@ done
 cli="$work/macos-universal/continuity"
 "$cli" setup --dry-run root@192.0.2.10 | grep -Fq 'No files changed'
 "$cli" setup root@192.0.2.10 --dry-run --all-ports | grep -Fq 'All public'
+"$cli" core --help | grep -Fq 'core status'
+core_pin=$(shasum -a 256 "$work/macos-universal/continuity-core" | awk '{print $1}')
+test "${#core_pin}" -eq 64
 for cpu in arm64 x86_64; do
     lipo "$cli" -thin "$cpu" -output "$work/cli-$cpu"
+    grep -aFq "$core_pin" "$work/cli-$cpu"
     for linux in amd64 arm64; do
         archive="continuity-$version-linux-$linux.tar.gz"
         pin=$(awk -v f="$archive" '$2 == f {print $1}' "$work/expected")

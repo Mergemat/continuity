@@ -100,10 +100,30 @@ There is no kill switch.
 Retry with the same command, options and SSH destination. A matching install reuses its keys and profile.
 Setup refuses to change a saved routing mode, replace a different gateway or overwrite an existing profile.
 If the saved routing differs, check the profile before choosing its mode again.
+A saved profile must still have its device identity, original gateway certificate
+and known SSH host key. If a file is missing, restore the original pairing from
+a trusted backup. Setup cannot reset the pin for a saved profile.
 
 Continuity 0.2.3 can recheck an existing 0.2.1 or 0.2.2 pairing. A normal retry
 verifies the running gateway, executable, permissions and certificates. It
 leaves that server version installed.
+
+## Update the Mac core
+
+Homebrew updates the command line tools. Celare uses a separate protected
+copy of the packet core. With Continuity 0.2.3 or later, update that copy
+without signing in to the VPS.
+
+```sh
+brew upgrade mergemat/tap/continuity
+continuity core status
+continuity core update
+```
+
+The status check is local and read-only. The update asks for administrator
+approval only if the installation must change. It verifies the bundled core
+against the CLI’s checksum and checks the installed copy. Celare uses it on
+your next Continuity connection. Existing sessions, keys and routes stay in place.
 
 ## Upgrade a paired gateway
 

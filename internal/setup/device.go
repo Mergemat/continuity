@@ -26,6 +26,33 @@ func PrepareDevice(configDir, device string) ([]byte, error) {
 	return public, err
 }
 
+// The administrator prompt may take time. Recheck that a first setup
+// has not become a retry of a saved profile while it was open.
+func firstPairing(dir string, o *options) ([]byte, error) {
+	if o.previous.IsValid() {
+		return nil, errors.New("saved profile requires its original pairing")
+	}
+	cfg, err := readCelare(dir)
+	if err != nil {
+		return nil, err
+	}
+	if cfg != nil {
+		addr, err := cfg.profile(o.name, o.device, profileQuery(o.allPorts))
+		if err != nil {
+			return nil, err
+		}
+		if addr.IsValid() {
+			return nil, errors.New("profile appeared during setup. Retry to check its original pairing")
+		}
+	}
+	pub, pin, err := prepareDevice(dir, o.device)
+	if err != nil {
+		return nil, err
+	}
+	o.pinned = pin
+	return pub, nil
+}
+
 // Read both public identities under the same lock. Only a previously
 // verified pin can authorize a retry against a compatible older gateway.
 func prepareDevice(configDir, device string) ([]byte, *x509.Certificate, error) {
@@ -92,6 +119,11 @@ func verifyLeaf(raw []byte, usage x509.ExtKeyUsage, ip string) (*x509.Certificat
 	}
 	if leaf.IsCA || leaf.KeyUsage != 0 && leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
 		return nil, errors.New("expected a TLS leaf certificate")
+	}
+	// Managed leaves are self-issued. A directly trusted leaf can
+	// otherwise pass path validation even with a damaged signature.
+	if !bytes.Equal(leaf.RawIssuer, leaf.RawSubject) || leaf.CheckSignature(leaf.SignatureAlgorithm, leaf.RawTBSCertificate, leaf.Signature) != nil {
+		return nil, errors.New("expected an intact self-signed pairing certificate")
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(leaf)

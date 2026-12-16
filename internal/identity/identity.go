@@ -41,6 +41,14 @@ func GenerateForDays(id, ips string, days int) error {
 	if err != nil {
 		return err
 	}
+	// Avoid creating an unrelated private key next to an existing
+	// public identity. Both writes still require exclusive creation.
+	if _, err := os.Lstat(id + ".pem"); !errors.Is(err, os.ErrNotExist) {
+		if err != nil {
+			return err
+		}
+		return &os.PathError{Op: "create", Path: id + ".pem", Err: os.ErrExist}
+	}
 	save := func(path string, block *pem.Block) error {
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err != nil {
@@ -105,6 +113,18 @@ func Load(id string, files []string, server bool) (*tls.Config, []Pin, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	// Report an unusable identity before opening sockets. TLS continues
+	// to verify the peer on every new connection, including after expiry.
+	if cert.Leaf == nil {
+		cert.Leaf, err = x509.ParseCertificate(cert.Certificate[0])
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	now := time.Now()
+	if err := checkLifetime(cert.Leaf, now); err != nil {
+		return nil, nil, fmt.Errorf("local identity: %w", err)
+	}
 	// Reissuing a certificate changes its pin, but anyone with the same
 	// private key can still authenticate as either identity.
 	keys := make(map[Pin]bool)
@@ -141,6 +161,13 @@ func Load(id string, files []string, server bool) (*tls.Config, []Pin, error) {
 		if err := addIdentity(leaf); err != nil {
 			return nil, nil, err
 		}
+		// Do not keep a multi-device server offline because an individual
+		// device has expired. The handshake still rejects that device.
+		if !server || len(files) == 1 {
+			if err := checkLifetime(leaf, now); err != nil {
+				return nil, nil, fmt.Errorf("pinned peer: %w", err)
+			}
+		}
 		if !server && len(leaf.IPAddresses) == 0 {
 			return nil, nil, errors.New("server certificate requires IP SANs")
 		}
@@ -163,4 +190,14 @@ func Load(id string, files []string, server bool) (*tls.Config, []Pin, error) {
 		cfg.RootCAs = roots
 	}
 	return cfg, pins, nil
+}
+
+func checkLifetime(leaf *x509.Certificate, now time.Time) error {
+	if now.Before(leaf.NotBefore) {
+		return errors.New("certificate is not valid yet. Check the clocks on both endpoints")
+	}
+	if now.After(leaf.NotAfter) {
+		return errors.New("certificate has expired. Renew the pairing before connecting")
+	}
+	return nil
 }

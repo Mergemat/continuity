@@ -62,6 +62,9 @@ func script(o options, cert []byte) (string, error) {
 	// Managed gateways are issued for one IP. Bind both the address and
 	// public identity even when an SSH alias supplies no explicit address.
 	var pin string
+	if o.previous.IsValid() && (o.pinned == nil || o.previous.Addr().String() != o.address || int(o.previous.Port()) != o.port) {
+		return "", errors.New("retry requires the original gateway address and certificate")
+	}
 	if o.upgrade && (buildinfo.Version != upgradeRelease || o.pinned == nil || o.address == "") {
 		return "", errors.New("gateway upgrade requires a supported release and an existing pairing")
 	}
@@ -128,7 +131,7 @@ func sshArgs(o options) []string {
 		// The app must never accept a new host key or read an SSH password.
 		// Use the interactive terminal flow for those operations.
 		args = append(args, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes")
-	} else if o.upgrade {
+	} else if o.upgrade || o.pinned != nil {
 		args = append(args, "-o", "StrictHostKeyChecking=yes")
 	}
 	if o.sshPort != 0 {

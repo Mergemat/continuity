@@ -3,10 +3,12 @@
 package setup
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -110,4 +112,77 @@ func TestGatewayUpgrade(t *testing.T) {
 		t.Fatal(err, string(raw))
 	}
 	t.Log(string(raw))
+}
+
+func TestSavedProfileGuard(t *testing.T) {
+	for _, kind := range []string{"new", "gateway-installed-before-pin", "pin-installed-before-profile", "complete-pair", "saved-lost-pin", "saved-lost-all", "saved-different-ip"} {
+		t.Run(kind, func(t *testing.T) {
+			bin, dir := newCelareTest(t)
+			o, e := parseOptions([]string{"root@192.0.2.1"})
+			if e != nil || o.destination() != nil {
+				t.Fatal(e)
+			}
+			initial := strings.HasPrefix(kind, "saved") || kind == "complete-pair"
+			if initial {
+				address := o.address
+				if kind == "saved-different-ip" {
+					address = "192.0.2.2"
+				}
+				putCelareConfig(t, dir, fmt.Sprintf("[[node]]\nname='My VPS'\nlink='continuity://%s@%s:8443?stream=1&udp=1'\n", o.device, address))
+			}
+			var old []byte
+			if kind != "new" && kind != "saved-lost-all" {
+				old, e = PrepareDevice(dir, o.device)
+				if e != nil {
+					t.Fatal(e)
+				}
+				if kind != "saved-lost-pin" && kind != "gateway-installed-before-pin" {
+					c, _, err := identity.NewPair(o.address, 90)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if e = SaveGateway(dir, o.device, o.address, pem.EncodeToMemory(c)); e != nil {
+						t.Fatal(e)
+					}
+				}
+			}
+			e = chooseRouting(t.Context(), celareCLI{bin, dir}, &o, bufio.NewReader(strings.NewReader("")), io.Discard)
+			if e != nil {
+				t.Fatal(e)
+			}
+			var pub []byte
+			if o.previous.IsValid() != initial {
+				t.Fatal("lost pairing state")
+			}
+			if o.previous.IsValid() {
+				if _, err := firstPairing(dir, &o); err == nil {
+					t.Fatal("saved profile entered first pairing")
+				}
+				pub, e = existingPairing(dir, &o)
+			} else {
+				pub, e = firstPairing(dir, &o)
+			}
+			if strings.HasPrefix(kind, "saved") {
+				if e == nil {
+					t.Fatalf("accepted %s", kind)
+				}
+				if kind == "saved-lost-all" {
+					if _, e = os.Lstat(filepath.Join(dir, "continuity")); !os.IsNotExist(e) {
+						t.Fatal("recreated absent directory")
+					}
+				}
+			} else if e != nil || len(pub) == 0 || len(old) > 0 && !bytes.Equal(pub, old) || (o.pinned != nil) != (kind == "pin-installed-before-profile" || kind == "complete-pair") {
+				t.Fatal("valid pairing unavailable", e)
+			}
+			if o.pinned != nil && !slices.Contains(sshArgs(o), "StrictHostKeyChecking=yes") {
+				t.Fatal("pinned retry should require known SSH host")
+			}
+			if kind == "new" {
+				putCelareConfig(t, dir, fmt.Sprintf("[[node]]\nname='My VPS'\nlink='continuity://%s@192.0.2.1:8443?stream=1&udp=1'\n", o.device))
+				if _, err := firstPairing(dir, &o); err == nil {
+					t.Fatal("ignored a profile published during setup")
+				}
+			}
+		})
+	}
 }

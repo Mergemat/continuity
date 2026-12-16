@@ -8,6 +8,10 @@ var (
 	Version = "dev"
 	Commit  = "unknown"
 
+	// The release CLI pins the signed universal executable that it
+	// installs for Celare. The Mac core is built and signed first.
+	MacCoreSHA256 string
+
 	// The Mac client pins each Linux archive and its continuity executable.
 	// An installed gateway can then be checked without a second download.
 	LinuxAMD64SHA256       string

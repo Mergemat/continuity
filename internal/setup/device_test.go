@@ -292,3 +292,15 @@ func TestDeviceRejectsInvalidGateway(t *testing.T) {
 		t.Fatal("invalid pin was written")
 	}
 }
+
+func TestInvalidSelfSignature(t *testing.T) {
+	cert, _ := deviceTestPair(t, nil)
+	block, _ := pem.Decode(cert)
+	block.Bytes[len(block.Bytes)-1] ^= 1
+	if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+		t.Fatal("test must retain valid DER", err)
+	}
+	if _, err := verifyLeaf(pem.EncodeToMemory(block), x509.ExtKeyUsageServerAuth, "192.0.2.1"); err == nil || !strings.Contains(err.Error(), "self-signed") {
+		t.Fatal("accepted damaged self-signature", err)
+	}
+}

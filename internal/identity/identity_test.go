@@ -270,3 +270,69 @@ func TestPeerVerification(t *testing.T) {
 		})
 	}
 }
+
+func TestExistingCertificatePreserved(t *testing.T) {
+	id := filepath.Join(t.TempDir(), "gateway")
+	if err := os.WriteFile(id+".pem", []byte("existing"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Generate(id, "192.0.2.1"); !errors.Is(err, os.ErrExist) {
+		t.Fatal("expected a conflict", err)
+	}
+	if b, err := os.ReadFile(id + ".pem"); err != nil || string(b) != "existing" {
+		t.Fatal("overwrote certificate")
+	}
+	if _, err := os.Lstat(id + ".key"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("left an unrelated private key")
+	}
+}
+
+func TestLifetimePreflight(t *testing.T) {
+	gateway, good := newIdentity(t), newIdentity(t)
+	for _, future := range []bool{false, true} {
+		want := "expired"
+		if future {
+			want = "not valid yet"
+		}
+		unusable := reissue(t, newIdentity(t), func(c *x509.Certificate) {
+			if future {
+				c.NotBefore = time.Now().Add(time.Hour)
+			} else {
+				c.NotAfter = time.Now().Add(-time.Second)
+			}
+		})
+		for _, server := range []bool{true, false} {
+			for _, local := range []bool{true, false} {
+				id, peer := gateway, unusable
+				if local {
+					id, peer = peer, id
+				}
+				if _, _, err := Load(id, []string{peer + ".pem"}, server); err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatal("invalid date accepted", server, local, err)
+				}
+			}
+		}
+		// Indexes must stay aligned with gateway policies. An expired
+		// device never prevents a valid neighbor from authenticating.
+		s, pins, err := Load(gateway, []string{unusable + ".pem", good + ".pem"}, true)
+		if err != nil || len(pins) != 2 {
+			t.Fatal("invalid multi-device config", err)
+		}
+		_, c := configs(t, gateway, good)
+		if pins[1] != sha256.Sum256(c.Certificates[0].Leaf.Raw) {
+			t.Fatal("pin order changed")
+		}
+		if a, b := handshake(t, s, c); a != nil || b != nil {
+			t.Fatal(a, b)
+		}
+		pair, err := tls.LoadX509KeyPair(unusable+".pem", unusable+".key")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c = c.Clone()
+		c.Certificates = []tls.Certificate{pair}
+		if a, _ := handshake(t, s, c); a == nil {
+			t.Fatal("out-of-date device authenticated")
+		}
+	}
+}

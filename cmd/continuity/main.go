@@ -52,6 +52,8 @@ const usage = `Continuity   ·   Run your own gateway
 From a Mac with Celare
   continuity setup root@YOUR_VPS      Install, pair and test
   continuity setup --help             Ports, profile name and dry run
+  continuity core status              Check the Mac core used by Celare
+  continuity core update              Update the Mac core without touching the VPS
 
 Manual operation
   continuity serve SERVER.json        Start a gateway
@@ -69,6 +71,9 @@ func run(ctx context.Context, args []string) error {
 	}
 	if args[0] == "setup" {
 		return setup.Run(ctx, args[1:], os.Stdin, os.Stdout)
+	}
+	if args[0] == "core" {
+		return setup.Core(ctx, args[1:], os.Stdout)
 	}
 	if args[0] == "keygen" {
 		flags := flag.NewFlagSet("keygen", flag.ContinueOnError)

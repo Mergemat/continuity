@@ -26,6 +26,7 @@ func existingPairing(dir string, o *options) ([]byte, error) {
 	}
 	endpoint, err := cfg.profile(o.name, o.device, profileQuery(o.allPorts))
 	if err != nil || !endpoint.IsValid() || int(endpoint.Port()) != o.port ||
+		o.previous.IsValid() && o.previous != endpoint ||
 		o.address != "" && o.address != endpoint.Addr().String() {
 		return nil, errors.New("use the original name, SSH destination, address, ports and destination policy")
 	}

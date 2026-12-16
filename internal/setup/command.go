@@ -48,6 +48,7 @@ type options struct {
 	port, sshPort                       int
 	yes, dry, allPorts, fullTunnel, app bool
 	upgrade                             bool
+	previous                            netip.AddrPort
 	pinned                              *x509.Certificate // local only, never a command-line flag
 }
 
@@ -189,7 +190,8 @@ const fullTunnelNotice = "Full tunnel for this profile only. Global rules, inclu
 // An affirmative plan answer or --yes alone never authorizes skipping
 // global rules. Keep this decision ahead of sudo, key generation and SSH.
 func chooseRouting(ctx context.Context, c celareCLI, o *options, in *bufio.Reader, out io.Writer) error {
-	_, err := c.check(ctx, *o)
+	state, err := c.check(ctx, *o)
+	o.previous = state.previous
 	if errors.Is(err, errNeedsFullTunnel) && !o.yes {
 		fmt.Fprintln(out, "\nYour shared Celare settings include routing or DNS options that Continuity cannot use.")
 		fmt.Fprintln(out, fullTunnelNotice)
@@ -310,14 +312,24 @@ func setup(ctx context.Context, o options, stdin io.Reader, out io.Writer, progr
 	}
 	fmt.Fprintln(out)
 	progress(1, "Preparing the core and a device identity on this Mac")
+	// An existing profile is never a first pairing. Refuse missing or
+	// changed identities before requesting administrator access or SSH.
+	var deviceCert []byte
+	if o.previous.IsValid() {
+		deviceCert, err = existingPairing(dir, &o)
+		if err != nil {
+			return fmt.Errorf("saved pairing: %w", err)
+		}
+	}
 	if err = ensureCore(ctx, core, o.app); err != nil {
 		return err
 	}
-	deviceCert, pinned, err := prepareDevice(dir, o.device)
-	if err != nil {
-		return fmt.Errorf("device identity: %w", err)
+	if !o.previous.IsValid() {
+		deviceCert, err = firstPairing(dir, &o)
+		if err != nil {
+			return fmt.Errorf("device identity: %w", err)
+		}
 	}
-	o.pinned = pinned
 	progress(2, "Installing or checking the gateway over SSH")
 	gateway, err := provision(ctx, o, deviceCert, out)
 	if err != nil {

@@ -219,9 +219,11 @@ executable and run `go test -count=1 -run TestCelareCLIIntegration ./internal/se
 Tests use a temporary home and a separate socket.
 
 `make build` supports `continuity setup root@192.0.2.10 --dry-run`.
-Live setup requires a release binary. The Mac CLI embeds the SHA-256 for each
-matching Linux archive, and the VPS checks it before executing the gateway.
-Rebuilding the Mac CLI alone cannot recreate these pins.
+Live setup requires a release binary. The Mac CLI embeds SHA-256 digests for
+the signed universal Mac core, both Linux archives and their gateway executables.
+The release verifier checks all five values in each architecture of the CLI.
+Both installers verify their own files. Rebuilding the Mac CLI alone cannot
+recreate these pins.
 
 For a release, commit `docs/releases/vX.Y.Z.md` on main and push the matching
 `vX.Y.Z` tag. The release job repeats CI and verifies the three archives
