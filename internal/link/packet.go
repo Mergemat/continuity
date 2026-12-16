@@ -269,3 +269,20 @@ func packetPermissions(r *http.Response, udp, extended bool) *ports.Grant {
 	}
 	return &grant
 }
+
+// CheckAlternateStream asks only the alternate family for its authenticated
+// HTTP/3 ordered grant. An early check cannot touch the stalled HTTP/2
+// socket or change its preference, dial a target or allocate an association.
+func (p *Pool) CheckAlternateStream(ctx context.Context, remote string, datagrams http.RoundTripper) bool {
+	if len(p.paths) != 2 || datagrams == nil || ctx.Err() != nil {
+		return false
+	}
+	for i, pair := range p.paths {
+		if pair[1].Address == remote {
+			path := PacketPath{Address: p.paths[i^1][0].Address}
+			grant, _ := checkRoute(ctx, datagrams, path, true, false, UDPDeliveryStream)
+			return grant != nil && ctx.Err() == nil
+		}
+	}
+	return false
+}

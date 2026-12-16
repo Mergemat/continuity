@@ -63,6 +63,9 @@ flow can reattach independently, including when only one gateway address
 is configured. A single address cannot survive loss of that address.
 The core [selects a reachable address](GATEWAY.md#udp-startup) before
 opening a session and remembers successful attachments within this pool.
+If one IP stops responding just after authorization, a dual-stack client can
+[check both routes again](GATEWAY.md#ordered-udp-delivery) before retrying
+an ordered UDP opening. The check never sends an application packet.
 Packets sent during an interruption can be lost.
 The two managed modes size the flow budget from the Mac at startup.
 Standalone configurations still default to 12. An explicit `limit` of 1 to

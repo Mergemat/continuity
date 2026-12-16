@@ -22,6 +22,8 @@ import (
 type udpLink struct {
 	h2            *h2Pipe
 	h2Path        *http.Transport
+	other         string
+	otherReady    bool
 	repair        bool
 	pool          *udpPool
 	path          *udpTransport
@@ -432,7 +434,9 @@ func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled b
 		return stats.PacketsReceived, stats.BytesReceived
 	}
 	rx, _ := activity()
-	var timeout <-chan time.Time
+	var timeout, early <-chan time.Time
+	var checked <-chan bool
+	var stopCheck context.CancelFunc
 	for {
 		select {
 		case <-ctx.Done():
@@ -443,7 +447,50 @@ func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled b
 			return false
 		case <-timeout:
 			return true
+		case <-early:
+			// A single quiet application write is normal. Ask the other
+			// family only if new data is still flowing into a silent H2
+			// attachment, without changing the ordinary probe deadline.
+			early = nil
+			if c.sent.Load() == sent || c.received.Load() != probeRX || len(pong) != 0 || ctx.Err() != nil {
+				continue
+			}
+			// The early check must never start a new QUIC handshake.
+			// A cold or stale alternate still gets the normal deadline.
+			p := l.pool
+			p.mu.Lock()
+			if !p.warm(l.other) {
+				p.mu.Unlock()
+				continue
+			}
+			tr := p.paths[l.other].h3
+			p.mu.Unlock()
+			result := make(chan bool, 1)
+			checked = result
+			probe, cancel := context.WithTimeout(rxCtx, 1400*time.Millisecond)
+			stopCheck = cancel
+			workers.Go(func() {
+				defer cancel()
+				result <- l.pool.pinned.CheckAlternateStream(probe, l.remote, tr)
+			})
+		case ok := <-checked:
+			checked, stopCheck = nil, nil
+			if !ok || ctx.Err() != nil || c.received.Load() != probeRX {
+				continue
+			}
+			select {
+			case <-pong:
+				timeout = nil
+			default:
+				l.otherReady = true
+				return true
+			}
 		case <-pong:
+			if stopCheck != nil {
+				stopCheck()
+				stopCheck = nil
+			}
+			checked, early = nil, nil
 			if timeout == nil {
 				return false
 			}
@@ -465,6 +512,9 @@ func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled b
 					return true
 				}
 				timeout = time.After(wait)
+				if l.h2 != nil && l.other != "" {
+					early = time.After(wait / 2)
+				}
 				sent = now
 			}
 			// Earlier replies and activity during an outstanding probe
@@ -481,6 +531,10 @@ func (c *udpClient) maintain(ctx context.Context, config ClientConfig, link *udp
 	for {
 		alternate = link.remote == config.AlternateRemote
 		baseline := c.sent.Load()
+		link.other = config.AlternateRemote
+		if alternate {
+			link.other = config.Remote
+		}
 		link.sender.split = &c.split
 		c.current.Store(link)
 		if resumes == 0 {

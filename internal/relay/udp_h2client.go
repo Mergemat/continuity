@@ -90,7 +90,9 @@ func (p *udpPool) openRecords(ctx context.Context, primary, other, handle string
 		// Move away from a failed carrier, preserving the socket at the
 		// gateway. A single-address profile can recover this way too.
 		useH2 = previous.h2 == nil
-		if previous.h2 != nil && previous.h2Path != p.pinned.H2Transport(previous.remote) {
+		// Only an authenticated grant from the alternate can skip
+		// this check. The attachment still verifies the full response.
+		if previous.h2 != nil && !previous.otherReady && previous.h2Path != p.pinned.H2Transport(previous.remote) {
 			// After a silent H2 outage, race an authenticated check on
 			// the fresh connection against H3. Do not spend the entire
 			// first attempt on an unavailable QUIC handshake. Neither
@@ -151,6 +153,20 @@ func (p *udpPool) openRecords(ctx context.Context, primary, other, handle string
 			epoch++
 		}
 		useH2 = !useH2
+		if previous == nil && other != "" {
+			// A family can disappear between the packet grant and the
+			// first association. Check the pinned routes before spending
+			// the only remaining opening attempt. HEAD creates no session.
+			probe, cancel := context.WithTimeout(ctx, time.Second)
+			_, route, probeErr := p.pinned.CheckStreamPacket(probe, false, p)
+			cancel()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if probeErr == nil {
+				primary, other, useH2 = route.Address, "", route.H2
+			}
+		}
 	}
 	return nil, err
 }

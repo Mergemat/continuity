@@ -41,7 +41,7 @@ func TestUDPH2Blackhole(t *testing.T) {
 	if os.Getenv("CONTINUITY_UDP_BLACKHOLE") != "1" {
 		t.Skip("opt in to real probe and resume timers")
 	}
-	for _, mode := range []string{"no-reply", "reply-then-loss", "h2-only"} {
+	for _, mode := range []string{"no-reply", "reply-then-loss", "h2-only", "active-alternate", "quiet-alternate", "cold-alternate"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			testUDPH2Blackhole(t, mode)
@@ -53,6 +53,17 @@ func testUDPH2Blackhole(t *testing.T, mode string) {
 	l := newH2UDPLab(t)
 	limit := 7 * time.Second
 	cfg := l.client
+	dual := mode == "active-alternate" || mode == "quiet-alternate" || mode == "cold-alternate"
+	if dual {
+		// The TCP test dialer below maps this primary to the H2 lab.
+		// Only the other family offers a usable HTTP/3 endpoint.
+		silent, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
+		if err != nil {
+			t.Skip("IPv6 loopback unavailable")
+		}
+		defer silent.Close()
+		cfg.Remote, cfg.AlternateRemote = silent.LocalAddr().String(), cfg.Remote
+	}
 	if mode == "h2-only" {
 		limit = 6500 * time.Millisecond
 		// A bound, unread local socket silently absorbs QUIC handshakes.
@@ -60,11 +71,14 @@ func testUDPH2Blackhole(t *testing.T, mode string) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), limit)
 	defer cancel()
-	paths, err := link.NewPool(ctx, l.h3.cfg, new(net.Dialer), cfg.Remote, cfg.Remote, "")
+	paths, err := link.NewPool(ctx, l.h3.cfg, new(net.Dialer), cfg.Remote, cfg.Remote, cfg.AlternateRemote)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer paths.Close()
+	if dual {
+		paths.H2Transport(cfg.AlternateRemote).(*http.Transport).DialContext = func(context.Context, string, string) (net.Conn, error) { return nil, ErrDenied }
+	}
 	first := &silentH2Conn{}
 	var dials atomic.Int32
 	tr := paths.H2Transport(cfg.Remote).(*http.Transport)
@@ -89,6 +103,11 @@ func testUDPH2Blackhole(t *testing.T, mode string) {
 	initial, err := p.openSession(ctx, cfg, nil, &udpStats{})
 	if err != nil || initial == nil || initial.h2 == nil {
 		t.Fatal("initial HTTP/2 attachment", err)
+	}
+	if dual && mode != "cold-alternate" {
+		if _, err := p.acquire(ctx, cfg.AlternateRemote); err != nil {
+			t.Fatal(err)
+		}
 	}
 	session := l.session()
 	if session == nil {
@@ -129,7 +148,7 @@ func testUDPH2Blackhole(t *testing.T, mode string) {
 		if err := active.sender.send(append(udpHeader(nil, testTarget), value)); err != nil {
 			t.Fatal(err)
 		}
-		c.sent.Add(1)
+		c.noteSent(active)
 	}
 	send(1)
 	var buf [16]byte
@@ -167,12 +186,20 @@ func testUDPH2Blackhole(t *testing.T, mode string) {
 	defer func() {
 		t.Logf("elapsed=%s sent=%d received=%d dropped_writes=%d closed=%t dials=%d", time.Since(start), c.sent.Load(), c.received.Load(), first.dropped.Load(), first.closed.Load(), dials.Load())
 	}()
+	extra := false
 	for {
 		if current := c.current.Load(); current != nil && current != initial {
 			if (current.h2 != nil) != (mode == "h2-only") || current.handle != initial.handle || current.epoch <= initial.epoch || l.session() != session {
 				t.Fatal("wrong carrier or session after recovery")
 			}
+			if dual && (current.remote != cfg.AlternateRemote || initial.otherReady != (mode == "active-alternate")) {
+				t.Fatal("unexpected early handover", initial.otherReady)
+			}
 			break
+		}
+		if (mode == "active-alternate" || mode == "cold-alternate") && !extra && time.Since(start) >= 1500*time.Millisecond {
+			send(3)
+			extra = true
 		}
 		select {
 		case <-done:
