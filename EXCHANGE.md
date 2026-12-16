@@ -350,8 +350,15 @@ has not been measured. Use the component only in a controlled test.
 ## Combined opening
 
 A gateway that supports a combined opening advertises `Exchange-Start: prefix-1`
-in the response to a cursor-mode HEAD. The client keeps each capability
-for one minute in the pinned device pool. On a later connection it can
+in the response to a cursor-mode HEAD. A gateway can also advertise both
+opening and cursor headers on an authorized HTTP/2 ordered packet grant.
+The managed client remembers that hint only on the same verified TLS 1.3
+stream transport. It still requires a fresh target acknowledgement.
+An older gateway can supply the hint on a later cursor-mode HEAD.
+
+The client keeps each capability for up to one minute in the device pool.
+An interrupted opening invalidates its old hint. The next verified HEAD
+can restore it. On an eligible connection the client can
 send a POST to `/{id}` with the same target and cursor headers as a HEAD,
 the start header, and 1 to 16384 bytes with a known content length.
 There is one POST on the selected path. Other paths still open with HEAD.
@@ -366,3 +373,9 @@ part 0 under the same ID. A truncated body resumes with the usual cursor.
 A rejection or missing confirmation terminates the operation. This uses
 authenticated TLS with normal handshake verification. The usual replay
 window and process lifetime limits apply.
+
+The first response can use an earlier timeout once another authenticated
+path confirms the same target, cursor and opening versions. The timeout
+tracks twice the elapsed opening time, bounded to 450–1200 ms and capped
+by the configured deadlines. Without a matching standby, the request
+keeps its full timeout. A local cancellation does not penalize a path.

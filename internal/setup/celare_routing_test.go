@@ -87,11 +87,63 @@ func TestCelareSharedFreshAndExplicit(t *testing.T) {
 		if !strings.HasPrefix(saved, celareStarter) || strings.Contains(saved, "full_tunnel = true") != full {
 			t.Fatal("missing starter rule or incorrect routing mode")
 		}
-		o.fullTunnel = false
 		state, err := c.check(t.Context(), o)
 		if err != nil || state.fullTunnel != full || readCelareTestFile(t, path) != saved {
 			t.Fatal("retry lost existing mode", err)
 		}
+	}
+}
+
+func TestCelareRoutingMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		savedFull, yes, app bool
+		hint                string
+	}{
+		{"interactive", true, false, false, "including blocks"},
+		{"unattended", true, true, false, "with --full-tunnel"},
+		{"app-shared", true, true, true, "with --full-tunnel"},
+		{"app-full", false, true, true, "without --full-tunnel"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin, dir := newCelareTest(t)
+			t.Setenv("TEST_VERSION", sharedCelareVersion)
+			c := celareCLI{bin, dir}
+			o := options{name: "Home", device: "mac", port: 443, yes: tc.yes, app: tc.app, fullTunnel: !tc.savedFull}
+			saved := celareDefaults + sharedCelareRules + celareProfile
+			if tc.savedFull {
+				saved += "full_tunnel = true\n"
+			}
+			file := putCelareConfig(t, dir, saved)
+			var out bytes.Buffer
+			in := bufio.NewReader(strings.NewReader("yes\n"))
+			err := chooseRouting(t.Context(), c, &o, in, &out)
+			if !errors.Is(err, errRoutingMismatch) || !strings.Contains(err.Error(), tc.hint) || o.fullTunnel == tc.savedFull || out.Len() != 0 {
+				t.Fatal("existing mode must not change the request or trigger a creation prompt", err, out.String())
+			}
+			if tc.app {
+				err := appRun(&out, func(func(int, string)) error {
+					return chooseRouting(t.Context(), c, &o, in, &out)
+				})
+				if err == nil || out.String() != "[error:routing_mismatch]\n" {
+					t.Fatal("unexpected app response", err, out.String())
+				}
+			}
+			// The file can change after initial preflight or while SSH runs.
+			if err := c.addProfile(t.Context(), o, "192.0.2.1"); !errors.Is(err, errRoutingMismatch) {
+				t.Fatal("save missed a routing change", err)
+			}
+			if err := c.probe(t.Context(), o.name, &o.fullTunnel); !errors.Is(err, errRoutingMismatch) {
+				t.Fatal("probe missed a routing change", err)
+			}
+			o.fullTunnel = tc.savedFull
+			if err := c.addProfile(t.Context(), o, "192.0.2.1"); err != nil {
+				t.Fatal("retry with matching mode failed", err)
+			}
+			if readCelareTestFile(t, file) != saved || strings.Contains(readCelareTestFile(t, os.Getenv("TEST_LOG")), "nodes ") {
+				t.Fatal("unexpected profile write or probe")
+			}
+		})
 	}
 }
 

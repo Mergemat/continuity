@@ -8,10 +8,12 @@ var (
 	Version = "dev"
 	Commit  = "unknown"
 
-	// The macOS client pins both Linux archives at build time. No third-party
-	// installation script or second checksum download runs on the gateway.
-	LinuxAMD64SHA256 string
-	LinuxARM64SHA256 string
+	// The Mac client pins each Linux archive and its continuity executable.
+	// An installed gateway can then be checked without a second download.
+	LinuxAMD64SHA256       string
+	LinuxARM64SHA256       string
+	LinuxAMD64BinarySHA256 string
+	LinuxARM64BinarySHA256 string
 )
 
 // PrintVersion handles the version option before any key, device or network I/O.

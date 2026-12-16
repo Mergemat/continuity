@@ -36,6 +36,10 @@ func (c *Client) watchRequest(i int, fast bool, cancel context.CancelFunc, check
 	if fast && c.Stall > 0 && c.Stall < interval {
 		interval = c.Stall
 	}
+	return c.watchInterval(i, fast, cancel, checkUploads, interval)
+}
+
+func (c *Client) watchInterval(i int, fast bool, cancel context.CancelFunc, checkUploads bool, interval time.Duration) *watchdog {
 	w := &watchdog{client: c, path: i, interval: interval, cancel: cancel, checkUploads: checkUploads}
 	// A retry can wait the full request timeout for the first complete
 	// frame. Trickle reads must not keep an uncommitted retry alive forever.
@@ -112,7 +116,7 @@ func (w *watchdog) fragment(n int) {
 		if w.slowBulk && w.race.eligible(w.client.received.Load()) {
 			w.timer.Reset(w.hedgeDelay())
 		}
-	} else if (w.interval < w.client.timeout || w.replaying) && !now.Before(w.partial.Add(w.interval)) && w.client.hasReserve(w.path) {
+	} else if (w.interval < w.client.timeout || w.replaying) && !now.Before(w.partial.Add(w.interval)) && w.hasReserve() {
 		// A standby may have authenticated since the timer last ran.
 		w.expire(true)
 		return
@@ -128,6 +132,12 @@ func (w *watchdog) pause() {
 	w.timer.Stop()
 }
 
+func (w *watchdog) hasReserve() bool {
+	if w.client.prefixWatch.Load() == w {
+		return w.client.prefixStandby(w.path)
+	}
+	return w.client.hasReserve(w.path)
+}
 func (w *watchdog) tick() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -141,11 +151,11 @@ func (w *watchdog) tick() {
 		w.interval = w.client.timeout
 	}
 	limit := w.interval
-	if limit < w.client.timeout && !w.client.hasReserve(w.path) {
+	if limit < w.client.timeout && !w.hasReserve() {
 		limit = w.client.timeout
 	}
 	left := limit - now.Sub(w.last)
-	if !w.partial.IsZero() && (limit < w.client.timeout || w.replaying && w.client.hasReserve(w.path)) {
+	if !w.partial.IsZero() && (limit < w.client.timeout || w.replaying && w.hasReserve()) {
 		frameLeft := w.interval - now.Sub(w.partial)
 		if frameLeft <= 0 {
 			w.expire(true)
@@ -170,7 +180,7 @@ func (w *watchdog) expire(frame bool) {
 	} else if frame {
 		w.client.frameTimeouts.Add(1)
 	}
-	if w.interval < w.client.timeout && (frame || w.client.hasReserve(w.path)) {
+	if w.interval < w.client.timeout && (frame || w.hasReserve()) {
 		w.client.stalls.Add(1)
 	}
 	w.cancel()

@@ -164,7 +164,13 @@ func TestCelareCLIIntegration(t *testing.T) {
 				t.Fatal("expected one node and the original routing policy", err)
 			}
 			before := read(file)
-			o.fullTunnel = false // Retry with the same command after the interactive choice.
+			if o.fullTunnel {
+				shared := o
+				shared.fullTunnel = false
+				if err := c.addProfile(ctx, shared, tc.ip); !errors.Is(err, errRoutingMismatch) {
+					t.Fatal("retry accepted an implicit full tunnel", err)
+				}
+			}
 			add()
 			cli("config", "check")
 			if !bytes.Equal(before, read(file)) {

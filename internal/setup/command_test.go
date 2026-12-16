@@ -53,6 +53,15 @@ func TestPlan(t *testing.T) {
 	}
 }
 
+func preserveSetupBuildInfo(t *testing.T) {
+	t.Helper()
+	for _, field := range []*string{&buildinfo.Version, &buildinfo.LinuxAMD64SHA256, &buildinfo.LinuxARM64SHA256,
+		&buildinfo.LinuxAMD64BinarySHA256, &buildinfo.LinuxARM64BinarySHA256} {
+		value := *field
+		t.Cleanup(func() { *field = value })
+	}
+}
+
 func TestSetupSSH(t *testing.T) {
 	o := options{target: "root@192.0.2.10", sshPort: 2022, address: "192.0.2.10", port: 8443, name: "private-profile-name"}
 	if err := o.destination(); err != nil {
@@ -67,13 +76,25 @@ func TestSetupSSH(t *testing.T) {
 		t.Fatal(err)
 	}
 	cert, secret := pem.EncodeToMemory(pub), pem.EncodeToMemory(key)
-	v, a, b := buildinfo.Version, buildinfo.LinuxAMD64SHA256, buildinfo.LinuxARM64SHA256
-	t.Cleanup(func() { buildinfo.Version, buildinfo.LinuxAMD64SHA256, buildinfo.LinuxARM64SHA256 = v, a, b })
+	preserveSetupBuildInfo(t)
+	buildinfo.LinuxAMD64SHA256, buildinfo.LinuxARM64SHA256 = strings.Repeat("a", 64), strings.Repeat("b", 64)
+	buildinfo.LinuxAMD64BinarySHA256, buildinfo.LinuxARM64BinarySHA256 = strings.Repeat("c", 64), strings.Repeat("d", 64)
 	buildinfo.Version = "dev"
 	if _, err := script(o, cert); err == nil {
 		t.Fatal("accepted development payload")
 	}
-	buildinfo.Version, buildinfo.LinuxAMD64SHA256, buildinfo.LinuxARM64SHA256 = "0.1.0", strings.Repeat("a", 64), strings.Repeat("b", 64)
+	buildinfo.Version = "0.2.2"
+	for _, field := range []*string{&buildinfo.LinuxAMD64SHA256, &buildinfo.LinuxARM64SHA256,
+		&buildinfo.LinuxAMD64BinarySHA256, &buildinfo.LinuxARM64BinarySHA256} {
+		valid := *field
+		for _, invalid := range []string{"", valid[1:], "'\necho bad\n"} {
+			*field = invalid
+			if _, err := script(o, cert); err == nil {
+				t.Fatal("accepted an incomplete or unsafe release digest")
+			}
+		}
+		*field = valid
+	}
 	data, err := script(o, cert)
 	if err != nil {
 		t.Fatal(err)
@@ -87,7 +108,7 @@ func TestSetupSSH(t *testing.T) {
 			t.Error("accepted invalid public identity")
 		}
 	}
-	for _, field := range []string{"ip", "id", "digest", "version"} {
+	for _, field := range []string{"ip", "id", "version"} {
 		bad := o
 		mods := "'\necho bad\n"
 		switch field {
@@ -95,15 +116,13 @@ func TestSetupSSH(t *testing.T) {
 			bad.address += mods
 		case "id":
 			bad.device += mods
-		case "digest":
-			buildinfo.LinuxARM64SHA256 += mods
 		case "version":
 			buildinfo.Version += mods
 		}
 		if _, err := script(bad, cert); err == nil {
 			t.Error("accepted invalid " + field)
 		}
-		buildinfo.Version, buildinfo.LinuxARM64SHA256 = "0.1.0", strings.Repeat("b", 64)
+		buildinfo.Version = "0.2.2"
 	}
 	result := "CONTINUITY_READY 192.0.2.10 8443 " + enc(cert)
 	for _, s := range []string{"", result + " more", result + "\n" + result, strings.Replace(result, "8443", "443", 1), strings.Replace(result, "192.0.2.10", "192.0.2.11", 1), result + "^"} {

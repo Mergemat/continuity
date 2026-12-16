@@ -362,9 +362,12 @@ func TestFullTunnelConsent(t *testing.T) {
 			if !strings.HasPrefix(saved, rules) || strings.Count(saved, "full_tunnel = true") != 1 || strings.Contains(saved, "?full") {
 				t.Fatal("profile changed global rules or exported local settings")
 			}
-			o.fullTunnel = false
 			if err := c.addProfile(t.Context(), o, "192.0.2.1"); err != nil || readCelareTestFile(t, file) != saved {
 				t.Fatal("retry changed routing", err)
+			}
+			o.fullTunnel = false
+			if err := c.addProfile(t.Context(), o, "192.0.2.1"); !errors.Is(err, errRoutingMismatch) || readCelareTestFile(t, file) != saved {
+				t.Fatal("retry skipped rules without explicit consent", err)
 			}
 			if err := ProbeProfile(t.Context(), bin, dir, "Home"); err != nil {
 				t.Fatal(err)

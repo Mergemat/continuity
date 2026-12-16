@@ -3,7 +3,8 @@ set -eu
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 command -v python3 >/dev/null || { echo 'Continuity needs Python 3.8+ on the VPS.' >&2; exit 1; }
-exec python3 -I - "$version" "$sha_amd64" "$sha_arm64" "$port" "$address" "$device_cert" "$device" "${all_ports:-false}" "$client_time" <<'PY'
+exec python3 -I - "$version" "$sha_amd64" "$sha_arm64" "$bin_amd64" "$bin_arm64" \
+    "$port" "$address" "$device_cert" "$device" "${all_ports:-false}" "$client_time" "$gateway_pin" <<'PY'
 import base64
 import grp
 import hashlib
@@ -29,6 +30,15 @@ state = home / 'state'
 binary = home / 'continuity'
 unit = Path('/etc/systemd/system/continuity-gateway.service')
 enabled = unit.parent / 'multi-user.target.wants' / unit.name
+proc_root = Path('/proc')
+# v0.2.1 release checksums.txt and each Linux archive's SHA256SUMS for
+# continuity. These are verification pins only, never download targets.
+release_021 = {
+    'amd64': ('690a754b2b570e4494fd627c43c9b9fdaa0ff0325bdc422166207164afa1c931',
+              '4d16825036c8f494f379b22fa571212c48620cc3b6fa5846f73e7af740aae7d7'),
+    'arm64': ('2b5752362efdace94ccb42470fa97d89cd03eafff527dab7c37bf8a4d654d62f',
+              'e1adb867c491273b26832c7de13e42191a268e3f56d4795de0d0fa13b510a670'),
+}
 service = f"""# Managed by Continuity setup
 [Unit]
 Description=Continuity gateway
@@ -137,7 +147,7 @@ def check_port(ip, port):
 
 def listening(pid, port):
     # A running process alone does not mean it has acquired both sockets.
-    proc = Path('/proc') / pid
+    proc = proc_root / pid
     try:
         sockets = {os.readlink(fd) for fd in (proc / 'fd').iterdir()}
         for proto in ['tcp', 'udp']:
@@ -182,10 +192,14 @@ def manifest(settings):
     require(not (state / 'gateway.key').lstat().st_mode & 0o077, 'Gateway key permissions must be private.')
     hashes = {p.name: hashlib.sha256(regular(p)).hexdigest()
               for p in (binary, state / 'gateway.key', state / 'gateway.pem')}
-    return json.dumps(dict(settings, hashes=hashes), sort_keys=True).encode()
+    return dict(settings, hashes=hashes)
 
 
-def provision(settings, pem, ip, port, arch):
+def encoded_manifest(data):
+    return json.dumps(data, sort_keys=True).encode()
+
+
+def provision(settings, pem, ip, port, arch, executable, pin):
     bind = f'[{ip}]:{port}' if ip.version == 6 else f'{ip}:{port}'
     grant = dict(certificate='device.pem', web=True, udp=True, auto_limit=True)
     if settings['all_ports']:
@@ -203,15 +217,40 @@ def provision(settings, pem, ip, port, arch):
                 and enabled.is_symlink() and os.readlink(enabled) == str(unit),
                 'Existing gateway service differs. Refusing to replace it.')
         require(regular(state / 'device.pem') == pem, 'Gateway already belongs to another device.')
-        require(regular(state / 'server.json') == config and regular(state / 'managed.json') == manifest(settings),
-                'Existing gateway settings, device, version or files differ. Nothing was changed.')
+        mismatch = 'Existing gateway settings, device, version or files differ. Nothing was changed.'
+        require(regular(state / 'server.json') == config, mismatch)
+        saved = regular(state / 'managed.json')
+        expected = manifest(settings)
+        if pin:
+            bound = (settings['address'] + '\n').encode() + regular(state / 'gateway.pem')
+            require(hashlib.sha256(bound).hexdigest() == pin, 'Gateway identity differs from the existing pairing.')
+        if saved == encoded_manifest(expected):
+            require(expected['hashes']['continuity'] == executable, 'Installed Linux binary checksum mismatch.')
+        else:
+            # The sole cross-version retry is read-only. Reconstruct the
+            # complete expected manifest without taking any fields from it.
+            require(pin and settings['version'] == '0.2.2', mismatch)
+            archive, previous = release_021[arch]
+            expected.update(version='0.2.1', archive=archive)
+            require(expected['hashes']['continuity'] == previous and saved == encoded_manifest(expected), mismatch)
+            require(current.get('ActiveState') == 'active',
+                    'The paired 0.2.1 gateway must already be running its original binary.')
+        if pin:
+            try:
+                ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(
+                    state / 'gateway.pem', state / 'gateway.key', password=b'')
+            except ssl.SSLError as error:
+                raise RuntimeError('Unable to verify the paired gateway key and certificate.') from error
         if current.get('ActiveState') != 'active':
             check_port(ip, port)
             start(port)
         else:
+            require(current.get('LoadState') == 'loaded' and binary.samefile(proc_root / current['MainPID'] / 'exe'),
+                    'The gateway must already be running its original binary.')
             require(listening(current['MainPID'], port), 'Existing gateway is not listening on both TCP and UDP.')
         return
 
+    require(not pin, 'Paired gateway is missing. Refusing to install a replacement.')
     require(current.get('LoadState') == 'not-found' and not os.path.lexists(unit)
             and not os.path.lexists(enabled), f'Existing {unit.name} conflicts with this setup.')
     # DynamicUser would otherwise reuse a static account and its privileges.
@@ -223,6 +262,7 @@ def provision(settings, pem, ip, port, arch):
         raise RuntimeError(f'Existing account or group {unit.stem} conflicts with this setup.')
     check_port(ip, port)
     contents = download(settings['version'], arch, settings['archive'])
+    require(hashlib.sha256(contents).hexdigest() == executable, 'Linux binary checksum mismatch. No binary was run.')
     home.mkdir(mode=0o700)
     wrote_unit = linked = starting = False
     try:
@@ -234,7 +274,7 @@ def provision(settings, pem, ip, port, arch):
         subprocess.run([str(binary), 'keygen', '-id', 'gateway', '-ips', settings['address'], '-days', '90'],
                        cwd=state, check=True, stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=15)
         certificate(regular(state / 'gateway.pem'))
-        (state / 'managed.json').write_bytes(manifest(settings))
+        (state / 'managed.json').write_bytes(encoded_manifest(manifest(settings)))
         home.chmod(0o755)
         with unit.open('x') as f:
             wrote_unit = True
@@ -262,7 +302,7 @@ def provision(settings, pem, ip, port, arch):
         raise
 
 
-def main(version, amd64, arm64, port, address, encoded, device, all_ports, client_time):
+def main(version, amd64, arm64, bin_amd64, bin_arm64, port, address, encoded, device, all_ports, client_time, pin):
     # Both freshly minted certificates must be usable immediately. Allow
     # less than their one-minute backdate for clock drift and SSH login.
     require(re.fullmatch(r'[0-9]{1,12}', client_time) and abs(time.time() - int(client_time)) < 50,
@@ -275,6 +315,8 @@ def main(version, amd64, arm64, port, address, encoded, device, all_ports, clien
     require(re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?', version)
             and len(version) <= 128, 'Invalid release version.')
     require(all(re.fullmatch('[0-9a-fA-F]{64}', h) for h in (amd64, arm64)), 'Invalid archive checksum.')
+    require(all(re.fullmatch('[0-9a-fA-F]{64}', h) for h in (bin_amd64, bin_arm64)), 'Invalid binary checksum.')
+    require(not pin or re.fullmatch('[0-9a-f]{64}', pin), 'Invalid gateway pin.')
     require(re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}', device), 'Invalid device identifier.')
     require(re.fullmatch('[1-9][0-9]{3,4}', port) and 1024 <= int(port) <= 65535, 'Choose a port from 1024 to 65535.')
     require(len(encoded) <= 16384, 'Device certificate is too large.')
@@ -289,7 +331,8 @@ def main(version, amd64, arm64, port, address, encoded, device, all_ports, clien
     manager = re.match('[0-9]+', systemctl('show', '--property=Version', '--value'))
     require(manager and int(manager[0]) >= 247, 'The VPS needs systemd 247+ for protected credentials.')
     settings = dict(device=device, version=version, address=address, all_ports=all_ports == "true", archive=dict(amd64=amd64, arm64=arm64)[arch].lower())
-    provision(settings, pem, ip, int(port), arch)
+    executable = dict(amd64=bin_amd64, arm64=bin_arm64)[arch].lower()
+    provision(settings, pem, ip, int(port), arch, executable, pin)
     public = certificate(regular(state / 'gateway.pem'))
     print('CONTINUITY_READY', address, port, base64.b64encode(public).decode('ascii'))
 

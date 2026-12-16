@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/netip"
 	"net/url"
@@ -28,6 +29,7 @@ var (
 	errCelareConfig    = errors.New("check config.toml with celare config check and fix the reported problems before setup")
 	errConfigFile      = errors.New("check ownership and permissions for the Celare directory (0700) and config.toml (0600). Use a regular file without symlinks")
 	errProfileTaken    = errors.New("a different Celare profile already uses this name. Review celare nodes list and choose another --name")
+	errRoutingMismatch = errors.New("the existing Celare profile uses a different routing mode")
 	errNeedsFullTunnel = errors.New("your Celare routing settings cannot be used for this profile. Run setup interactively or choose --full-tunnel to ignore global rules, including blocks, only for this profile")
 	errUpdateCelare    = errors.New("setup requires Celare 0.3.0+, full-tunnel profiles need 0.3.1+ and shared rules need 0.4.0+. When a brief VPN interruption is safe, run brew upgrade --cask mergemat/tap/celare")
 	errNoService       = errors.New("the Celare service is unreachable")
@@ -149,6 +151,18 @@ func (cfg *celareConfig) fullTunnel(name string) bool {
 		}
 	}
 	return false
+}
+
+// An existing profile cannot grant permission to skip shared rules on a
+// later setup. A retry must explicitly match the saved routing choice.
+func matchRouting(saved, requested bool) error {
+	if saved == requested {
+		return nil
+	}
+	if saved {
+		return fmt.Errorf("%w. It uses a full tunnel that skips shared rules, including blocks. Retry with --full-tunnel only if you accept this", errRoutingMismatch)
+	}
+	return fmt.Errorf("%w. It uses shared routing. Retry without --full-tunnel to keep your rules", errRoutingMismatch)
 }
 
 // Read only the fields needed to check compatibility. Celare validates the
@@ -311,9 +325,8 @@ func (c celareCLI) check(ctx context.Context, o options) (profileState, error) {
 			return state, err
 		}
 		if state.previous.IsValid() {
-			state.fullTunnel = cfg.fullTunnel(o.name)
-			if o.fullTunnel && !state.fullTunnel {
-				return state, errors.New("this profile already uses shared routing. Setup will not change its routing mode")
+			if err := matchRouting(cfg.fullTunnel(o.name), o.fullTunnel); err != nil {
+				return state, err
 			}
 		}
 	}
@@ -375,11 +388,14 @@ func (c celareCLI) addProfile(ctx context.Context, o options, ip string) error {
 		return err
 	}
 	cfg, err := readCelare(c.dir)
-	if err != nil || cfg == nil || cfg.fullTunnel(o.name) != state.fullTunnel {
+	if err != nil || cfg == nil {
 		return failed
 	}
 	if got, err := cfg.profile(o.name, o.device, query); err != nil || got != want {
 		return failed
+	}
+	if err := matchRouting(cfg.fullTunnel(o.name), state.fullTunnel); err != nil {
+		return err
 	}
 	return cfg.checkRouting(state.support, state.fullTunnel)
 }
@@ -387,19 +403,28 @@ func (c celareCLI) addProfile(ctx context.Context, o options, ip string) error {
 // ProbeProfile uses Celare's isolated engine. The process may succeed even
 // when a node failed, so require a positive result for exactly this profile.
 func ProbeProfile(ctx context.Context, binary, configDir, name string) error {
-	cfg, err := readCelare(configDir)
+	return (celareCLI{binary, configDir}).probe(ctx, name, nil)
+}
+
+func (c celareCLI) probe(ctx context.Context, name string, requested *bool) error {
+	cfg, err := readCelare(c.dir)
 	if err != nil {
 		return err
 	}
 	if cfg == nil {
 		return errCelareConfig
 	}
-	c := celareCLI{binary, configDir}
+	full := cfg.fullTunnel(name)
+	if requested != nil {
+		if err := matchRouting(full, *requested); err != nil {
+			return err
+		}
+	}
 	support, err := c.routing(ctx)
 	if err != nil {
 		return err
 	}
-	if err := cfg.checkRouting(support, cfg.fullTunnel(name)); err != nil {
+	if err := cfg.checkRouting(support, full); err != nil {
 		return err
 	}
 	if endpoint, err := cfg.profile(name, "", ""); err != nil || !endpoint.IsValid() {

@@ -6,15 +6,23 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
+	"math/big"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Mergemat/continuity/internal/buildinfo"
 	"github.com/Mergemat/continuity/internal/identity"
@@ -37,7 +45,8 @@ def fake_run(args, **kwargs):
         assert args[1:] == ['keygen', '-id', 'gateway', '-ips', os.getenv('GATEWAY'), '-days', '90']
         assert binary.read_bytes() == b'test executable'
         (state / 'gateway.pem').write_bytes(Path('public.pem').read_bytes())
-        (state / 'gateway.key').write_bytes(b'server-only key')
+        key = Path('private.pem')
+        (state / 'gateway.key').write_bytes(key.read_bytes() if key.exists() else b'server-only key')
         return done()
     assert args[0:2] == ['systemctl', '--no-pager']
     cmd = args[2]
@@ -46,7 +55,8 @@ def fake_run(args, **kwargs):
             return done('252.5-1')
         if not unit.exists():
             return done('LoadState=not-found\n', 4)
-        return done(f'LoadState=loaded\nFragmentPath={unit}\nActiveState=active\nMainPID=42\n')
+        active = 'inactive' if Path('stopped').exists() else 'active'
+        return done(f'LoadState=loaded\nFragmentPath={unit}\nActiveState={active}\nMainPID=42\n')
     if cmd == os.getenv('FAIL'):
         return done('', 1)
     return done()
@@ -58,7 +68,7 @@ class Response(io.BytesIO):
         return 'https://example.invalid/'
 def fetch(url, **kwargs):
     arch = 'amd64' if os.getenv('FAIL') == 'ipv6' else 'arm64'
-    assert url == f'https://github.com/Mergemat/continuity/releases/download/v0.1.0/continuity-0.1.0-linux-{arch}.tar.gz'
+    assert url == f'https://github.com/Mergemat/continuity/releases/download/v0.2.2/continuity-0.2.2-linux-{arch}.tar.gz'
     with open('actions', 'a') as f:
         print('download', file=f)
     return Response(Path('linux.tar.gz').read_bytes())
@@ -77,14 +87,39 @@ class FakeSocket:
 socket.socket = FakeSocket
 `
 
+// macOS system Python uses LibreSSL without Ed25519 key loading. Use a
+// matching P-256 key on macOS and the actual managed key type on Linux.
+func fixtureGateway(t *testing.T, addr string) (string, string) {
+	t.Helper()
+	if runtime.GOOS == "linux" {
+		cert, key, err := identity.NewPair(addr, 90)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(pem.EncodeToMemory(cert)), string(pem.EncodeToMemory(key))
+	}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), IPAddresses: []net.IP{net.ParseIP(addr)},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert})), string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+}
+
 func TestRemoteSetup(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("requires Python 3")
 	}
-	version, x86, arm64 := buildinfo.Version, buildinfo.LinuxAMD64SHA256, buildinfo.LinuxARM64SHA256
-	defer func() {
-		buildinfo.Version, buildinfo.LinuxAMD64SHA256, buildinfo.LinuxARM64SHA256 = version, x86, arm64
-	}()
+	preserveSetupBuildInfo(t)
 	src := installer
 	for from, to := range map[string]string{
 		"Path('/opt/continuity-gateway')":                        "Path.cwd() / 'opt/continuity-gateway'",
@@ -129,7 +164,7 @@ func TestRemoteSetup(t *testing.T) {
 	const unit = "units/continuity-gateway.service"
 	const link = "units/multi-user.target.wants/continuity-gateway.service"
 	encode := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
-	for _, scenario := range []string{"install", "ipv6", "private-bind", "clock", "busy", "checksum", "foreign", "account", "daemon-reload", "start", "udp", "private"} {
+	for _, scenario := range []string{"install", "ipv6", "paired", "private-bind", "clock", "busy", "checksum", "binary", "foreign", "account", "daemon-reload", "start", "udp", "private"} {
 		t.Run(scenario, func(t *testing.T) {
 			dir := t.TempDir()
 			path := func(name string) string { return filepath.Join(dir, name) }
@@ -155,6 +190,9 @@ func TestRemoteSetup(t *testing.T) {
 			if err := os.Symlink("socket:[100]", path("proc/42/fd/1")); err != nil {
 				t.Fatal(err)
 			}
+			if err := os.Symlink(path(home+"/continuity"), path("proc/42/exe")); err != nil {
+				t.Fatal(err)
+			}
 			const socketTable = "header\n0: IP:20FB 0000:0000 0A - - - - - 100\n"
 			write("proc/42/net/tcp", socketTable)
 			if scenario != "udp" {
@@ -162,14 +200,24 @@ func TestRemoteSetup(t *testing.T) {
 			}
 			bind, advertised, override, machine := "10.0.0.5", "198.51.100.7", "198.51.100.7", "aarch64"
 			amd, arm := strings.Repeat("0", 64), digest
+			amdBin, armBin := amd, fmt.Sprintf("%x", sha256.Sum256([]byte(payload)))
+			if scenario == "binary" {
+				armBin = amdBin
+			}
 			if scenario == "private-bind" {
 				override = ""
 			}
 			if scenario == "ipv6" {
 				bind, advertised, override, machine = "2001:db8::42", "2001:db8::42", "", "x86_64"
 				amd, arm = arm, amd
+				amdBin, armBin = armBin, amdBin
 			}
 			public := fresh(advertised)
+			if scenario == "paired" {
+				var key string
+				public, key = fixtureGateway(t, advertised)
+				write("private.pem", key)
+			}
 			write("public.pem", public)
 			write("linux.tar.gz", archive.String())
 			if scenario == "checksum" {
@@ -178,10 +226,12 @@ func TestRemoteSetup(t *testing.T) {
 			if scenario == "foreign" {
 				write(unit, "unrelated service")
 			}
+			server := src
+			buildinfo.Version, buildinfo.LinuxAMD64SHA256, buildinfo.LinuxARM64SHA256 = "0.2.2", amd, arm
+			buildinfo.LinuxAMD64BinarySHA256, buildinfo.LinuxARM64BinarySHA256 = amdBin, armBin
+			o := options{port: 8443, address: override, allPorts: scenario == "ipv6", device: "mac-123456789abcdef0"}
 			run := func(cert, failure string) {
 				t.Helper()
-				buildinfo.Version, buildinfo.LinuxAMD64SHA256, buildinfo.LinuxARM64SHA256 = "0.1.0", amd, arm
-				o := options{port: 8443, address: override, allPorts: scenario == "ipv6", device: "mac-123456789abcdef0"}
 				if scenario == "install" {
 					o.target = "root@" + advertised
 					o.address = ""
@@ -204,7 +254,7 @@ func TestRemoteSetup(t *testing.T) {
 				cmd := exec.Command("sh", "-s")
 				cmd.Dir = dir
 				cmd.Env = []string{"SSH_CONNECTION=192.0.2.1 22 " + bind + " 22", "FAIL=" + scenario, "GATEWAY=" + advertised, "MACHINE=" + machine}
-				cmd.Stdin = strings.NewReader(args + src)
+				cmd.Stdin = strings.NewReader(args + server)
 				var stdout, stderr bytes.Buffer
 				cmd.Stdout, cmd.Stderr = &stdout, &stderr
 				err = cmd.Run()
@@ -220,6 +270,144 @@ func TestRemoteSetup(t *testing.T) {
 				if strings.Contains(stderr.String(), "server-only key") {
 					t.Fatal("private key in diagnostics")
 				}
+			}
+			if scenario == "paired" {
+				cfg := filepath.Join(dir, "local")
+				local, pin, err := prepareDevice(cfg, o.device)
+				if err != nil || pin != nil {
+					t.Fatal("unexpected prior pairing", err)
+				}
+				run(string(local), "")
+				if err := SaveGateway(cfg, o.device, advertised, []byte(public)); err != nil {
+					t.Fatal(err)
+				}
+				local, pin, err = prepareDevice(cfg, o.device)
+				if err != nil || pin == nil {
+					t.Fatal("missing local pairing", err)
+				}
+				// Model the v0.2.1 manifest with the tiny fixture executable.
+				const archivePin = "2b5752362efdace94ccb42470fa97d89cd03eafff527dab7c37bf8a4d654d62f"
+				const exePin = "e1adb867c491273b26832c7de13e42191a268e3f56d4795de0d0fa13b510a670"
+				hash := func(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
+				const managed = home + "/state/managed.json"
+				current := read(managed)
+				saved := strings.NewReplacer("0.2.2", "0.2.1", digest, archivePin).Replace(current)
+				write("actions", "")
+				retry := func(failure string) { run(string(local), failure) }
+				// A forged local manifest must fail even when it claims the
+				// current release version and the expected archive checksum.
+				o.pinned = pin
+				retry("")
+				write(home+"/continuity", "other")
+				write(managed, strings.Replace(current, hash(payload), hash("other"), 1))
+				retry("Installed Linux binary checksum mismatch")
+				write(home+"/continuity", payload)
+				o.pinned = nil
+				// Optionally check both published archives against the actual
+				// embedded pins. Neither Linux binary runs on the test host.
+				if releases := os.Getenv("CONTINUITY_TEST_021_ARCHIVES"); releases != "" {
+					o.pinned = pin
+					for arch, cpu := range map[string]string{"amd64": "x86_64", "arm64": "aarch64"} {
+						file := filepath.Join(releases, "continuity-0.2.1-linux-"+arch+".tar.gz")
+						archive, err := os.ReadFile(file)
+						if err != nil {
+							t.Fatal(err)
+						}
+						bin, err := exec.Command("tar", "-xOf", file, "continuity").Output()
+						if err != nil {
+							t.Fatal(err)
+						}
+						machine = cpu
+						write(home+"/continuity", string(bin))
+						write(managed, strings.NewReplacer(archivePin, hash(string(archive)), hash(payload), hash(string(bin))).Replace(saved))
+						retry("")
+					}
+					machine, o.pinned = "aarch64", nil
+					write(home+"/continuity", payload)
+				}
+				server = strings.Replace(server, exePin, hash(payload), 1)
+				write(managed, saved)
+				retry("differ") // Existing device alone cannot authorize an older gateway.
+				o.pinned = pin
+				retry("")
+				if read(managed) != saved || read(home+"/continuity") != payload || read(home+"/state/gateway.key") != read("private.pem") {
+					t.Fatal("changed the paired gateway")
+				}
+				o.address = "192.0.2.22"
+				if _, err := script(o, local); err == nil {
+					t.Fatal("allowed a changed public address")
+				}
+				o.address = ""
+				if _, err := readEndpoint(o, []byte("CONTINUITY_READY 192.0.2.22 8443 "+encode(public))); err == nil {
+					t.Fatal("accepted the pinned certificate at a different address")
+				}
+				if _, err := readEndpoint(o, []byte("CONTINUITY_READY "+advertised+" 8443 "+encode(fresh(advertised)))); err == nil {
+					t.Fatal("accepted a changed receipt certificate")
+				}
+				o.address = override
+				o.port++
+				retry("differ")
+				o.port--
+				service := read(unit)
+				write(unit, service+"# modified\n")
+				retry("service differs")
+				write(unit, service)
+				if err := os.Chmod(path(managed), 0666); err != nil {
+					t.Fatal(err)
+				}
+				retry("unsafe file")
+				if err := os.Chmod(path(managed), 0600); err != nil {
+					t.Fatal(err)
+				}
+				buildinfo.Version = "0.2.3"
+				retry("differ")
+				buildinfo.Version = "0.2.2"
+				run(device, "another device")
+				o.allPorts = true
+				retry("differ")
+				o.allPorts = false
+				machine = "x86_64"
+				retry("differ")
+				machine = "aarch64"
+				write(managed, strings.Replace(saved, archivePin, digest, 1))
+				retry("differ")
+				write(managed, strings.Replace(saved, "0.2.1", "0.2.0", 1))
+				retry("differ")
+				// Rewriting the local manifest to agree with a modified
+				// executable or gateway certificate must not grant trust.
+				write(home+"/continuity", "other")
+				write(managed, strings.Replace(saved, hash(payload), hash("other"), 1))
+				retry("differ")
+				write(home+"/continuity", payload)
+				other := fresh(advertised)
+				write(home+"/state/gateway.pem", other)
+				write(managed, strings.Replace(saved, hash(public), hash(other), 1))
+				retry("identity differs")
+				write(home+"/state/gateway.pem", public)
+				_, otherKey := fixtureGateway(t, advertised)
+				write(home+"/state/gateway.key", otherKey)
+				write(managed, strings.Replace(saved, hash(read("private.pem")), hash(otherKey), 1))
+				retry("key and certificate")
+				write(home+"/state/gateway.key", read("private.pem"))
+				write(managed, saved)
+				if err := os.Rename(path("proc/42/exe"), path("original")); err != nil {
+					t.Fatal(err)
+				}
+				write("proc/42/exe", payload)
+				retry("must already be running")
+				if err := os.Rename(path("original"), path("proc/42/exe")); err != nil {
+					t.Fatal(err)
+				}
+				write("stopped", "")
+				retry("must already be running")
+				if err := os.Rename(path(home), path("missing")); err != nil {
+					t.Fatal(err)
+				}
+				retry("missing")
+				if strings.TrimSpace(strings.ReplaceAll(read("actions"), "show\n", "")) != "" {
+					t.Fatal("expected only status queries on a paired retry", read("actions"))
+				}
+				return
 			}
 			if scenario == "ipv6" {
 				run(device, "")
@@ -255,12 +443,16 @@ func TestRemoteSetup(t *testing.T) {
 				return
 			}
 			want := map[string]string{
-				"clock": "Clock check failed", "private-bind": "--address", "busy": "UDP port 8443", "checksum": "checksum mismatch", "foreign": "conflicts",
+				"binary": "Linux binary checksum mismatch",
+				"clock":  "Clock check failed", "private-bind": "--address", "busy": "UDP port 8443", "checksum": "checksum mismatch", "foreign": "conflicts",
 				"account": "Existing account", "daemon-reload": "daemon-reload failed",
 				"start": "start continuity-gateway.service failed", "udp": "failed to listen",
 				"private": "public certificate",
 			}[scenario]
 			run(device, want)
+			if scenario == "binary" && (strings.Contains(read("actions"), "keygen") || strings.Contains(read("actions"), "start")) {
+				t.Fatal("unverified binary was run")
+			}
 			for _, name := range []string{home, unit, link} {
 				if name == unit && scenario == "foreign" && read(unit) == "unrelated service" {
 					continue

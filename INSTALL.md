@@ -36,8 +36,8 @@ Run `./continuity setup root@YOUR_VPS --all-ports` beside the extracted `continu
 Mac binaries are ad hoc signed and have no Apple notarization.
 
 **What changes** — the Mac asks for administrator approval to install `/Library/PrivilegedHelperTools/continuity-core`.
-The VPS downloads the matching Linux archive, checks its SHA-256 against the value built into the Mac CLI
-and starts `continuity-gateway.service` with a dedicated systemd identity.
+The VPS downloads the matching Linux archive. It checks both the archive and the extracted
+executable against separate SHA-256 hashes built into the Mac CLI. It then starts `continuity-gateway.service` with a dedicated systemd identity.
 The machines exchange public certificates through SSH. Celare saves **My VPS** and tests HTTPS through it.
 Setup does not connect the system tunnel.
 
@@ -69,7 +69,8 @@ rule with its own resolver. The default is `https://1.1.1.1/dns-query`. A direct
 rule can use a local resolver. Its DNS traffic then leaves on your own network.
 The gateway check tests the tunnel separately from these routing decisions.
 
-**Use separate routing** (`--full-tunnel`) skips all global rules, including blocks,
+In Celare 0.4.1 or later, leave **Advanced → Routing → My rules** selected to keep your blocks and direct routes.
+**Full tunnel** (`--full-tunnel`, called **Use separate routing** in 0.4.0) skips all global rules, including blocks,
 for that profile and sends DNS to 1.1.1.1 over HTTPS through the tunnel.
 Leave it off to keep your rules. Existing full-tunnel profiles keep their choice.
 Celare 0.3.x cannot run split rules with Continuity. Upgrade the app and service
@@ -97,7 +98,12 @@ There is no kill switch.
 - **Gateway unavailable.** On the VPS run `systemctl status continuity-gateway` and `journalctl -u continuity-gateway -n 40 --no-pager`. Check firewall rules for both transports.
 
 Retry with the same command, options and SSH destination. A matching install reuses its keys and profile.
-Setup refuses to replace a different gateway, device certificate or existing profile.
+Setup refuses to change a saved routing mode, replace a different gateway or overwrite an existing profile.
+If the saved routing differs, check the profile before choosing its mode again.
+
+A 0.2.2 Mac can recheck a running, paired 0.2.1 gateway using the original SSH destination
+and options. It verifies the released binary, running service, grants and existing certificates.
+The VPS stays on 0.2.1. This check cannot upgrade the server or renew the pairing.
 
 ## Maintenance and removal
 

@@ -59,12 +59,32 @@ func (p *udpPool) attachH2(ctx context.Context, remote, handle string, epoch uin
 	return &udpLink{pool: p, remote: remote, handle: got, epoch: epoch, h2: pipe, h2Path: tr, failed: make(chan struct{}, 1), sender: packetSender{records: &recordWriter{stream: pipe}}}, nil
 }
 
+// A warm QUIC connection can silently disappear on a network change.
+// Only a lack of receive progress can shorten the first CONNECT. An ACK
+// or any newer packet keeps the ordinary deadline for a slow gateway.
+func watchWarmOpen(parent context.Context, wait time.Duration, progressed func() bool) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(parent)
+	timer := time.AfterFunc(wait, func() {
+		if !progressed() {
+			cancel(context.DeadlineExceeded)
+		}
+	})
+	return ctx, func() {
+		timer.Stop()
+		cancel(nil)
+	}
+}
+
 // Only transport failures can try a second carrier. Never race two
 // attachments. Reuse an opening ID for the one permitted initial retry
 // and strictly increase the epoch for every attempt to resume.
 func (p *udpPool) openRecords(ctx context.Context, primary, other, handle string, epoch uint64, opening [2]string, previous *udpLink, stats *udpStats) (*udpLink, error) {
 	p.mu.Lock()
 	useH2 := p.preferH2
+	var warm *udpTransport
+	if previous == nil && !useH2 && p.warm(primary) {
+		warm = p.paths[primary]
+	}
 	p.mu.Unlock()
 	if previous != nil {
 		// Move away from a failed carrier, preserving the socket at the
@@ -97,7 +117,21 @@ func (p *udpPool) openRecords(ctx context.Context, primary, other, handle string
 			var remote string
 			path, remote, err = p.choose(attempt, primary, other)
 			if err == nil {
-				l, err = p.attach(attempt, path, remote, handle, epoch, opening[i])
+				attach := attempt
+				var stopWatch context.CancelFunc
+				if i == 0 && path == warm {
+					rx := path.conn.ConnectionStats().PacketsReceived
+					attach, stopWatch = watchWarmOpen(attempt, udpProbeTimeout(path), func() bool {
+						return path.conn.ConnectionStats().PacketsReceived != rx
+					})
+				}
+				l, err = p.attach(attach, path, remote, handle, epoch, opening[i])
+				if stopWatch != nil {
+					stopWatch()
+					if err != nil && !errors.Is(err, ErrDenied) && context.Cause(attach) == context.DeadlineExceeded {
+						err = context.DeadlineExceeded
+					}
+				}
 				if err != nil && !errors.Is(err, ErrDenied) && ctx.Err() == nil {
 					p.retire(remote, path)
 				}

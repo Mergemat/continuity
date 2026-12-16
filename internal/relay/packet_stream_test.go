@@ -23,6 +23,8 @@ func TestStreamPacketCapability(t *testing.T) {
 		want           int
 	}{
 		{"valid", 3, []string{"1"}, []string{deliveryVersion}, false, false, 204},
+		{"ordered H2", 2, []string{"1"}, []string{deliveryH2}, false, false, 204},
+		{"denied H2", 2, []string{"1"}, []string{deliveryH2}, true, false, 403},
 		{"missing UDP", 3, nil, []string{deliveryVersion}, false, false, 400},
 		{"disabled UDP", 3, []string{"0"}, []string{deliveryVersion}, false, false, 400},
 		{"duplicate UDP", 3, []string{"1", "1"}, []string{deliveryVersion}, false, false, 400},
@@ -57,9 +59,17 @@ func TestStreamPacketCapability(t *testing.T) {
 			if w.Code != tc.want || (w.Header().Get("Continuity-Packet") == "1") != (tc.want == 204) {
 				t.Fatalf("unexpected response %d", w.Code)
 			}
+			h := w.Header()
+			if tc.proto == 2 && tc.want == 204 {
+				if h.Get("Exchange-Start") != "prefix-1" || h.Get("Exchange-Download") != "cursor-1" {
+					t.Fatal("no TCP opening hint on the authenticated stream transport")
+				}
+			} else if h.Get("Exchange-Start") != "" || h.Get("Exchange-Download") != "" {
+				t.Fatal("hint outside an ordered HTTP/2 grant")
+			}
 			echo := w.Header().Values(deliveryHeader)
 			if tc.want == 204 && len(tc.delivery) > 0 {
-				if len(echo) != 1 || echo[0] != deliveryVersion {
+				if len(echo) != 1 || echo[0] != tc.delivery[0] {
 					t.Fatal("missing delivery confirmation")
 				}
 			} else if len(echo) > 0 {

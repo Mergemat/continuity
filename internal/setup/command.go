@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -44,6 +45,7 @@ type options struct {
 	target, address, name, device       string
 	port, sshPort                       int
 	yes, dry, allPorts, fullTunnel, app bool
+	pinned                              *x509.Certificate // local only, never a command-line flag
 }
 
 var (
@@ -180,7 +182,7 @@ const fullTunnelNotice = "Full tunnel for this profile only. Global rules, inclu
 // An affirmative plan answer or --yes alone never authorizes skipping
 // global rules. Keep this decision ahead of sudo, key generation and SSH.
 func chooseRouting(ctx context.Context, c celareCLI, o *options, in *bufio.Reader, out io.Writer) error {
-	state, err := c.check(ctx, *o)
+	_, err := c.check(ctx, *o)
 	if errors.Is(err, errNeedsFullTunnel) && !o.yes {
 		fmt.Fprintln(out, "\nYour shared Celare settings include routing or DNS options that Continuity cannot use.")
 		fmt.Fprintln(out, fullTunnelNotice)
@@ -190,14 +192,7 @@ func chooseRouting(ctx context.Context, c celareCLI, o *options, in *bufio.Reade
 		o.fullTunnel = true
 		return nil
 	}
-	if err != nil {
-		return err
-	}
-	if state.fullTunnel && !o.fullTunnel {
-		fmt.Fprintln(out, fullTunnelNotice)
-		o.fullTunnel = true
-	}
-	return nil
+	return err
 }
 
 // Run performs explicit first-time setup. It never connects the system tunnel.
@@ -303,10 +298,11 @@ func setup(ctx context.Context, o options, stdin io.Reader, out io.Writer, progr
 	if err = ensureCore(ctx, core, o.app); err != nil {
 		return err
 	}
-	deviceCert, err := PrepareDevice(dir, o.device)
+	deviceCert, pinned, err := prepareDevice(dir, o.device)
 	if err != nil {
 		return fmt.Errorf("device identity: %w", err)
 	}
+	o.pinned = pinned
 	progress(2, "Installing or checking the gateway over SSH")
 	gateway, err := provision(ctx, o, deviceCert, out)
 	if err != nil {
@@ -320,7 +316,10 @@ func setup(ctx context.Context, o options, stdin io.Reader, out io.Writer, progr
 		return err
 	}
 	progress(4, "Testing the profile without switching your VPN")
-	if err = ProbeProfile(ctx, binary, dir, o.name); err != nil {
+	if err = c.probe(ctx, o.name, &o.fullTunnel); err != nil {
+		if errors.Is(err, errRoutingMismatch) {
+			return err
+		}
 		return fmt.Errorf("%w: %w\nThe profile is saved. Check TCP and UDP port %d on your VPS and provider firewall, then run celare nodes test %q", errSetupProbe, err, o.port, o.name)
 	}
 	fmt.Fprintln(out, "\nThe HTTPS check passed. Certificates are valid for up to 90 days.")

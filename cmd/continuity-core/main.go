@@ -80,7 +80,8 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	cfg.Limit, err = flowLimit(cfg.Limit, control != nil)
+	cfg.Managed = control != nil
+	cfg.Limit, err = flowLimit(cfg.Limit, cfg.Managed)
 	if err != nil {
 		return err
 	}

@@ -80,11 +80,19 @@ for arch in amd64 arm64; do
 done
 package "$2" linux-amd64 continuity continuity-check
 package "$3" linux-arm64 continuity continuity-check
-# Verify the Linux payload on the VPS against the digests carried by the Mac CLI.
-amd64=$(shasum -a 256 "$2" | cut -d' ' -f1)
-arm64=$(shasum -a 256 "$3" | cut -d' ' -f1)
+# Pin both the archive and the exact executable staged inside it. A retry
+# can verify the installed executable even after the archive is gone.
+digest() {
+    sum=$(shasum -a 256 "$1") || fail "cannot checksum $1"
+    printf '%s' "${sum%% *}"
+}
+amd64=$(digest "$2")
+arm64=$(digest "$3")
+amd64_bin=$(digest linux-amd64/continuity)
+arm64_bin=$(digest linux-arm64/continuity)
+flags="$flags -X $info.LinuxAMD64SHA256=$amd64 -X $info.LinuxARM64SHA256=$arm64"
 (cd "$root" && "${MAKE:-make}" DIST="$work" macos \
-    GO_LDFLAGS="$flags -X $info.LinuxAMD64SHA256=$amd64 -X $info.LinuxARM64SHA256=$arm64")
+    GO_LDFLAGS="$flags -X $info.LinuxAMD64BinarySHA256=$amd64_bin -X $info.LinuxARM64BinarySHA256=$arm64_bin")
 package "$1" macos-universal continuity continuity-check continuity-core
 shasum -a 256 "$@" > checksums.txt
 chmod 644 "$@" checksums.txt

@@ -41,7 +41,7 @@ func TestAppEventsAreLocal(t *testing.T) {
 		{errSSH, "ssh_failed"}, {errNeedsFullTunnel, "routing_required"}, {errSetupProbe, "probe_failed"},
 		{errAdmin, "admin_required"}, {errProfileTaken, "profile_taken"}, {errServiceOutdated, "service_outdated"},
 		{errUpdateCelare, "service_outdated"}, {errCelareConfig, "config_invalid"}, {errConfigFile, "config_invalid"},
-		{errGateway, "gateway_failed"}, {errors.New("[ready]"), "setup_failed"}, {nil, ""},
+		{errRoutingMismatch, "routing_mismatch"}, {errGateway, "gateway_failed"}, {errors.New("[ready]"), "setup_failed"}, {nil, ""},
 	} {
 		var out bytes.Buffer
 		err := appRun(&out, func(step func(int, string)) error {

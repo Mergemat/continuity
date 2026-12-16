@@ -185,6 +185,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		w.Header().Set("Continuity-Packet", "1")
+		if stream && r.ProtoMajor == 2 {
+			exchange.AdvertiseStart(w.Header())
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}

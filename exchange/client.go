@@ -45,7 +45,10 @@ type Client struct {
 	replayTimeouts atomic.Uint64
 	// HedgeFrames allows a reserve GET before a partial frame
 	// timeout. Only a win and new local progress rearm it. Set before Connect.
-	HedgeFrames            bool
+	HedgeFrames bool
+	// PreferH2 gives the stream transport a short tie-break window on
+	// managed pairs ordered [HTTP/3, HTTP/2]. It never delays a dial.
+	PreferH2               bool
 	frameHedges, hedgeWins atomic.Uint64
 	hedgeWait, hedgeRead   atomic.Int64
 	// TraceDownload enables duration and heartbeat counters for cursor downloads.
@@ -65,6 +68,9 @@ type Client struct {
 	once     atomic.Bool
 	first    *firstStream
 	started  atomic.Bool
+
+	prefixWatch atomic.Pointer[watchdog]
+	prefixReady [4]atomic.Bool
 }
 
 func NewClient(paths [2]Path, timeout time.Duration) *Client {
@@ -173,15 +179,22 @@ func (c *Client) request(parent context.Context, i int, method, key string, b []
 	}
 	status := res.StatusCode
 	if method == "HEAD" && status == 200 {
-		if c.target != "" && res.Header.Get("Exchange-Connected") != "1" {
+		if c.target != "" && !exact(res.Header, "Exchange-Connected", "1") {
 			return nil, status, errRejected
 		}
 		c.canAbort[i].Store(res.Header.Get("Exchange-Abort") == "1")
-		c.negotiated[i].Store(res.Header.Get(flowHeader) == flowVersion)
-		if c.negotiated[i].Load() && res.Header.Get(startHeader) == startVersion {
+		c.negotiated[i].Store(exact(res.Header, flowHeader, flowVersion))
+		supportsStart := supportsPrefix(res.Header)
+		if supportsStart {
 			c.rememberStart(i)
 		}
 		c.ready[i].Store(true)
+		if c.target != "" && supportsStart {
+			c.prefixReady[i].Store(true)
+			if w := c.prefixWatch.Load(); w != nil {
+				w.armPrefix()
+			}
+		}
 		return nil, status, nil
 	}
 	if method == "GET" && status == 200 {
@@ -213,17 +226,43 @@ func (c *Client) open(ctx context.Context, prefix []byte) error {
 	done := make(chan trial, len(c.paths))
 	primary, early := c.StartPath()
 	early = early && len(prefix) > 0
+	// Keep the first authenticated response available if its peer is
+	// delayed or fails. Each IP gets an independent, bounded race.
+	var h2 [2]chan struct{}
+	if !early && c.PreferH2 && !c.BlocksOnly && c.SlowDownloadKbps == 0 {
+		for i := 0; i < len(c.paths); i += 2 {
+			if c.waitForH2(i) {
+				h2[i/2] = make(chan struct{})
+			}
+		}
+	}
 	for i := range c.paths {
 		if early && i == primary {
 			continue
 		}
 		go func() {
+			ready := h2[i/2]
+			if ready != nil && i%2 == 1 {
+				defer close(ready) // publish the result before releasing its peer
+			}
 			c.headStart(ctx, i)
 			if err := ctx.Err(); err != nil {
 				done <- trial{i, err}
 				return
 			}
+			start := time.Now()
 			_, _, err := c.request(ctx, i, "HEAD", "", nil, false)
+			if ready != nil && i%2 == 0 && err == nil {
+				// QUIC can win the first handshake even when the stream
+				// connection is already warm or delivers data faster.
+				wait := min(time.Since(start)*2/3, 350*time.Millisecond, c.timeout/8)
+				select {
+				case <-ready:
+				case <-time.After(wait):
+				case <-ctx.Done():
+					err = ctx.Err()
+				}
+			}
 			done <- trial{i, err}
 		}()
 	}
@@ -243,6 +282,9 @@ func (c *Client) open(ctx context.Context, prefix []byte) error {
 	for range c.paths {
 		r := <-done
 		if r.err == nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			c.active.Store(int32(r.i))
 			c.streaming.Store(!c.BlocksOnly && c.negotiated[r.i].Load())
 			return nil

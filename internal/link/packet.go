@@ -104,32 +104,41 @@ func (p *Pool) RetirePacketH2(remote string, failed *http.Transport) {
 
 // CheckPacket asks the pinned gateway to confirm device permissions.
 func (p *Pool) CheckPacket(parent context.Context, udp, extended bool, datagrams http.RoundTripper) (ports.Grant, error) {
-	g, _, err := p.checkPacket(parent, udp, extended, "", datagrams)
+	g, _, err := p.checkPacket(parent, udp, extended, "", datagrams, false)
 	return g, err
 }
 
 // CheckStreamPacket requires a matching version on its negotiated
 // transport. A plain UDP grant cannot silently select ordered records.
 func (p *Pool) CheckStreamPacket(parent context.Context, extended bool, datagrams http.RoundTripper) (ports.Grant, PacketPath, error) {
-	return p.checkPacket(parent, true, extended, UDPDeliveryStream, datagrams)
+	return p.checkPacket(parent, true, extended, UDPDeliveryStream, datagrams, false)
+}
+
+// CheckManagedPacket starts both capability checks immediately. The
+// stream transport shares the managed TCP pool and can serve the first
+// client connection as soon as it authenticates.
+func (p *Pool) CheckManagedPacket(parent context.Context, extended bool, datagrams http.RoundTripper) (ports.Grant, PacketPath, error) {
+	return p.checkPacket(parent, true, extended, UDPDeliveryStream, datagrams, true)
 }
 
 // CheckRetryPacket accepts only an authenticated HTTP/3 grant with
 // an exact match for selective datagram recovery.
 func (p *Pool) CheckRetryPacket(parent context.Context, extended bool, datagrams http.RoundTripper) (ports.Grant, PacketPath, error) {
-	return p.checkPacket(parent, true, extended, UDPRepairRetry, datagrams)
+	return p.checkPacket(parent, true, extended, UDPRepairRetry, datagrams, false)
 }
 
-func (p *Pool) checkPacket(parent context.Context, udp, extended bool, mode string, datagrams http.RoundTripper) (ports.Grant, PacketPath, error) {
+func (p *Pool) checkPacket(parent context.Context, udp, extended bool, mode string, datagrams http.RoundTripper, managed bool) (ports.Grant, PacketPath, error) {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	type result struct {
-		grant *ports.Grant
-		path  PacketPath
+		grant    *ports.Grant
+		path     PacketPath
+		response *http.Response
+		index    int
 	}
 	count := 2 * len(p.paths)
 	answers := make(chan result, count)
-	for _, pair := range p.paths {
+	for address, pair := range p.paths {
 		for i, path := range pair {
 			transport := path.Transport
 			if udp && i == 0 && datagrams != nil {
@@ -138,8 +147,19 @@ func (p *Pool) checkPacket(parent context.Context, udp, extended bool, mode stri
 				transport = p.H2Transport(path.Address)
 			}
 			go func() {
+				if !managed && mode == UDPDeliveryStream && i == 1 {
+					// Standalone checks and UDP recovery initially prefer
+					// independent QUIC streams.
+					select {
+					case <-ctx.Done():
+						answers <- result{}
+						return
+					case <-time.After(150 * time.Millisecond):
+					}
+				}
 				route := PacketPath{path.Address, i == 1}
-				answers <- result{checkRoute(ctx, transport, route, udp, extended, mode), route}
+				grant, response := checkRoute(ctx, transport, route, udp, extended, mode)
+				answers <- result{grant, route, response, 2*address + i}
 			}()
 		}
 	}
@@ -147,6 +167,9 @@ func (p *Pool) checkPacket(parent context.Context, udp, extended bool, mode stri
 		select {
 		case result := <-answers:
 			if result.grant != nil {
+				if managed && result.path.H2 {
+					p.history.RememberStreamStart(result.index, result.response)
+				}
 				return *result.grant, result.path, nil
 			}
 		case <-ctx.Done():
@@ -156,13 +179,13 @@ func (p *Pool) checkPacket(parent context.Context, udp, extended bool, mode stri
 	return ports.Grant{}, PacketPath{}, errors.New("no authenticated gateway granted requested packet access")
 }
 
-func checkRoute(ctx context.Context, transport http.RoundTripper, path PacketPath, udp, extended bool, mode string) *ports.Grant {
+func checkRoute(ctx context.Context, transport http.RoundTripper, path PacketPath, udp, extended bool, mode string) (*ports.Grant, *http.Response) {
 	if transport == nil {
-		return nil
+		return nil, nil
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, "https://"+path.Address+"/packet", nil)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	if udp {
 		req.Header.Set("Continuity-UDP", "1")
@@ -172,36 +195,29 @@ func checkRoute(ctx context.Context, transport http.RoundTripper, path PacketPat
 	}
 	if mode == UDPRepairRetry {
 		if path.H2 {
-			return nil
+			return nil, nil
 		}
 		req.Header.Set(UDPRepairHeader, UDPRepairRetry)
 	}
 	if mode == UDPDeliveryStream {
 		version := UDPDeliveryStream
 		if path.H2 {
-			// Give independently delivered QUIC streams a head start.
-			// Only capability checks race. They allocate no flow slots.
-			select {
-			case <-ctx.Done():
-				return nil
-			case <-time.After(150 * time.Millisecond):
-			}
 			version = UDPDeliveryH2
 		}
 		req.Header.Set(UDPDeliveryHeader, version)
 	}
 	resp, err := transport.RoundTrip(req)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	resp.Body.Close()
 	if mode == UDPRepairRetry {
-		return parseRetryGrant(resp, extended)
+		return parseRetryGrant(resp, extended), nil
 	}
 	if mode == UDPDeliveryStream {
-		return parseStreamGrant(resp, extended, path.H2)
+		return parseStreamGrant(resp, extended, path.H2), resp
 	}
-	return parseGrant(resp, udp, extended)
+	return parseGrant(resp, udp, extended), nil
 }
 
 func parseGrant(r *http.Response, udp, extended bool) *ports.Grant {

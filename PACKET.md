@@ -70,8 +70,19 @@ Standalone configurations still default to 12. An explicit `limit` of 1 to
 for TCP, UDP and proxied DNS. Unsupported destinations have no direct forwarding path.
 The host can still send traffic outside the device if routing is incomplete.
 
-`queue_start` opts into the combined initial upload on a verified warm
-path for TCP/443 and defaults to off. Leaving `slow_download_kbps` at
+For managed TCP/443, the core can [combine the first write](EXCHANGE.md#combined-opening)
+with a verified opening. It waits up to 2 ms for local bytes. A partial TLS
+ClientHello can use another 3 ms. With no data, it opens the stream normally.
+Standalone profiles opt in with `queue_start` and allow up to 40 ms.
+
+In automatic mode, both transports start together. A managed TCP flow can
+give HTTP/2 up to 350 ms to finish an opening after a successful HTTP/3
+response. It skips this wait on a known HTTP/3-only path. Recent small
+HTTP/3 responses, stalls and measured bulk rates affect later choices.
+This can help repeat connections and cost time on the first request when
+only HTTP/3 works. A cold backup path can also take longer to activate.
+
+Leaving `slow_download_kbps` at
 zero selects [automatic rate comparison](GATEWAY.md#slow-transfers)
 on pooled streams. A positive value sets a manual threshold.
 With `stats` enabled, completed sessions emit JSON on standard error.

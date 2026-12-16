@@ -62,6 +62,9 @@ for cpu in arm64 x86_64; do
         pin=$(awk -v f="$archive" '$2 == f {print $1}' "$work/expected")
         test "${#pin}" -eq 64
         grep -aFq "$pin" "$work/cli-$cpu"
+        binary=$(shasum -a 256 "$work/linux-$linux/continuity" | awk '{print $1}')
+        test "${#binary}" -eq 64
+        grep -aFq "$binary" "$work/cli-$cpu"
     done
 done
 CONTINUITY_CORE_BINARY="$work/macos-universal/continuity-core" \

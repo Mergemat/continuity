@@ -68,10 +68,20 @@ cd "$work"
 archive=continuity-0.0.0-ci-linux-$arch.tar.gz
 tar -czf "$archive" continuity continuity-check
 digest=$(sha256sum "$archive" | cut -d ' ' -f1)
+executable=$(sha256sum continuity | cut -d ' ' -f1)
 printf -v zero '%064d' 0
 sha_amd64=$zero
 sha_arm64=$zero
-if [[ $arch == amd64 ]]; then sha_amd64=$digest; else sha_arm64=$digest; fi
+bin_amd64=$zero
+bin_arm64=$zero
+gateway_pin=
+if [[ $arch == amd64 ]]; then
+    sha_amd64=$digest
+    bin_amd64=$executable
+else
+    sha_arm64=$digest
+    bin_arm64=$executable
+fi
 
 # The hosted image allows runner writes under /opt. Keep the ownership
 # checks intact and isolate this install under a private root-owned parent.
@@ -107,6 +117,7 @@ provision() {
     cert=$(base64 -w 0 "$1")
     {
         printf "version='0.0.0-ci'\nsha_amd64='%s'\nsha_arm64='%s'\n" "$sha_amd64" "$sha_arm64"
+        printf "bin_amd64='%s'\nbin_arm64='%s'\ngateway_pin='%s'\n" "$bin_amd64" "$bin_arm64" "$gateway_pin"
         printf "port='%s'\naddress=''\ndevice_cert='%s'\ndevice='mac-1234567890abcdef'\n" "$port" "$cert"
         printf "all_ports='%s'\n" "$all_ports"
         printf "client_time='%s'\n" "$(date +%s)"
@@ -160,6 +171,7 @@ sudo -n cmp -s "$home/state/gateway.pem" gateway.pem
 
 # Reprovisioning must succeed without a download, key rotation or restart.
 rm -- "$archive"
+gateway_pin=$({ printf '%s\n' "$ip"; cat gateway.pem; } | sha256sum | cut -d ' ' -f1)
 provision device.pem > second.receipt
 cmp -s first.receipt second.receipt
 if provision other.pem > rejected.receipt 2> rejected.log; then

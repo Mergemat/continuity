@@ -33,6 +33,8 @@ func appRun(out io.Writer, run func(func(int, string)) error) error {
 		code = "ssh_failed"
 	case errors.Is(err, errNeedsFullTunnel):
 		code = "routing_required"
+	case errors.Is(err, errRoutingMismatch):
+		code = "routing_mismatch"
 	case errors.Is(err, errSetupProbe):
 		code = "probe_failed"
 	case errors.Is(err, errAdmin):

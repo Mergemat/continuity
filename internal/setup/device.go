@@ -22,16 +22,23 @@ var localDeviceName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$`)
 // PrepareDevice returns only the canonical public certificate. A failed
 // provisioning attempt can be retried with the same local identity.
 func PrepareDevice(configDir, device string) ([]byte, error) {
+	public, _, err := prepareDevice(configDir, device)
+	return public, err
+}
+
+// Read both public identities under the same lock. Only a previously
+// verified pin can authorize a retry against a compatible older gateway.
+func prepareDevice(configDir, device string) ([]byte, *x509.Certificate, error) {
 	dir, err := openDeviceDir(configDir, device, true)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer unix.Close(dir)
-	local, _, err := devicePins(dir, true)
+	local, pinned, err := devicePins(dir, true)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return publicPEM(local), nil
+	return publicPEM(local), pinned, nil
 }
 
 // SaveGateway pins the verified gateway for this device. Reconfiguration

@@ -81,6 +81,7 @@ type PathHistory struct {
 	until      [4]time.Time
 	startUntil [4]time.Time
 	last       int
+	quickUntil time.Time
 	bulk       [4]bulkSample
 	uploads    uploadBudget
 }
@@ -95,6 +96,20 @@ func (c *Client) noteSlow(i int) {
 	h.mu.Unlock()
 }
 
+// Once QUIC has confirmed a recent opening on its own, subsequent
+// attempts need not wait for a silent or incompatible stream peer.
+func (c *Client) waitForH2(i int) bool {
+	h := c.History
+	if h == nil || !c.usable(i+1) {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := time.Now()
+	return !now.Before(h.until[i+1]) && !c.slower(i+1, now) &&
+		(!now.Before(h.startUntil[i]) || now.Before(h.startUntil[i+1]))
+}
+
 func (c *Client) headStart(ctx context.Context, i int) {
 	h := c.History
 	if h == nil || c.BlocksOnly || ctx.Err() != nil {
@@ -103,7 +118,7 @@ func (c *Client) headStart(ctx context.Context, i int) {
 	h.mu.Lock()
 	now := time.Now()
 	delay := c.SlowDownloadKbps > 0 && now.Before(h.until[i]) && !now.Before(h.until[i^1])
-	if c.SlowDownloadKbps == 0 && c.usable(i^1) && h.slower(i, now) {
+	if c.SlowDownloadKbps == 0 && c.usable(i^1) && c.slower(i, now) {
 		delay = true
 		h.bulk[i].tryPeer = false
 		c.timings.bulkHeadStarts.Add(1)
@@ -137,6 +152,20 @@ func (c *Client) rememberSuccess() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.last = c.Active()
+	if c.PreferH2 && c.SlowDownloadKbps == 0 {
+		now := time.Now()
+		// If we just proved a small response can beat the HTTP/2
+		// tie-break, avoid forcing its next opening onto a slower path.
+		h.quickUntil = time.Time{}
+		if h.last%2 == 0 && c.received.Load() < paceWindow {
+			h.quickUntil = now.Add(15 * time.Second)
+		}
+		// A Wi-Fi handoff can leave both peers penalized. A complete
+		// transfer and its final acknowledgement prove one works again.
+		if now.Before(h.until[h.last]) && now.Before(h.until[h.last^1]) {
+			h.until[h.last] = time.Time{}
+		}
+	}
 	for i, sample := range c.samples {
 		if sample.at.IsZero() || !sample.at.After(h.bulk[i].at) {
 			continue
@@ -148,14 +177,18 @@ func (c *Client) rememberSuccess() {
 
 // Called under h.mu. Give an authenticated but unmeasured peer one
 // chance. A measured peer must have a substantial recent advantage.
-func (h *PathHistory) slower(i int, now time.Time) bool {
+func (c *Client) slower(i int, now time.Time) bool {
+	h := c.History
 	a, b := h.bulk[i], h.bulk[i^1]
 	const fresh = 30 * time.Second
 	if !a.slow || now.Sub(a.at) >= fresh || now.Before(h.until[i^1]) {
 		return false
 	}
 	if now.Sub(b.at) >= fresh {
-		return a.tryPeer
+		// Don't move a new managed flow to an unmeasured QUIC path
+		// after just one slow stream. Verified progress or a stall
+		// still overrides this tie break.
+		return a.tryPeer && (!c.PreferH2 || i%2 == 0)
 	}
 	return b.kbps >= 1.5*a.kbps
 }

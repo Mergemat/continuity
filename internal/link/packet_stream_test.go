@@ -2,6 +2,7 @@ package link
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"io"
 	"net/http"
 	"sync"
@@ -133,5 +134,65 @@ func TestRecordCarrierRotation(t *testing.T) {
 	p.RetirePacketH2(remote, stale)
 	if p.H2Transport(remote) != nil {
 		t.Fatal("reopened a closed pool")
+	}
+}
+
+func TestManagedOpeningRequiresAuthenticatedH2Grant(t *testing.T) {
+	for _, mode := range []string{"valid", "wrong protocol", "old gateway", "repeated", "conflicting", "wrong flow", "missing TLS", "legacy TLS", "unverified", "denied", "invalid grant", "standalone"} {
+		t.Run(mode, func(t *testing.T) {
+			blocked := packetTransport(func(*http.Request) (*http.Response, error) { return nil, io.ErrClosedPipe })
+			tr := packetTransport(func(r *http.Request) (*http.Response, error) {
+				h := http.Header{}
+				exchange.AdvertiseStart(h)
+				h.Set(UDPDeliveryHeader, UDPDeliveryH2)
+				h.Set("Continuity-Packet", "1")
+				state := &tls.ConnectionState{Version: tls.VersionTLS13, VerifiedChains: [][]*x509.Certificate{{{}}}}
+				res := &http.Response{ProtoMajor: 2, TLS: state, Header: h, StatusCode: 204, Body: http.NoBody}
+				switch mode {
+				case "wrong protocol":
+					res.ProtoMajor = 3
+				case "old gateway":
+					h.Del("Exchange-Start")
+				case "repeated":
+					h.Add("Exchange-Start", "prefix-1")
+				case "conflicting":
+					h.Add("Exchange-Download", "other")
+				case "wrong flow":
+					h.Set("Exchange-Download", "none")
+				case "missing TLS":
+					res.TLS = nil
+				case "legacy TLS":
+					state.Version = tls.VersionTLS12
+				case "unverified":
+					state.VerifiedChains = nil
+				case "denied":
+					res.StatusCode = 403
+				case "invalid grant":
+					h.Del("Continuity-Packet")
+				}
+				return res, nil
+			})
+			p := &Pool{paths: [][2]exchange.Path{
+				{{Address: "[::1]:443", Transport: blocked}, {Address: "[::1]:443", Transport: blocked}},
+				{{Address: "127.0.0.1:443", Transport: blocked}, {Address: "127.0.0.1:443", Transport: tr}},
+			}}
+			check := p.CheckManagedPacket
+			if mode == "standalone" {
+				check = p.CheckStreamPacket
+			}
+			_, route, err := check(t.Context(), false, blocked)
+			if mode == "valid" && (err != nil || !route.H2 || route.Address != "127.0.0.1:443") {
+				t.Fatal("wrong authenticated route", err)
+			}
+			c := p.Client(12 * time.Second)
+			if i, ok := c.StartPath(); ok != (mode == "valid") || ok && i != 3 {
+				t.Fatalf("unexpected hint %d %v", i, ok)
+			}
+			for _, v := range c.OpenedPaths() {
+				if v {
+					t.Fatal("preflight authorized a destination")
+				}
+			}
+		})
 	}
 }

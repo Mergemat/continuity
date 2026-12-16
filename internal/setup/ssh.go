@@ -3,6 +3,7 @@ package setup
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/x509"
 	_ "embed"
 	"encoding/base64"
@@ -29,7 +30,9 @@ var (
 )
 
 func checkRelease() error {
-	if !releaseVersion.MatchString(buildinfo.Version) || !digest.MatchString(buildinfo.LinuxAMD64SHA256) || !digest.MatchString(buildinfo.LinuxARM64SHA256) {
+	if !releaseVersion.MatchString(buildinfo.Version) ||
+		!digest.MatchString(buildinfo.LinuxAMD64SHA256) || !digest.MatchString(buildinfo.LinuxARM64SHA256) ||
+		!digest.MatchString(buildinfo.LinuxAMD64BinarySHA256) || !digest.MatchString(buildinfo.LinuxARM64BinarySHA256) {
 		return errors.New("this build has no pinned Linux downloads. Use the macOS release from https://github.com/Mergemat/continuity/releases")
 	}
 	return nil
@@ -56,9 +59,22 @@ func script(o options, cert []byte) (string, error) {
 	if _, err := x509.ParseCertificate(block.Bytes); err != nil {
 		return "", errors.New("invalid device certificate")
 	}
+	// Managed gateways are issued for one IP. Bind both the address and
+	// public identity even when an SSH alias supplies no explicit address.
+	var pin string
+	if o.pinned != nil && buildinfo.Version == "0.2.2" {
+		if len(o.pinned.IPAddresses) != 1 || o.address != "" && o.pinned.VerifyHostname(o.address) != nil {
+			return "", errors.New("gateway address differs from the existing pairing")
+		}
+		ip := o.pinned.IPAddresses[0].String()
+		pin = fmt.Sprintf("%x", sha256.Sum256(append([]byte(ip+"\n"), publicPEM(o.pinned)...)))
+	}
 	data := base64.StdEncoding.EncodeToString(cert)
-	return fmt.Sprintf("version='%s'\nsha_amd64='%s'\nsha_arm64='%s'\nport='%d'\naddress='%s'\ndevice_cert='%s'\ndevice='%s'\nall_ports='%t'\nclient_time='%d'\n",
-		buildinfo.Version, buildinfo.LinuxAMD64SHA256, buildinfo.LinuxARM64SHA256, o.port, o.address, data, o.device, o.allPorts, time.Now().Unix()) + installer, nil
+	return fmt.Sprintf("version='%s'\nsha_amd64='%s'\nsha_arm64='%s'\nbin_amd64='%s'\nbin_arm64='%s'\n"+
+		"port='%d'\naddress='%s'\ndevice_cert='%s'\ndevice='%s'\nall_ports='%t'\nclient_time='%d'\ngateway_pin='%s'\n",
+		buildinfo.Version, buildinfo.LinuxAMD64SHA256, buildinfo.LinuxARM64SHA256,
+		buildinfo.LinuxAMD64BinarySHA256, buildinfo.LinuxARM64BinarySHA256,
+		o.port, o.address, data, o.device, o.allPorts, time.Now().Unix(), pin) + installer, nil
 }
 
 type endpoint struct {
@@ -82,6 +98,9 @@ func readEndpoint(o options, b []byte) (endpoint, error) {
 	cert, err := base64.StdEncoding.Strict().DecodeString(fields[3])
 	if err != nil || len(cert) == 0 || len(cert) > 12000 {
 		return endpoint{}, invalid
+	}
+	if o.pinned != nil && (!bytes.Equal(publicPEM(o.pinned), cert) || o.pinned.VerifyHostname(ip.String()) != nil) {
+		return endpoint{}, errors.New("gateway receipt does not match the existing pairing")
 	}
 	return endpoint{ip.String(), cert}, nil
 }

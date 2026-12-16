@@ -21,6 +21,7 @@ import (
 // listener, user-supplied executable or direct-dial fallback.
 type NativeConfig struct {
 	ClientConfig
+	Managed      bool   `json:"-"`
 	UDPStream    bool   `json:"udp_stream,omitempty"`
 	UDPRetry     bool   `json:"udp_retry,omitempty"`
 	UDPRepair    bool   `json:"udp_repair,omitempty"`
@@ -30,6 +31,7 @@ type NativeConfig struct {
 }
 
 type Native struct {
+	managed  bool
 	udp      *udpPool
 	extended bool
 	grant    atomic.Pointer[ports.Grant]
@@ -66,7 +68,7 @@ func NewNative(ctx context.Context, config NativeConfig) (*Native, error) {
 	if err != nil {
 		return nil, err
 	}
-	n := &Native{extended: config.Extended, linkDNS: config.DNSLinkLocal, config: c, tls: cfg, pool: pool}
+	n := &Native{managed: config.Managed, extended: config.Extended, linkDNS: config.DNSLinkLocal, config: c, tls: cfg, pool: pool}
 	if err := n.setupDNS(ctx, config.DNSHTTPSIP); err != nil {
 		pool.Close()
 		return nil, err
@@ -118,12 +120,19 @@ func (n *Native) TCP(ctx context.Context, conn net.Conn, dst netip.AddrPort) {
 	c.TraceDownload = n.config.Stats
 	c.Stall = 4 * time.Second
 	c.HedgeFrames = true
+	c.PreferH2 = n.managed
 	c.SlowDownloadKbps = n.config.SlowDownloadKbps
 	start := time.Now()
 	var data []byte
 	var err error
-	if _, warm := c.StartPath(); warm && n.config.QueueStart && dst.Port() == 443 {
-		data, err = prefix(conn)
+	// Managed sockets already acknowledged the local flow. Only use a
+	// start negotiated on this device, and never wait for a full write.
+	if _, warm := c.StartPath(); warm && (n.config.QueueStart || n.managed) && dst.Port() == 443 {
+		if n.config.QueueStart {
+			data, err = prefix(conn)
+		} else {
+			data, err = readPrefix(conn, 2*time.Millisecond)
+		}
 		if err != nil {
 			return
 		}
@@ -234,6 +243,8 @@ func (n *Native) Check(ctx context.Context) error {
 	retry := n.udp != nil && n.udp.retry
 	if retry {
 		g, path, err = n.pool.CheckRetryPacket(ctx, n.extended, n.udp)
+	} else if ordered && n.managed {
+		g, path, err = n.pool.CheckManagedPacket(ctx, n.extended, n.udp)
 	} else if ordered {
 		g, path, err = n.pool.CheckStreamPacket(ctx, n.extended, n.udp)
 	} else {
