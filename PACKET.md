@@ -328,7 +328,18 @@ which interface owns traffic. An unknown command stops the child.
 
 The core publishes the verified transports together and retires the
 previous sockets. New flows use the new path. Established streams can
-resume with the same session ID and committed offset. Ordered UDP can
+resume with the same session ID and committed offset.
+
+If the new route returns headers and breaks before a complete frame, the
+Mac retries it once. If that retry also breaks at the same nonzero offset,
+the Mac can request one frame on the other negotiated transport at the
+same address and port. It uses the time remaining in the retry deadline
+and at most six seconds of the existing wait for a new network. A complete
+data frame or clean half-close from the current authenticated route is
+required. Denials stop the transfer. A silent retry can exhaust the whole
+deadline before the alternate gets a chance.
+
+Ordered UDP can
 reattach to its existing gateway socket. Individual packets can be lost.
 A connection still opening, an expired gateway session or an app bound
 directly to the old interface can fail. There is no kill switch.

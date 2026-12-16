@@ -400,7 +400,8 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 		// Until the first complete frame, the newly authenticated route
 		// is stronger evidence than an address from the previous network.
 		// Allow one retry on it, under the ordinary per-cursor budget.
-		if fresh && c.received.Load() == before && err != errSlow && err != errRotate && c.usable(path) {
+		if fresh && tried == 0 && c.received.Load() == before && err != errSlow && err != errRotate && c.usable(path) {
+			moved = race.stop == nil && (race.timedOut || uplinkLoss(err))
 			tried = repeated
 			c.retries.Add(1)
 			c.redials.Add(1)
@@ -505,6 +506,24 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 					continue
 				}
 				failures = errors.Join(failures, err)
+			} else if fresh && tried == repeated && before > 0 && before == c.received.Load() && uplinkLoss(err) {
+				// Spend the existing wait for a network change on one
+				// authenticated peer, without extending the retry deadline.
+				if limit := time.Now().Add(uplinkGrace); limit.Before(retryBy) {
+					retryBy = limit
+				}
+				win, cause := c.proveUplinkPeer(ctx, path, retryBy)
+				if win != nil {
+					c.adoptFamily(win.path)
+					path, first = win.path, win
+					continue
+				}
+				if errors.Is(cause, errRejected) {
+					return cause
+				}
+				if ctx.Err() != nil {
+					return context.Cause(ctx)
+				}
 			}
 			if u, j := c.awaitUplink(ctx, c.attached.Load(), err, retryBy); u != nil {
 				first, err = c.reattach(ctx, u, j)

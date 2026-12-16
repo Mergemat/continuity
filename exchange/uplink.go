@@ -1,8 +1,10 @@
 package exchange
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -32,6 +34,8 @@ func (c *Client) FollowUplink(source func() *Uplink, retired <-chan struct{}) {
 	c.uplink, c.retired = source, retired
 }
 
+const uplinkGrace = 6 * time.Second
+
 // A route can disappear just before the OS reports a network change.
 // Only after exhausting ordinary recovery, allow a confirmed session to
 // wait for a checked successor. No packet, target dial, or timer loop is
@@ -47,11 +51,10 @@ func (c *Client) awaitUplink(ctx context.Context, prev *Uplink, err error, by ti
 	if prev != nil {
 		retired = prev.Retired
 	}
-	if retired == nil || !(routeFailure(err) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
-		errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)) {
+	if retired == nil || !uplinkLoss(err) {
 		return nil, -1
 	}
-	wait := min(c.timeout, 6*time.Second)
+	wait := min(c.timeout, uplinkGrace)
 	if !by.IsZero() {
 		wait = min(wait, time.Until(by))
 	}
@@ -67,6 +70,80 @@ func (c *Client) awaitUplink(ctx context.Context, prev *Uplink, err error, by ti
 		}
 	}
 	return nil, -1
+}
+
+func uplinkLoss(err error) bool {
+	return routeFailure(err) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
+}
+
+func (c *Client) pairedUplink(u *Uplink, j int) bool {
+	p := u.Paths[u.Preferred^1]
+	return p.Transport != nil && p.Address == c.paths[j].Address && p.Address == c.paths[j^1].Address
+}
+
+// The preferred carrier returned valid headers but never a complete
+// frame. Its same-carrier retry has also failed. Spend only the remaining
+// publication grace proving one frame at the same cursor, without a HEAD.
+// If the peer already failed before headers, it is not a fresh reserve.
+func (c *Client) proveUplinkPeer(ctx context.Context, path int, by time.Time) (*firstStream, error) {
+	u, j := c.changed()
+	peer := path ^ 1
+	if u == nil || j != path || u != c.attached.Load() || u.Retired == nil ||
+		!c.pairedUplink(u, j) || !c.usable(peer) || !c.ready[peer].Load() || !c.compatible(peer) || !time.Now().Before(by) {
+		return nil, nil
+	}
+	first, err := c.resumeFamily(ctx, peer, by, 0)
+	if err != nil {
+		var cert *tls.CertificateVerificationError
+		if errors.As(err, &cert) {
+			return nil, errRejected
+		}
+		return nil, err
+	}
+	body := first.response.Body
+	expire := time.AfterFunc(time.Until(by), first.cancel)
+	frame, err := uplinkFrame(body)
+	cur, _ := c.changed()
+	if !expire.Stop() || err != nil || !time.Now().Before(by) || ctx.Err() != nil || !c.usable(peer) || cur != u {
+		first.cancel()
+		body.Close()
+		return nil, err
+	}
+	first.response.Body = bufferedFrame{io.MultiReader(bytes.NewReader(frame), body), body}
+	first.staged = len(frame) - 4
+	return first, nil
+}
+
+// Neither headers nor a heartbeat prove what comes next at this offset.
+// Preserve a clean half-close even if the last payload arrived before
+// the move. The gateway emits at most one heartbeat every two seconds.
+func uplinkFrame(body io.Reader) ([]byte, error) {
+	var header [4]byte
+	for range 1 + uplinkGrace/(2*time.Second) {
+		if _, err := io.ReadFull(body, header[:]); err != nil {
+			return nil, err
+		}
+		n := binary.BigEndian.Uint32(header[:])
+		switch n {
+		case 0:
+			continue
+		case endFrame:
+			return header[:], nil
+		case rotateFrame:
+			return nil, errRotate
+		}
+		if n > pageSize {
+			return nil, errRejected
+		}
+		frame := make([]byte, 4+n)
+		copy(frame, header[:])
+		if _, err := io.ReadFull(body, frame[4:]); err != nil {
+			return nil, err
+		}
+		return frame, nil
+	}
+	return nil, io.ErrNoProgress
 }
 
 func (c *Client) changed() (*Uplink, int) {
@@ -144,8 +221,7 @@ func (c *Client) resumeUplink(ctx context.Context, u *Uplink, j int, by time.Tim
 	// bodyless GET. Its response must prove the cursor before any write.
 	// Leave short deadlines intact after successive network changes.
 	other := j ^ 1
-	p := u.Paths[u.Preferred^1]
-	paired := p.Transport != nil && p.Address == c.paths[j].Address && p.Address == c.paths[other].Address
+	paired := c.pairedUplink(u, j)
 	firstBy := by
 	if paired && c.Stall > 0 && c.usable(other) {
 		now := time.Now()
