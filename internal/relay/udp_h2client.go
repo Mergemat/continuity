@@ -81,6 +81,10 @@ func watchWarmOpen(parent context.Context, wait time.Duration, progressed func()
 func (p *udpPool) openRecords(ctx context.Context, primary, other, handle string, epoch uint64, opening [2]string, previous *udpLink, stats *udpStats) (*udpLink, error) {
 	p.mu.Lock()
 	useH2 := p.preferH2
+	// A closed HTTP/2 socket can be the only working transport. If no
+	// alternate address or warm QUIC connection exists, give HTTP/2
+	// the same authenticated chance as on a silent HTTP/2 outage.
+	coldSingle := previous != nil && previous.h2 != nil && other == "" && !p.warm(primary)
 	var warm *udpTransport
 	if previous == nil && !useH2 && p.warm(primary) {
 		warm = p.paths[primary]
@@ -92,8 +96,8 @@ func (p *udpPool) openRecords(ctx context.Context, primary, other, handle string
 		useH2 = previous.h2 == nil
 		// Only an authenticated grant from the alternate can skip
 		// this check. The attachment still verifies the full response.
-		if previous.h2 != nil && !previous.otherReady && previous.h2Path != p.pinned.H2Transport(previous.remote) {
-			// After a silent H2 outage, race an authenticated check on
+		if previous.h2 != nil && !previous.otherReady && (coldSingle || previous.h2Path != p.pinned.H2Transport(previous.remote)) {
+			// After an H2 outage, race an authenticated check on
 			// the fresh connection against H3. Do not spend the entire
 			// first attempt on an unavailable QUIC handshake. Neither
 			// check allocates a session or advances the epoch.

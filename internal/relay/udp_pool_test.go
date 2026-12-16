@@ -176,16 +176,24 @@ func TestUDPSharedDialCancellation(t *testing.T) {
 	}
 	pool := newUDPPool(t.Context(), cfg, "")
 	defer pool.close()
-	l.v4.mute.Store(true)
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
-	defer cancel()
-	if _, err := pool.acquire(ctx, l.client.Remote); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatal(err)
-	}
-	pool.mu.Lock()
-	expected := pool.paths[l.client.Remote]
-	pool.mu.Unlock()
-	l.v4.mute.Store(false)
+	// Hold the first flight until the waiter leaves. Dropping initial
+	// packets would also exercise QUIC retransmission and its deadline.
+	var expected *udpTransport
+	func() {
+		l.v4.writeMu.Lock()
+		defer l.v4.writeMu.Unlock()
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+		defer cancel()
+		if _, err := pool.acquire(ctx, l.client.Remote); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		pool.mu.Lock()
+		defer pool.mu.Unlock()
+		expected = pool.paths[l.client.Remote]
+		if expected == nil || expected.waiters != 0 {
+			t.Fatal("canceled waiter did not release the shared dial")
+		}
+	}()
 	path, err := pool.acquire(t.Context(), l.client.Remote)
 	if err != nil || path != expected {
 		t.Fatal("canceled waiter disrupted dial", err)

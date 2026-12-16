@@ -49,6 +49,12 @@ func TestUDPH2Blackhole(t *testing.T) {
 	}
 }
 
+// A definite connection close must not pay the entire three-second
+// QUIC dial timeout when only HTTP/2 is available.
+func TestUDPH2Close(t *testing.T) {
+	testUDPH2Blackhole(t, "h2-close")
+}
+
 func testUDPH2Blackhole(t *testing.T, mode string) {
 	l := newH2UDPLab(t)
 	limit := 7 * time.Second
@@ -64,8 +70,13 @@ func testUDPH2Blackhole(t *testing.T, mode string) {
 		defer silent.Close()
 		cfg.Remote, cfg.AlternateRemote = silent.LocalAddr().String(), cfg.Remote
 	}
-	if mode == "h2-only" {
+	closed := mode == "h2-close"
+	h2Only := mode == "h2-only" || closed
+	if h2Only {
 		limit = 6500 * time.Millisecond
+		if closed {
+			limit = 2500 * time.Millisecond
+		}
 		// A bound, unread local socket silently absorbs QUIC handshakes.
 		cfg.Remote = localUDP(t).LocalAddr().String()
 	}
@@ -181,15 +192,21 @@ func testUDPH2Blackhole(t *testing.T, mode string) {
 		}
 	}
 	start := time.Now()
-	first.mute.Store(true)
-	send(3)
+	if closed {
+		if err := first.Close(); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		first.mute.Store(true)
+		send(3)
+	}
 	defer func() {
 		t.Logf("elapsed=%s sent=%d received=%d dropped_writes=%d closed=%t dials=%d", time.Since(start), c.sent.Load(), c.received.Load(), first.dropped.Load(), first.closed.Load(), dials.Load())
 	}()
 	extra := false
 	for {
 		if current := c.current.Load(); current != nil && current != initial {
-			if (current.h2 != nil) != (mode == "h2-only") || current.handle != initial.handle || current.epoch <= initial.epoch || l.session() != session {
+			if (current.h2 != nil) != h2Only || current.handle != initial.handle || current.epoch <= initial.epoch || l.session() != session {
 				t.Fatal("wrong carrier or session after recovery")
 			}
 			if dual && (current.remote != cfg.AlternateRemote || initial.otherReady != (mode == "active-alternate")) {
@@ -209,7 +226,7 @@ func testUDPH2Blackhole(t *testing.T, mode string) {
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	if first.dropped.Load() == 0 || mode == "h2-only" && dials.Load() < 2 {
+	if !closed && first.dropped.Load() == 0 || h2Only && dials.Load() < 2 {
 		t.Fatal("missing transport fault or redial")
 	}
 	send(4)
