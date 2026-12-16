@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Mergemat/continuity/exchange"
 	"github.com/Mergemat/continuity/internal/identity"
 	"github.com/Mergemat/continuity/internal/link"
 	"github.com/quic-go/quic-go"
@@ -114,11 +115,13 @@ func localUDP(t *testing.T) *net.UDPConn {
 }
 
 type udpLab struct {
-	gateway *Gateway
-	client  ClientConfig
-	addr    string
-	calls   atomic.Int32
-	v4, v6  *udpSwitch
+	gateway   *Gateway
+	client    ClientConfig
+	addr      string
+	calls     atomic.Int32
+	tcpTarget atomic.Pointer[net.TCPAddr]
+	tcpCalls  atomic.Int32
+	v4, v6    *udpSwitch
 }
 
 func newUDPLab(t *testing.T, upstream *net.UDPAddr, options ...func(*ClientConfig)) *udpLab {
@@ -148,6 +151,14 @@ func setupUDPLimit(t *testing.T, upstream *net.UDPAddr, primary string, limit in
 	disabled, _ := (Device{Web: true}).policy()
 	l := &udpLab{}
 	// All egress is redirected to the test socket. Never contact the example IP.
+	p.Dial = func(ctx context.Context, dst string) (exchange.Endpoint, error) {
+		target := l.tcpTarget.Load()
+		if target == nil || dst != testTarget.String() || !target.IP.IsLoopback() {
+			return nil, ErrDenied
+		}
+		l.tcpCalls.Add(1)
+		return dialTCP(ctx, target.String())
+	}
 	p.DialUDP = func(dst netip.AddrPort) (*net.UDPConn, error) {
 		if dst != testTarget {
 			return nil, ErrDenied

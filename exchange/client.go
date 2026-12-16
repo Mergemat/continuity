@@ -67,6 +67,7 @@ type Client struct {
 	redials  atomic.Uint64
 	once     atomic.Bool
 	first    *firstStream
+	opening  *startupPath // set before use, never shared with another client
 	started  atomic.Bool
 
 	prefixWatch atomic.Pointer[watchdog]

@@ -10,7 +10,8 @@ import (
 )
 
 // A cumulative byte cursor replaces per-part polling on negotiated downloads.
-// The sender retains at most one MiB. Allocate pages only as needed.
+// Each ordinary cursor retains at most one MiB. A gateway can opt in to
+// a bounded pool for long downloads. Allocate pages only as needed.
 const (
 	flowHeader  = "Exchange-Download"
 	flowVersion = "cursor-1"
@@ -24,8 +25,11 @@ const (
 // Protected by Session.mu. Data copied into a response buffer can safely
 // outlive an ACK, including a late write on a disconnected path.
 type flowBuffer struct {
-	pages     [flowCredit / pageSize][]byte
-	base, end uint64
+	pages                  [][]byte
+	bulk, draining, burst  bool
+	lastCredit             time.Time
+	previousGap, creditLag time.Duration
+	base, end              uint64
 	// The gateway refreshes its lease when a request arrives. Only count
 	// progress on another request, never writes to the current response.
 	lastProgress time.Time
@@ -58,7 +62,10 @@ func (s *Session) produceFlow() {
 	buf := make([]byte, pageSize)
 	for s.ctx.Err() == nil {
 		s.mu.Lock()
-		room := flowCredit - (s.flow.end - s.flow.base)
+		room := uint64(len(s.flow.pages)*pageSize) - (s.flow.end - s.flow.base)
+		if s.flow.draining {
+			room = 0
+		}
 		change := s.changed
 		s.mu.Unlock()
 		if room == 0 {
@@ -106,8 +113,13 @@ func (s *Session) serveFlow(w http.ResponseWriter, r *http.Request, key string, 
 		return
 	}
 	if pos > f.base {
+		now := time.Now()
+		if r.Method == "POST" {
+			s.replayCredit(pos, now)
+		}
 		f.base = pos
-		f.lastProgress = time.Now()
+		s.shrinkReplay()
+		f.lastProgress = now
 		s.signal()
 	}
 	s.mu.Unlock()
@@ -138,6 +150,10 @@ func (s *Session) serveFlow(w http.ResponseWriter, r *http.Request, key string, 
 		}
 		n := f.readAt(buf[4:], pos)
 		eof, change := s.outEOF, s.changed
+		if n == 0 && (eof || f.bulk && time.Since(f.lastCredit) >= 2*time.Second) {
+			s.releaseBulk()
+			s.shrinkReplay()
+		}
 		s.mu.Unlock()
 		code := uint32(n)
 		switch {

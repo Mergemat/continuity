@@ -113,6 +113,7 @@ func (p *udpPool) openSession(parent context.Context, c ClientConfig, previous *
 	var opening [2]string
 	if previous == nil {
 		p.mu.Lock()
+		p.stopLending()
 		if other != "" && (p.preferred == other || p.preferred == "" && !p.warm(primary) && p.warm(other)) {
 			primary, other = other, primary
 		}

@@ -26,7 +26,7 @@ brew install mergemat/tap/continuity
 continuity setup root@YOUR_VPS --all-ports
 ```
 
-[Try it with rollback](INSTALL.md#try-it-with-rollback) · [What a provider can see](PRIVACY.md)
+[Try it with rollback](INSTALL.md#try-it-with-rollback) · [Update](INSTALL.md#update-the-mac-core) · [What a provider can see](PRIVACY.md)
 
 ## What to expect
 

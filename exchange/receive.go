@@ -151,7 +151,7 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 			c.samples[path] = rate.sample()
 		}
 		pos := c.received.Add(uint64(size))
-		if pos/ackStep != (pos-uint64(size))/ackStep {
+		if creditDue(pos-uint64(size), pos, c.confirmed.Load()) {
 			if c.TraceDownload {
 				clock.begin(&c.timings.credit)
 			}
@@ -173,6 +173,18 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 		}
 		timer.advance(automatic && size >= 4096 && rate.trickleWindows >= 2 && c.frameHedges.Load() == 0)
 	}
+}
+
+// Credit receipts can lag local delivery by more than one base window.
+// In that case acknowledge every other boundary, keeping the same four
+// workers. A 512 KiB boundary is always acknowledged, even as the pending
+// amount crosses the threshold in either direction.
+func creditDue(before, pos, confirmed uint64) bool {
+	step := uint64(ackStep)
+	if pos > flowCredit && pos-flowCredit > confirmed {
+		step *= 2
+	}
+	return pos/step != before/step
 }
 
 func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {

@@ -25,6 +25,11 @@ func (c *Client) hasReserve(i int) bool {
 }
 
 func (c *Client) retry(i int, tried *attempts) (int, bool) {
+	// A stream can fail after RoundTrip returned a valid response. Switch
+	// back to the ordinary transport before any same-path cursor retry.
+	if c.usesOpening(i) {
+		c.opening.transport.WithdrawOpening()
+	}
 	first := *tried == 0
 	if !first && (len(c.paths) == 2 || *tried&repeated != 0) {
 		return 0, false

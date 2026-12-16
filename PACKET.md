@@ -73,6 +73,10 @@ The host can still send traffic outside the device if routing is incomplete.
 For managed TCP/443, the core can [combine the first write](EXCHANGE.md#combined-opening)
 with a verified opening. It waits up to 2 ms for local bytes. A partial TLS
 ClientHello can use another 3 ms. With no data, it opens the stream normally.
+On a compatible HTTP/3 gateway, the first two sequential TCP/443 flows
+can reuse the verified connection for up to three seconds after the check.
+Starting UDP ends that opportunity. Other flows retain the normal path
+selection and admission checks.
 Standalone profiles opt in with `queue_start` and allow up to 40 ms.
 
 In automatic mode, both transports start together. A managed TCP flow can

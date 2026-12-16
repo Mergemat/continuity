@@ -161,10 +161,25 @@ transport error.
 A POST to the same path cumulatively acknowledges the committed prefix.
 The sender accepts out-of-order acknowledgements and rejects offsets
 beyond produced data. A GET also acknowledges its offset and may only
-start within the retained range. No more than 1 MiB of outstanding
-output is buffered per stream, allocated in 32 KiB pages. The producer
-blocks at that limit. The receiver sends a credit update when crossing
-each 256 KiB boundary with up to four updates in flight. A validated
+start within the retained range. The sender retains up to 1 MiB by
+default in 32 KiB pages, then waits for credit. A gateway may allow a
+sustained download up to 1.5 MiB after at least 2 MiB of confirmed
+delivery and two fast credit updates following a gap at a full window.
+Recent credit timing suppresses growth when the base window already
+sustains about 45 Mbps.
+The gateway budgets an extra 512 KiB per eight available session slots,
+capped at 4 MiB across all devices. Each session owns its pages.
+
+When another bulk download for that device is active, the next credit
+starts draining the extra window. Sustained slow credit, a quiet response
+without credit progress, or download EOF also retires the allowance.
+Shrinking waits until unconfirmed data and a pending read fit in 1 MiB.
+Closing the session releases any remaining allowance. Reducing the budget
+limits new allocations without invalidating existing replay data.
+
+The receiver sends a credit update at 256 KiB boundaries with up to four
+updates in flight. While locally delivered bytes exceed the confirmed
+offset by more than 1 MiB, it uses 512 KiB boundaries instead. A validated
 POST or cursor GET response confirms all earlier offsets. An older,
 already covered update can be skipped or lose its response without
 forcing a path change. Local delivery alone never proves confirmation.
@@ -232,7 +247,7 @@ by the original deadline the ordinary retry policy still applies.
 
 After a win, another overlap requires 224 KiB of new local delivery
 from the winning cursor. This allows one 32 KiB frame of variation
-between consecutive 256 KiB credit boundaries. The staged frame
+between consecutive 256 KiB delivery boundaries. The staged frame
 counts only when the local write succeeds. With a delivered prefix
 of N positive bytes, the number of extra GETs is bounded by
 `1 + floor((N - 1) / 229376)`. The first losing overlap disables all
@@ -356,7 +371,25 @@ The managed client remembers that hint only on the same verified TLS 1.3
 stream transport. It still requires a fresh target acknowledgement.
 An older gateway can supply the hint on a later cursor-mode HEAD.
 
-The client keeps each capability for up to one minute in the device pool.
+For HTTP/3 a managed client can add `Continuity-Exchange: first-1` to the
+ordered packet HEAD. A compatible gateway echoes the offer together with
+the cursor and opening headers. Only the winning connection can be used,
+after the client validates the request, the full grant, its port policy,
+the pinned TLS 1.3 identity and the negotiated HTTP/3 connection. A grant
+does not open a target or teach the device pool that a target is reachable.
+
+The client can reuse this connection for up to two sequential TCP/443
+flows started within three seconds of the grant. There must be local
+bytes ready and no other preferred, healthy path. No extra packet checks
+are sent to obtain this hint. The first UDP flow ends reuse. If a TCP
+flow still owns the connection, it keeps its stream and UDP gets another
+connection. A failed combined opening or a retry retires the hint. A
+canceled final credit after delivery leaves the connection available.
+After a confirmed opening, a completely silent response can resume on
+a fresh transport at the last committed cursor. The normal upload and
+download limits still apply.
+
+The client keeps ordinary target capabilities for up to one minute in the device pool.
 An interrupted opening invalidates its old hint. The next verified HEAD
 can restore it. On an eligible connection the client can
 send a POST to `/{id}` with the same target and cursor headers as a HEAD,

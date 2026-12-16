@@ -17,6 +17,7 @@ import (
 // destination flow gets its own CONNECT stream, reassembly and epoch.
 // Sharing stops at the authenticated outer transport.
 type udpPool struct {
+	opening firstOpening // protected by mu
 	ordered bool
 	pinned  *link.Pool
 
@@ -210,6 +211,9 @@ func (p *udpPool) retire(remote string, path *udpTransport) {
 	p.mu.Lock()
 	if p.paths[remote] == path {
 		delete(p.paths, remote)
+		if p.opening.path == path {
+			p.opening.path = nil
+		}
 		if p.preferred == remote {
 			p.preferred = ""
 		}

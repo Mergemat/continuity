@@ -127,7 +127,8 @@ func (n *Native) TCP(ctx context.Context, conn net.Conn, dst netip.AddrPort) {
 	var err error
 	// Managed sockets already acknowledged the local flow. Only use a
 	// start negotiated on this device, and never wait for a full write.
-	if _, warm := c.StartPath(); warm && (n.config.QueueStart || n.managed) && dst.Port() == 443 {
+	loan := n.managed && n.udp != nil && n.udp.ordered && dst.Port() == 443 && n.udp.canLend()
+	if _, warm := c.StartPath(); (warm || loan) && (n.config.QueueStart || n.managed) && dst.Port() == 443 {
 		if n.config.QueueStart {
 			data, err = prefix(conn)
 		} else {
@@ -135,6 +136,11 @@ func (n *Native) TCP(ctx context.Context, conn net.Conn, dst netip.AddrPort) {
 		}
 		if err != nil {
 			return
+		}
+	}
+	if len(data) > 0 && loan {
+		if done := n.udp.lend(c); done != nil {
+			defer done()
 		}
 	}
 	if len(data) > 0 {
@@ -238,19 +244,24 @@ func (n *Native) ports() ports.Grant {
 func (n *Native) Check(ctx context.Context) error {
 	var g ports.Grant
 	var path link.PacketPath
+	var probe *openingProbe
 	var err error
 	ordered := n.udp != nil && n.udp.ordered
 	retry := n.udp != nil && n.udp.retry
 	if retry {
 		g, path, err = n.pool.CheckRetryPacket(ctx, n.extended, n.udp)
 	} else if ordered && n.managed {
-		g, path, err = n.pool.CheckManagedPacket(ctx, n.extended, n.udp)
+		probe = &openingProbe{pool: n.udp}
+		g, path, err = n.pool.CheckManagedPacket(ctx, n.extended, probe)
 	} else if ordered {
 		g, path, err = n.pool.CheckStreamPacket(ctx, n.extended, n.udp)
 	} else {
 		g, err = n.pool.CheckPacket(ctx, n.config.UDP, n.extended, n.udp)
 	}
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if !n.grant.CompareAndSwap(nil, &g) {
@@ -262,6 +273,9 @@ func (n *Native) Check(ctx context.Context) error {
 	if ordered || retry {
 		n.udp.mu.Lock()
 		n.udp.preferred, n.udp.preferH2 = path.Address, path.H2
+		if probe != nil {
+			probe.accept(path)
+		}
 		n.udp.mu.Unlock()
 	}
 	return nil

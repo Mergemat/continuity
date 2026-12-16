@@ -41,6 +41,7 @@ type entry struct {
 }
 
 type Gateway struct {
+	replay   exchange.ReplayBudget
 	ctx      context.Context
 	cancel   context.CancelFunc
 	mu       sync.Mutex
@@ -90,6 +91,8 @@ func (g *Gateway) resize(available int) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.budget = min(g.ceiling, max(1, available))
+	// At most an extra 512 KiB per eight currently available session slots.
+	g.replay.SetLimit(available / 8)
 }
 
 // Called with mu held after checking for an existing session.
@@ -126,7 +129,7 @@ func (g *Gateway) start(k key, v *entry, policy Policy, ctx context.Context) {
 	ep, err := policy.Dial(dialCtx, v.target)
 	stop()
 	if err == nil {
-		v.session = exchange.NewSession(ctx, ep)
+		v.session = exchange.NewSessionWithReplay(ctx, ep, &g.replay)
 	}
 	close(v.ready)
 	if v.session != nil {
@@ -185,6 +188,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		w.Header().Set("Continuity-Packet", "1")
+		if stream && r.ProtoMajor == 3 && exactOpening(r.Header) {
+			w.Header().Set(openingHeader, openingVersion)
+			exchange.AdvertiseStart(w.Header())
+		}
 		if stream && r.ProtoMajor == 2 {
 			exchange.AdvertiseStart(w.Header())
 		}

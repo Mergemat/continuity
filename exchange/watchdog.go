@@ -152,6 +152,17 @@ func (w *watchdog) tick() {
 	}
 	limit := w.interval
 	if limit < w.client.timeout && !w.hasReserve() {
+		// A still-borrowed authenticated exchange has a distinct pinned pool
+		// for its existing same-path retry. Only shorten complete silence.
+		// Do not hedge or impose a frame deadline on a progressing body.
+		if w.client.replaceableOpening(w.path) {
+			if left := limit - now.Sub(w.last); left > 0 {
+				w.timer.Reset(left)
+			} else {
+				w.expire(false)
+			}
+			return
+		}
 		limit = w.client.timeout
 	}
 	left := limit - now.Sub(w.last)
@@ -180,7 +191,7 @@ func (w *watchdog) expire(frame bool) {
 	} else if frame {
 		w.client.frameTimeouts.Add(1)
 	}
-	if w.interval < w.client.timeout && (frame || w.hasReserve()) {
+	if w.interval < w.client.timeout && (frame || w.hasReserve() || w.client.replaceableOpening(w.path)) {
 		w.client.stalls.Add(1)
 	}
 	w.cancel()

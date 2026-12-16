@@ -37,6 +37,7 @@ type part struct {
 type Session struct {
 	selected                 chan struct{}
 	flow                     *flowBuffer
+	replay                   *ReplayBudget
 	ctx                      context.Context
 	cancel                   context.CancelFunc
 	ep                       Endpoint
@@ -54,14 +55,38 @@ type Session struct {
 }
 
 func NewSession(parent context.Context, ep Endpoint) *Session {
+	return NewSessionWithReplay(parent, ep, nil)
+}
+
+// NewSessionWithReplay shares an optional replay budget across a gateway.
+// A nil budget keeps the one MiB window used by NewSession.
+func NewSessionWithReplay(parent context.Context, ep Endpoint, pool *ReplayBudget) *Session {
 	ctx, cancel := context.WithCancel(parent)
-	s := &Session{selected: make(chan struct{}), ctx: ctx, cancel: cancel, ep: ep, changed: make(chan struct{}), in: make(map[uint64]*part), out: make(map[uint64]*part), done: make(chan struct{})}
+	s := &Session{replay: pool, selected: make(chan struct{}), ctx: ctx, cancel: cancel, ep: ep, changed: make(chan struct{}), in: make(map[uint64]*part), out: make(map[uint64]*part), done: make(chan struct{})}
 	s.workers.Go(s.deliver)
 	s.workers.Go(s.produce)
 	s.workers.Go(func() { <-ctx.Done(); ep.Close() })
 	return s
 }
-func (s *Session) Close() { s.cancel(); s.workers.Wait() }
+
+func (s *Session) Close() {
+	s.cancel()
+	s.workers.Wait()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.flow == nil {
+		return
+	}
+	s.releaseBulk()
+	if f := s.flow; len(f.pages) > flowCredit/pageSize {
+		// A canceled HTTP handler can outlive the producer. Invalidate the
+		// retained range under the same lock used by readAt before release.
+		f.base = f.end
+		f.pages = nil
+		s.replay.used.Add(-1)
+	}
+}
+
 func (s *Session) Wait() error {
 	select {
 	case <-s.done:
@@ -220,7 +245,7 @@ func (s *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.id = id
 		s.peer = fingerprint
 		if r.Header.Get(flowHeader) == flowVersion {
-			s.flow = new(flowBuffer)
+			s.flow = &flowBuffer{pages: make([][]byte, flowCredit/pageSize)}
 		}
 		close(s.selected)
 	}

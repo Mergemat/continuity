@@ -94,7 +94,7 @@ func (c *Client) StartPath() (int, bool) {
 		if c.SlowDownloadKbps == 0 && c.usable(i^1) && now.Before(h.startUntil[i^1]) && c.slower(i, now) {
 			continue
 		}
-		if c.usable(i) && now.Before(h.startUntil[i]) && !now.Before(h.until[i]) {
+		if c.usable(i) && (c.usesOpening(i) || now.Before(h.startUntil[i])) && !now.Before(h.until[i]) {
 			return i, true
 		}
 	}
