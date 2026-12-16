@@ -3,14 +3,13 @@ package exchange
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"io"
 	"net/http"
 	"time"
 )
 
-// Allow for one frame straddling a credit boundary. After a win the
-// next overlap requires nearly a full credit step of local delivery.
+// Allow for one frame straddling a credit boundary. Consecutive overlap
+// cursors must be separated by nearly a full credit step of local delivery.
 const hedgeSpacing = ackStep - pageSize
 
 // Keep samples inside one download. Only complete winning reads qualify.
@@ -41,7 +40,9 @@ type frameRace struct {
 	minCursor uint64
 	history   *resumeHistory
 	stop      context.CancelFunc
+	trialStop context.CancelFunc
 	winner    *firstStream
+	spent     attempts
 }
 
 // Zero disables speculation for the remainder of this download.
@@ -61,11 +62,38 @@ func (w *watchdog) hedgeDelay() time.Duration {
 	return w.interval / 2
 }
 
-// Called with the watchdog locked. Only the ordinary retry can change
-// addresses. Speculation is limited to the same authenticated endpoint.
+// Data delivery arms a single early cursor GET if the next two-second
+// heartbeat is overdue. A heartbeat, headers or idle time alone never
+// arm it. Existing partial-frame and throughput races take precedence.
+func (w *watchdog) missedHeartbeat(now time.Time, left time.Duration) time.Duration {
+	c, h := w.client, w.race
+	if w.delivered.IsZero() || w.comparing || w.interval != 4*time.Second || !c.PreferH2 ||
+		!h.eligible(c.received.Load()) || c.frameHedges.Load() != 0 ||
+		h.trialStop != nil || h.parent.Err() != nil || !w.otherFamily() {
+		return left
+	}
+	if due := 2950*time.Millisecond - now.Sub(w.delivered); due > 0 {
+		return min(left, due)
+	}
+	w.reserveUntil = now.Add(c.timeout)
+	ctx, cancel := context.WithCancel(h.parent)
+	h.stop = cancel
+	c.frameHedges.Add(1)
+	go w.fetch(ctx, cancel, w.path^2, c.received.Load(), now, 0)
+	return left
+}
+
+// The paired address of this pinned gateway must already have negotiated
+// byte-cursor recovery over the same transport. Recheck before adoption.
+func (w *watchdog) otherFamily() bool {
+	c, i := w.client, w.path^2
+	return len(c.paths) == 4 && c.Active() == w.path && c.Streaming() && c.usable(i) && c.ready[i].Load() && c.negotiated[i].Load()
+}
+
+// Partial frames only overlap on the current address.
 func (w *watchdog) hedge(now time.Time, left time.Duration) time.Duration {
 	h := w.race
-	if w.partial.IsZero() || !h.eligible(w.client.received.Load()) {
+	if w.comparing || w.partial.IsZero() || !h.eligible(w.client.received.Load()) {
 		return left
 	}
 	due := w.hedgeDelay() - now.Sub(w.partial)
@@ -83,7 +111,7 @@ func (w *watchdog) hedge(now time.Time, left time.Duration) time.Duration {
 		c.timings.bulkHedges.Add(1)
 	}
 	path := h.history.choose(w.path, now, w.interval)
-	go w.fetch(ctx, path, c.received.Load(), now)
+	go w.fetch(ctx, cancel, path, c.received.Load(), now, 0)
 	return left
 }
 
@@ -96,7 +124,7 @@ func (w *watchdog) retireHedge() {
 }
 
 func validFlow(res *http.Response) bool {
-	return res.TLS != nil && len(res.TLS.VerifiedChains) > 0 && (res.ProtoMajor == 2 || res.ProtoMajor == 3) && res.StatusCode == http.StatusOK && res.Header.Get(flowHeader) == flowVersion
+	return res.TLS != nil && len(res.TLS.VerifiedChains) > 0 && (res.ProtoMajor == 2 || res.ProtoMajor == 3) && res.StatusCode == http.StatusOK && exact(res.Header, flowHeader, flowVersion)
 }
 
 type bufferedFrame struct {
@@ -104,14 +132,34 @@ type bufferedFrame struct {
 	io.Closer
 }
 
-func (w *watchdog) fetch(ctx context.Context, path int, pos uint64, start time.Time) {
+func (w *watchdog) fetch(ctx context.Context, cancel context.CancelFunc, path int, pos uint64, start time.Time, estimate time.Duration) {
 	c, h := w.client, w.race
+	limit := min(estimate*3/4, 2*time.Second)
+	other := path == w.path^2
+	if other {
+		defer w.finishReserve()
+	}
 	keep := false
 	defer func() {
 		if !keep {
-			h.stop()
+			cancel()
+			if limit > 0 {
+				// A failed speed trial must not consume the only hedge for
+				// a later partial-frame stall. Never run both in parallel.
+				w.mu.Lock()
+				w.comparing = false
+				if !w.last.IsZero() && !w.partial.IsZero() {
+					w.timer.Reset(0)
+				}
+				w.mu.Unlock()
+			}
 		}
 	}()
+	var timeout *time.Timer
+	if limit > 0 {
+		timeout = time.AfterFunc(limit, cancel)
+		defer timeout.Stop()
+	}
 	p := c.paths[path]
 	req, err := http.NewRequestWithContext(ctx, "GET", "https://"+p.Address+"/"+c.id+"/flow"+partKey(pos), nil)
 	if err != nil {
@@ -128,33 +176,84 @@ func (w *watchdog) fetch(ctx context.Context, path int, pos uint64, start time.T
 			res.Body.Close()
 		}
 	}()
-	if !validFlow(res) {
+	if !validFlow(res) || (other || limit > 0) && res.ProtoMajor != 3-path%2 {
 		return
 	}
 	c.confirmCredit(pos)
-	// Headers, heartbeats and truncated frames cannot win. Keep the whole
-	// frame for the ordinary parser, including its original length.
-	var header [4]byte
-	if _, err = io.ReadFull(res.Body, header[:]); err != nil {
-		return
+	// Headers, heartbeats and truncated frames cannot win.
+	var data []byte
+	headers := time.Since(start)
+	ramp := limit > 0 && path%2 == 1 && res.ProtoMajor == 2 && headers <= 750*time.Millisecond
+	if ramp {
+		p := h2Trial{start: start, window: estimate, limit: limit, timer: timeout,
+			headers: headers, client: c, cursor: pos}
+		// The first frame may arrive coalesced after several RTTs.
+		p.pageBy = min(limit, headers+estimate/3, 850*time.Millisecond)
+		if !p.arm(max(p.pageBy, min(4*headers, time.Second))) {
+			return
+		}
+		data = readTrial(res.Body, true, &p)
+		if len(data) >= paceWindow {
+			limit = p.limit
+		}
+	} else {
+		data = trialPayload(res.Body, limit > 0)
 	}
-	n := binary.BigEndian.Uint32(header[:])
-	if n == 0 || n > pageSize {
-		return
-	}
-	frame := make([]byte, 4+n)
-	copy(frame, header[:])
-	if _, err = io.ReadFull(res.Body, frame[4:]); err != nil {
+	if len(data) == 0 {
 		return
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if ctx.Err() != nil || w.fired || w.last.IsZero() || !c.canMove(w.path) || c.received.Load() != pos {
+	if ctx.Err() != nil || w.fired || w.last.IsZero() {
 		return
 	}
+	if other {
+		if !w.otherFamily() || !time.Now().Before(w.reserveUntil) {
+			return
+		}
+	} else if !c.canMove(w.path) {
+		return
+	}
+	// The foreground may have committed more bytes during a throughput
+	// comparison. Never redeliver them. Check progress under the same
+	// lock used to pause the watchdog before a local write.
+	delivered := c.received.Load() - pos
+	ended := limit > 0 && (len(data) < paceWindow || ramp && len(data) <= 2*paceWindow)
+	if limit > 0 {
+		// Count in-flight payload for the speed test only. Discard
+		// exactly the committed prefix when transferring ownership.
+		progress := delivered + uint64(max(0, w.fragmentBytes-4))
+		ahead := uint64(len(data)) / 2
+		if len(data) < paceWindow {
+			limit = limit * time.Duration(len(data)) / paceWindow
+		} else if ramp {
+			// Relax the 2x lead only after a substantial second sample.
+			if len(data) >= 3*paceWindow/2 {
+				ahead = uint64(len(data)) * 2 / 3
+			}
+			if ended {
+				limit = min(limit, 2*estimate*time.Duration(len(data))/(3*paceWindow))
+			}
+		}
+		if progress > ahead || time.Since(start) >= limit || !timeout.Stop() {
+			return
+		}
+	} else if delivered != 0 {
+		return
+	}
+	frame := trialFrames(data[delivered:], ended)
 	keep = true
 	res.Body = bufferedFrame{io.MultiReader(bytes.NewReader(frame), res.Body), res.Body}
-	h.winner = &firstStream{path, res, h.stop}
+	h.winner = &firstStream{path: path, response: res, cancel: cancel, staged: len(data) - int(delivered)}
+	if limit > 0 {
+		// Use one observed cursor round trip. Bound the estimate in
+		// case headers themselves sat behind a backlog.
+		h.winner.trialRTT = min(headers, 450*time.Millisecond)
+		c.timings.speedWins.Add(1)
+	}
+	// Count the bytes that the original stream committed while the
+	// trial ran. They already separate the next GET from this cursor.
+	h.minCursor = pos + hedgeSpacing
 	if h.history != nil {
 		now := time.Now()
 		h.history[path] = resumeSample{at: now, cost: now.Sub(start)}
@@ -164,8 +263,22 @@ func (w *watchdog) fetch(ctx context.Context, path int, pos uint64, start time.T
 			c.timings.sameTransportWins.Add(1)
 		}
 		c.recordResume(path, start)
-		c.hedgeWait.Store(start.Sub(w.partial).Milliseconds())
+		if limit > 0 {
+			c.hedgeWait.Store(0)
+		} else if other {
+			c.hedgeWait.Store(start.Sub(w.delivered).Milliseconds())
+		} else {
+			c.hedgeWait.Store(start.Sub(w.partial).Milliseconds())
+		}
 		c.hedgeRead.Store(time.Since(start).Milliseconds())
+	}
+	// Only a winning throughput trial against a slow managed HTTP/2
+	// body qualifies its carrier. Silence alone is insufficient.
+	if limit > 0 && len(data) >= paceWindow && c.PreferH2 && c.SlowDownloadKbps == 0 &&
+		res.ProtoMajor == 3 && w.path%2 == 1 && path == w.path^1 && p.Address == c.paths[w.path].Address {
+		if old, ok := c.paths[w.path].Transport.(interface{ SlowCarrier() }); ok {
+			old.SlowCarrier()
+		}
 	}
 	c.hedgeWins.Add(1)
 	w.fired = true

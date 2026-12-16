@@ -108,8 +108,12 @@ flow. Outstanding data can still take the full request deadline.
 Admissions happen in request order before a request timer starts.
 Canceling a waiter releases its place. If the allowance falls during
 a read or the wait for admission, a larger body is split into ordered
-parts. The last part retains any end-of-input indication. An isolated message of at
-most 1 KiB, the opening prefix and EOF do not consume this budget.
+parts. The last part retains any end-of-input indication. The opening prefix,
+EOF and an isolated message of at most 1 KiB do not consume this budget.
+With a managed prefix, the first two subsequent writes may share the same
+1 KiB allowance. That lets a TLS client send its Finished and the first
+small request without waiting behind an unrelated upload. If the pair
+would exceed 1 KiB, the second write follows normal admission rules.
 A burst of short writes can fill the allowance. In that case the
 short request timer yields to the full deadline.
 The first cursor GET can sit behind the same queued data. While the
@@ -223,7 +227,10 @@ Local write errors still terminate the transfer without replay.
 
 For a stream that has already delivered data, `Client.HedgeFrames`
 allows one additional GET at a time. Both relay clients enable it.
-After half of the early deadline (two seconds by default) on an
+There are three reasons to overlap a read. They share one slot and
+the same session ID, credit window and origin socket.
+
+**Incomplete frame.** After half of the early deadline (two seconds by default) on an
 incomplete frame, the client can request the last
 committed offset at the same address. The other authenticated
 transport is the default choice. This requires cursor support on both paths. Silence before
@@ -236,9 +243,31 @@ default). This requires two consecutive windows of at least 96 KiB
 each taking at least two seconds. The delay starts at the first fragment
 of the next incomplete frame. The original deadline still applies.
 
+**Missed heartbeat.** On a managed stream with two gateway IPs and
+the default four-second early deadline, a data frame followed by 2.95
+seconds of silence can trigger a GET over the other IP. The gateway
+normally sends a heartbeat every two seconds. The reserve must have
+already authenticated and negotiated cursor delivery over the same
+transport. A heartbeat clears the trigger. Local backpressure, ordinary
+idle time, partial frames and an earlier overlapping GET disqualify it.
+The first stream stays open. This request uses the time normally
+allowed for the same-transport retry, starting when the GET leaves.
+An unanswered request consumes that attempt.
+
+**Slow delivery.** A managed stream can also compare sustained delivery
+with the other transport on the same IP. See [slow transfers](GATEWAY.md#slow-transfers)
+for the trigger and proof required. Only the ordinary reader commits
+bytes. The overlapping GET begins at the last committed cursor and
+can stage up to 224 KiB of payload. A win drops every byte already
+committed during the comparison, even across different frame boundaries.
+A partial frame on the original stream counts toward its measured
+progress but has yet to be delivered. The GET acknowledges only the
+cursor it requested. Ordinary acknowledgments still cover bytes the
+original reader committed while the GET was in flight.
+
 The main reader keeps its stream. The extra GET can take over only if
-the response passes the ordinary TLS and cursor checks and contains a
-complete data frame at the still-current offset. The watchdog serializes
+the response passes the ordinary TLS and cursor checks and contains at
+least one complete frame with new data. The watchdog serializes
 this decision with finishing or abandoning the original read. The
 ordinary reader processes the winning frame and owns all local writes
 and acknowledgements. A heartbeat, partial frame or rejected response
@@ -249,10 +278,12 @@ After a win, another overlap requires 224 KiB of new local delivery
 from the winning cursor. This allows one 32 KiB frame of variation
 between consecutive 256 KiB delivery boundaries. The staged frame
 counts only when the local write succeeds. With a delivered prefix
-of N positive bytes, the number of extra GETs is bounded by
-`1 + floor((N - 1) / 229376)`. The first losing overlap disables all
-further speculation for the download, including across ordinary retries
-and request renewals. The serial retry budget is unchanged.
+of N positive bytes, the number of extra GETs for stalled frames
+and missed heartbeats is bounded by
+`1 + floor((N - 1) / 229376)`. The first loss spends this allowance
+even across retries and renewals. The one optional speed comparison
+adds at most one GET. If it loses, a later incomplete frame can still
+get help. It cannot run alongside another overlapping GET.
 
 After a win and the required progress, a later incomplete frame with
 fewer than 1024 bytes including the header can start the reserve at
@@ -269,7 +300,8 @@ request on a healthy connection. A connection-wide outage still
 uses ordinary failover at the original deadline. Samples are local
 to the download, even when transports are pooled.
 
-The extra reader stages at most one 32 KiB payload plus its header.
+Outside a speed comparison the extra reader stages at most one
+32 KiB payload plus its header.
 Transport buffers and in-flight duplicate bytes may cost more. The
 server retains the same bounded cursor window and opens no additional
 origin connection. The overlap uses the existing cursor protocol.

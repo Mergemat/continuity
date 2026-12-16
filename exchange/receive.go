@@ -20,7 +20,9 @@ func (c *Client) Streaming() bool {
 // A response may outlive the ordinary request timeout. Bound the time
 // without progress, pausing the network watchdog during local writes.
 func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates chan<- uint64, buf []byte, fast, initial bool, first *firstStream, race *frameRace) error {
+	var staged int
 	if first != nil {
+		staged = first.staged
 		defer first.response.Body.Close()
 		defer first.cancel()
 	}
@@ -65,7 +67,11 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 	if !validFlow(res) {
 		return errRejected
 	}
-	c.confirmCredit(cursor)
+	// A pre-opened trial has already confirmed its requested cursor.
+	// The incumbent may have delivered more while that GET was in flight.
+	if first == nil {
+		c.confirmCredit(cursor)
+	}
 	if !fast || c.SlowSwitches() > 0 {
 		c.active.Store(int32(path))
 	}
@@ -79,6 +85,12 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 	// Each replacement has its own pace window. The first data frame
 	// primes the sample without charging its recovery time.
 	automatic := c.History != nil && c.SlowDownloadKbps == 0
+	var winner *liveWinner
+	var previous time.Time
+	if automatic && c.PreferH2 && first != nil && first.trialRTT > 0 {
+		winner = c.History.beginWinner(path)
+		defer c.History.withdraw(winner)
+	}
 	measure := automatic || c.SlowDownloadKbps > 0 && c.SlowSwitches() == 0
 	var start time.Time
 	var clock flowClock
@@ -117,6 +129,10 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 			}
 			timer.progress()
 			rate = pace{}
+			if winner != nil {
+				c.History.withdraw(winner)
+				winner = nil
+			}
 			continue
 		}
 		if size > pageSize {
@@ -129,7 +145,20 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
-		slow := measure && rate.observe(int(size), time.Since(start), c.SlowDownloadKbps)
+		// trialFrames emits the staged suffix in whole frames before
+		// the live body. It may prime the pace tracker, but its reads
+		// from memory never count toward a network sample.
+		var slow bool
+		if staged > 0 {
+			staged -= int(size)
+			rate.started = rate.started || size >= 4096
+		} else if measure {
+			slow = rate.observe(int(size), time.Since(start), c.SlowDownloadKbps)
+		}
+		var arrived time.Time
+		if winner != nil && size >= 4096 && rate.windows > 0 && rate.bytes == 0 {
+			arrived = time.Now()
+		}
 		if c.TraceDownload {
 			clock.finish()
 			if !resumeStart.IsZero() {
@@ -146,9 +175,20 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 			clock.finish()
 		}
 		// Retain completed windows on both sides of a transport change.
-		// The pool sees them only after the upload and DELETE also succeed.
+		// Durable history still requires the upload and DELETE to succeed.
 		if automatic && size >= 4096 && rate.windows >= 2 && rate.bytes == 0 {
 			c.samples[path] = rate.sample()
+		}
+		if !arrived.IsZero() {
+			// Require a full fresh window plus the preceding frame
+			// within one RTT, including any local backpressure.
+			deadline := previous.Add(first.trialRTT)
+			if rate.windows >= 2 && deadline.After(c.samples[path].at) && c.Active() == path {
+				c.History.mu.Lock()
+				winner.until = deadline
+				c.History.mu.Unlock()
+			}
+			previous = arrived
 		}
 		pos := c.received.Add(uint64(size))
 		if creditDue(pos-uint64(size), pos, c.confirmed.Load()) {
@@ -171,7 +211,14 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 		if slow && c.SlowSwitches() == 0 && c.canMove(path) {
 			return errSlow
 		}
-		timer.advance(automatic && size >= 4096 && rate.trickleWindows >= 2 && c.frameHedges.Load() == 0)
+		timer.advance(automatic && size >= 4096 && rate.trickleWindows >= 2 && c.hedgeWins.Load() == 0)
+		if automatic && c.PreferH2 && size >= 4096 && rate.bytes == 0 {
+			if rate.windows == 1 && rate.previous >= 1200*time.Millisecond {
+				timer.compareThroughput(rate.previous)
+			} else if rate.estimate >= time.Second {
+				timer.compareThroughput(rate.estimate)
+			}
+		}
 	}
 }
 
@@ -215,15 +262,22 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 				win.cancel()
 				win.response.Body.Close()
 			} else {
+				if win.path == path^2 && c.usesOpening(path) {
+					c.opening.transport.WithdrawOpening()
+				}
 				// The winner has staged a frame but has not delivered it.
-				nextHedge = c.received.Load() + hedgeSpacing
+				nextHedge = race.minCursor
 				tried = 1 << path
 				path, first = win.path, win
 				failures = nil
 				continue
 			}
 		}
+		if race.trialStop != nil {
+			race.trialStop()
+		}
 		if race.stop != nil {
+			race.stop()
 			// A losing overlap spends the budget, even across retries
 			// and lease renewals. Only the winning branch above rearms it.
 			nextHedge = 0
@@ -258,6 +312,7 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 			tried = 0
 		}
 		failures = errors.Join(failures, err)
+		tried |= race.spent
 		next, ok := c.retry(path, &tried)
 		if !ok {
 			return failures

@@ -198,3 +198,90 @@ func TestResumeHistory(t *testing.T) {
 		choose(i ^ 1)
 	}
 }
+
+// Two foreground pages arrive while the comparison is running. The next
+// reserve request must be a full spacing beyond the overlap's original GET.
+func TestTrialHedgeSpacing(t *testing.T) {
+	for _, gap := range []int{hedgeSpacing - 1, hedgeSpacing} {
+		t.Run(strconv.Itoa(gap), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const prefix = 4 * pageSize
+				cut := prefix + gap
+				payload := make([]byte, 13*pageSize)
+				for i := range payload {
+					payload[i] = byte(i % 251)
+				}
+				var paths [2]Path
+				var gets atomic.Int32
+				for i := range paths {
+					paths[i] = Path{Address: "localhost", Transport: roundTrip(func(q *http.Request) (*http.Response, error) {
+						res := &http.Response{TLS: testState(), ProtoMajor: 3 - i, StatusCode: 204, Header: make(http.Header), Body: http.NoBody}
+						if q.Method == "POST" {
+							return res, nil
+						}
+						res.Header.Set(flowHeader, flowVersion)
+						res.StatusCode = 200
+						var parts []io.Reader
+						add := func(d time.Duration, data []byte) {
+							parts = append(parts, &heldFrame{q.Context(), d, bytes.NewReader(data)})
+						}
+						var pos int
+						pages := func(end int, d time.Duration) {
+							for pos < end {
+								n := min(pageSize, end-pos)
+								add(d, binary.BigEndian.AppendUint32(nil, uint32(n)))
+								add(0, payload[pos:pos+n])
+								pos += n
+							}
+						}
+						n := gets.Add(1)
+						switch n {
+						case 1:
+							pages(len(payload), 575*time.Millisecond)
+						case 2:
+							time.Sleep(260 * time.Millisecond)
+							pos = prefix
+							pages(prefix+3*pageSize, 330*time.Millisecond)
+							pages(cut, 50*time.Millisecond)
+							add(0, binary.BigEndian.AppendUint32(nil, pageSize))
+							add(2*time.Second, payload[cut:cut+pageSize])
+							pos += pageSize
+							pages(len(payload), 0)
+						case 3:
+							pos = cut
+							pages(len(payload), 0)
+						default:
+							return nil, io.ErrUnexpectedEOF
+						}
+						want := []int{0, prefix, cut}[n-1]
+						if q.Method != "GET" || i != int((n-1)%2) || !strings.HasSuffix(q.URL.Path, "/flow"+partKey(uint64(want))) {
+							t.Error("wrong retry cursor")
+						}
+						add(0, binary.BigEndian.AppendUint32(nil, endFrame))
+						res.Body = io.NopCloser(io.MultiReader(parts...))
+						return res, nil
+					})}
+				}
+				c := NewClient(paths, 12*time.Second)
+				c.Stall = 4 * time.Second
+				c.History = new(PathHistory)
+				c.HedgeFrames, c.PreferH2, c.TraceDownload = true, true, true
+				for i := range paths {
+					c.ready[i].Store(true)
+					c.negotiated[i].Store(true)
+				}
+				ep := new(memory)
+				err := c.downloadFlow(t.Context(), ep)
+				synctest.Wait()
+				tries, wins, wait, _ := c.FrameHedges()
+				want, delay := uint64(1), int64(0)
+				if gap == hedgeSpacing {
+					want, delay = 2, 1000
+				}
+				if err != nil || !bytes.Equal(ep.dst.Bytes(), payload) || tries != want || wins != want || wait != delay || c.Stalls() != 0 || c.retries.Load() != 0 {
+					t.Fatalf("gap=%d err=%v tries=%d wins=%d wait=%d", gap, err, tries, wins, wait)
+				}
+			})
+		})
+	}
+}

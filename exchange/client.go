@@ -227,6 +227,16 @@ func (c *Client) open(ctx context.Context, prefix []byte) error {
 	done := make(chan trial, len(c.paths))
 	primary, early := c.StartPath()
 	early = early && len(prefix) > 0
+	// A previously slow standby may be eligible for a separate TCP
+	// connection. Let its paired QUIC prefix authenticate first. Configure
+	// the request-local transport before any opening goroutine can use it.
+	var prefixDone chan bool
+	if early && primary%2 == 0 && c.PreferH2 && c.SlowDownloadKbps == 0 {
+		if h, ok := c.paths[primary^1].Transport.(interface{ WaitForPrefix(<-chan bool) }); ok {
+			prefixDone = make(chan bool, 1)
+			h.WaitForPrefix(prefixDone)
+		}
+	}
 	// Keep the first authenticated response available if its peer is
 	// delayed or fails. Each IP gets an independent, bounded race.
 	var h2 [2]chan struct{}
@@ -270,12 +280,19 @@ func (c *Client) open(ctx context.Context, prefix []byte) error {
 	var failures error
 	if early {
 		err := c.start(ctx, primary, prefix)
+		if err != nil && (errors.Is(err, errRejected) || ctx.Err() != nil) {
+			// Terminal failures withdraw the pending standby immediately.
+			if prefixDone != nil {
+				close(prefixDone)
+			}
+			return err
+		}
+		if prefixDone != nil {
+			prefixDone <- err == nil
+		}
 		if err == nil {
 			c.started.Store(true)
 			return nil
-		}
-		if errors.Is(err, errRejected) || ctx.Err() != nil {
-			return err
 		}
 		c.retries.Add(1)
 		go func() { _, _, err := c.request(ctx, primary, "HEAD", "", nil, false); done <- trial{primary, err} }()
@@ -353,6 +370,11 @@ func (c *Client) upload(ctx context.Context, ep Endpoint, abort context.CancelCa
 	var tailErr error
 	var budget *uploadBudget
 	initialCharge := true
+	// TLS Finished and the first request can arrive as two local writes.
+	// Share one small-write allowance across the first pair after a
+	// negotiated managed prefix. Never replenish it while waiting.
+	const smallWrite = 1024
+	var splitLeft int
 	capacity := uploadFloor
 	if c.History != nil {
 		budget = &c.History.uploads
@@ -396,14 +418,19 @@ func (c *Client) upload(ctx context.Context, ep Endpoint, abort context.CancelCa
 		if size > 0 {
 			// A lone interactive write must not wait behind a bulk upload.
 			// Discard already-consumed bandwidth from earlier messages.
-			if budget != nil && size <= 1024 {
+			if budget != nil && size <= smallWrite {
 				for len(pending) > 0 && len(pending[0]) != 0 {
 					if e := wait(); e != nil {
 						return e
 					}
 				}
 			}
-			charge := budget != nil && (size > 1024 || len(pending) > 0)
+			charge := budget != nil && (size > smallWrite || len(pending) > 0)
+			if n == first && c.PreferH2 && c.first != nil && size < smallWrite {
+				splitLeft = smallWrite - size
+			} else if n == first+1 && size <= splitLeft {
+				charge = false
+			}
 			if charge {
 				var clock flowClock
 				if c.TraceDownload {

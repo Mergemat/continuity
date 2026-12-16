@@ -9,15 +9,16 @@ import (
 // Require two consecutive low-rate windows. Count time spent reading
 // network frames only. Ignore startup, heartbeats and sparse exchanges.
 type pace struct {
-	started        bool
-	bytes          int
-	wait           time.Duration
-	slow           bool
-	windows        int
-	totalBytes     int64
-	totalWait      time.Duration
-	slowWindows    int
-	trickleWindows int
+	started            bool
+	bytes              int
+	wait               time.Duration
+	slow               bool
+	windows            int
+	totalBytes         int64
+	totalWait          time.Duration
+	slowWindows        int
+	trickleWindows     int
+	previous, estimate time.Duration
 }
 
 const paceWindow = 96 << 10
@@ -46,6 +47,10 @@ func (p *pace) observe(size int, wait time.Duration, kbps int) bool {
 	}
 	slow := p.wait >= 500*time.Millisecond && float64(p.bytes)*8 < float64(kbps)*1000*p.wait.Seconds()
 	switchPath := slow && p.slow
+	// Estimate the faster of two consecutive network-only samples. A
+	// peer has to beat both, including the cost of getting back in sync.
+	window := p.wait * paceWindow / time.Duration(p.bytes)
+	p.previous, p.estimate = window, min(p.previous, window)
 	p.windows++
 	p.totalBytes += int64(p.bytes)
 	p.totalWait += p.wait
@@ -83,6 +88,8 @@ type PathHistory struct {
 	last       int
 	quickUntil time.Time
 	bulk       [4]bulkSample
+	live       [2]*liveWinner
+	nextTrial  time.Time
 	uploads    uploadBudget
 }
 
@@ -191,4 +198,30 @@ func (c *Client) slower(i int, now time.Time) bool {
 		return a.tryPeer && (!c.PreferH2 || i%2 == 0)
 	}
 	return b.kbps >= 1.5*a.kbps
+}
+
+// A throughput winner may guide new openings on its own address while
+// fresh bytes keep arriving. It never publishes an unfinished sample
+// into bulk.
+type liveWinner struct {
+	path  int
+	until time.Time
+}
+
+// Register the owner before reading. A superseded download can
+// finish or deliver more data without ever reclaiming the slot.
+func (h *PathHistory) beginWinner(path int) *liveWinner {
+	w := &liveWinner{path: path}
+	h.mu.Lock()
+	h.live[path/2] = w
+	h.mu.Unlock()
+	return w
+}
+
+func (h *PathHistory) withdraw(w *liveWinner) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.live[w.path/2] == w {
+		h.live[w.path/2] = nil
+	}
 }

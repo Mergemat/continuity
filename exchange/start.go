@@ -71,6 +71,9 @@ func (c *Client) forgetStart(i int, sent time.Time) {
 		h.mu.Lock()
 		if !h.startUntil[i].After(sent.Add(startLifetime)) {
 			h.startUntil[i] = time.Time{}
+			if w := h.live[i/2]; w != nil && w.path == i {
+				h.live[i/2] = nil
+			}
 		}
 		h.mu.Unlock()
 	}
@@ -95,6 +98,16 @@ func (c *Client) StartPath() (int, bool) {
 			continue
 		}
 		if c.usable(i) && (c.usesOpening(i) || now.Before(h.startUntil[i])) && !now.Before(h.until[i]) {
+			// Only refine an eligible managed opening at this address.
+			// An active transfer cannot grant or restore a capability.
+			if c.PreferH2 && c.SlowDownloadKbps == 0 && c.opening == nil {
+				j := i ^ 1
+				if w := h.live[i/2]; w != nil && w.path == j && now.Before(w.until) &&
+					c.usable(j) && c.paths[i].Address == c.paths[j].Address &&
+					now.Before(h.startUntil[j]) && !now.Before(h.until[j]) && !c.slower(j, now) {
+					return j, true
+				}
+			}
 			return i, true
 		}
 	}
@@ -105,6 +118,8 @@ type firstStream struct {
 	path     int
 	response *http.Response
 	cancel   context.CancelFunc
+	staged   int // undelivered payload already read by the hedge
+	trialRTT time.Duration
 }
 
 // Authenticate each replacement link normally. An interrupted POST may
@@ -160,7 +175,7 @@ func (c *Client) start(parent context.Context, i int, data []byte) error {
 		return errRejected
 	}
 	c.canAbort[i].Store(res.Header.Get("Exchange-Abort") == "1")
-	c.first = &firstStream{i, res, cancel}
+	c.first = &firstStream{path: i, response: res, cancel: cancel}
 	c.ready[i].Store(true)
 	c.negotiated[i].Store(true)
 	c.active.Store(int32(i))

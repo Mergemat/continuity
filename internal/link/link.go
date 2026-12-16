@@ -54,10 +54,11 @@ func http2Only() *http.Protocols {
 // Pool is scoped to one device and one pinned server. Each address gets
 // distinct TCP and QUIC pools and a matching TLS IP verification name.
 type Pool struct {
-	packets packetConnections
-	history exchange.PathHistory
-	paths   [][2]exchange.Path
-	close   []func()
+	packets  packetConnections
+	carriers [2]*carrier
+	history  exchange.PathHistory
+	paths    [][2]exchange.Path
+	close    []func()
 }
 
 func NewPool(ctx context.Context, cfg *tls.Config, d *net.Dialer, udp, tcp, alternate string) (*Pool, error) {
@@ -72,7 +73,9 @@ func NewPool(ctx context.Context, cfg *tls.Config, d *net.Dialer, udp, tcp, alte
 		tcfg.ServerName = a[1].Addr().String()
 		h2 := &http.Transport{TLSClientConfig: tcfg, Protocols: http2Only(), DialContext: d.DialContext, DisableCompression: true, IdleConnTimeout: 90 * time.Second}
 		h3 := &http3.Transport{TLSClientConfig: qcfg, DisableCompression: true}
-		pool.close = append(pool.close, h2.CloseIdleConnections)
+		shared := &carrier{Transport: h2, address: a[1].String()}
+		pool.carriers[len(pool.paths)] = shared
+		pool.close = append(pool.close, shared.close)
 		if d.Control != nil {
 			network, bind := "udp6", "[::]:0"
 			if a[0].Addr().Is4() {
@@ -108,11 +111,18 @@ func (p *Pool) Close() {
 }
 
 func (p *Pool) Client(timeout time.Duration) *exchange.Client {
+	pair := func(i int) [2]exchange.Path {
+		paths := p.paths[i]
+		if h2 := p.carriers[i]; h2 != nil && h2.Transport == paths[1].Transport {
+			paths[1].Transport = h2.next()
+		}
+		return paths
+	}
 	var c *exchange.Client
 	if len(p.paths) == 2 {
-		c = exchange.NewDualClient(p.paths[0], p.paths[1], timeout)
+		c = exchange.NewDualClient(pair(0), pair(1), timeout)
 	} else {
-		c = exchange.NewClient(p.paths[0], timeout)
+		c = exchange.NewClient(pair(0), timeout)
 	}
 	c.History = &p.history
 	return c
@@ -143,6 +153,7 @@ func (p *Pool) Stats(c *exchange.Client) map[string]any {
 		m["maxUploadQueueMs"] = c.UploadQueueWait()
 		m["bulkHeadStarts"] = c.BulkHeadStarts()
 		m["bulkHedges"] = c.BulkHedges()
+		m["speedChecks"], m["speedWins"] = c.SpeedChecks()
 		m["sameTransportWins"] = c.SameTransportWins()
 		resume := c.ResumeWaits()
 		m["maxH3ResumeMs"] = max(resume[0], resume[2])

@@ -546,9 +546,9 @@ A native packet client can opt in with `"udp_stream": true` and
 `"udp": true`. It excludes selective repeats and reply repair.
 The client checks the pinned server using authenticated `HEAD /packet`
 with `Continuity-UDP: 1` and a carrier-specific delivery identifier.
-HTTP/3 gets a 150 ms head start. Permission checks can run in parallel
-without allocating a session. The first matching grant supplies the
-initial transport and address.
+The standalone client gives HTTP/3 a 150 ms head start. The managed Mac
+client checks both transports in parallel. Permission checks allocate no
+session. The first matching grant supplies the initial transport and address.
 
 | Outer link | Delivery header value | Attachment |
 |---|---|---|
@@ -558,9 +558,12 @@ initial transport and address.
 The header name is `Continuity-UDP-Delivery`. Both the selected check
 and every attachment require an exact echo. Missing, repeated or
 conflicting confirmations fail. A native ordered opening also requires
-the server's session handle. A transport error allows one serial retry
-on the other carrier. The two attempts share six seconds. An explicit
-attachment rejection ends setup. There is no downgrade to datagrams.
+the server's session handle. A transport error allows one serial retry.
+On a single address this uses the other carrier. For a new association with
+two addresses, the client can spend up to a second checking the pinned
+routes again and retry on the first one that answers. The check and both
+attempts share six seconds. An explicit attachment rejection ends setup.
+The client never falls back to datagrams.
 
 Both carriers use the same device quota, opening IDs, epoch rules,
 destination policy and upstream sockets. This allows recovery on one
@@ -586,6 +589,14 @@ per second. It sends a probe after a quiet sample if any submitted
 packets remain unprobed. Receiving a reply and then losing a write
 in the same sample still triggers this check. The probe reply deadline
 is three seconds. Idle connections generate no periodic probes.
+
+Halfway through the deadline, an application that kept sending without
+a reply can use an existing HTTP/3 connection to the other address.
+The client asks for an authenticated grant on that connection. Only a
+matching grant while the original path is still silent can start an early
+handoff. A cold or unavailable alternate keeps the ordinary deadline.
+The check opens no new connection and sends no application data.
+
 A stalled HTTP/2 pool is replaced for new packet attachments only.
 Authenticated checks on fresh HTTP/2 and HTTP/3 can run together for
 up to two seconds within the recovery budget. Existing TCP sessions
@@ -662,16 +673,57 @@ The first frame of at least 4 KiB primes the measurement. Subsequent
 frames of at least 4 KiB contribute to windows of at least 96 KiB.
 Heartbeats and smaller frames taking at least 500 ms reset the windows.
 Each replacement stream starts new windows. Measurements exclude
-local writes and credit queue waits.
+local writes, credit queue waits and payload already buffered by a
+comparison. The last buffered frame can prime a fresh sample.
 
 After a successful session including DELETE, the pool can retain one
 rate per path for 30 seconds. The rate covers all complete windows of
 the measured stream. If its last two windows each took at least 500 ms,
 the next opening can give the other transport up to 120 ms of priority.
-A measured alternative needs at least 1.5 times the rate. A previously
-authenticated alternative with no recent sample gets one trial per
-slow sample. The same preference applies when choosing a warm path
-for the combined initial request. Neither path is disabled.
+A measured alternative needs at least 1.5 times the rate. An authenticated
+alternative with no recent sample can get one trial per slow sample.
+The managed Mac core requires evidence before it gives HTTP/3 priority
+over slow HTTP/2. The same preference applies to the combined initial
+request on a warm path. Both paths stay available.
+
+The managed Mac core can compare the active stream with a verified
+peer on the same IP while the download continues. It considers a first
+window taking at least 1.2 seconds per 96 KiB, or two consecutive windows
+each taking at least a second per 96 KiB. The other transport must have
+already negotiated cursor delivery. The core issues at most one comparison
+GET per download and one per four seconds across the pool.
+
+The main stream keeps delivering bytes. A comparison normally needs
+96 KiB of complete frames and a twofold lead over current progress.
+HTTP/2 can take several round trips to reach its steady rate. If early
+data justifies waiting longer, the core can compare up to 224 KiB within
+two seconds. A sample of at least 144 KiB can qualify with a 1.5-fold
+lead. A verified end marker can shorten a sample to 32 KiB. The decision
+also includes the cost of catching up. A losing comparison costs bandwidth
+and may slow a shared link. No second connection to the destination opens.
+
+New connections need not wait for the whole download to finish. Once
+the winning stream delivers two fresh windows, a window delivered
+within one observed request round trip can guide new openings on
+that IP for the remaining fraction of the round trip (at most 450 ms).
+A new window can refresh this hint. A heartbeat, stream exit or loss
+of access to the transport clears it. The hint cannot bypass a recent
+failure or change the saved rate before the session completes.
+
+If HTTP/3 won a comparison of at least 96 KiB against HTTP/2, the old
+TCP connection may still have a backlog. For the next eight seconds a
+new HTTP/3 opening can use a separate HTTP/2 connection for its usual
+standby HEAD. It waits up to 600 ms for the HTTP/3 response first.
+A timely success keeps the original standby. A delay or transport error
+can trigger one extra TLS connection per address in that interval.
+Requests to the same address can share it after a successful HEAD.
+
+The extra connection uses the original interface, gateway certificate
+and client identity. Its standby HEAD has a three-second budget. A
+transport failure can retry that empty HEAD on the original connection
+with the same session ID. A rejection or caller cancellation ends the
+attempt. No extra upload or new connection to the destination is needed.
+The extra handshake can cost time and bandwidth if both paths are slow.
 
 Two consecutive windows of at least two seconds each also allow
 [earlier recovery of an incomplete frame](EXCHANGE.md#overlapping-a-cursor-read).
@@ -718,13 +770,14 @@ For streaming sessions, use these fields to distinguish where time went.
 | `frameTimeouts` | Early stalls with part of a frame buffered. Included in `stalls`. |
 | `replayTimeouts` | Incomplete frames reaching the full timeout on a retry before any new payload was delivered. Separate from early stalls. |
 | `bulkHeadStarts` | Opening HEAD requests delayed by recent bulk transfer measurements. |
-| `bulkHedges` | Subset of `frameHedges` launched early after two very slow windows. |
-| `frameHedges` | Extra cursor GETs started during partial frames. Another requires a win and 224 KiB of new local delivery. |
-| `hedgeWins` | Complete replacement frames selected before the ordinary timeout. These count separately from retries and stalls. |
+| `bulkHedges` | Subset of `frameHedges` used to compare delivery rates or recover an incomplete frame early after two very slow windows. |
+| `speedChecks`, `speedWins` | Sustained speed comparisons and the subset that moved the download to the faster transport. A win describes that sample only. The download can still fail later. |
+| `frameHedges` | Extra cursor GETs for partial frames, missed heartbeats or slow delivery. A failed rate comparison leaves partial-frame recovery available. |
+| `hedgeWins` | Verified replacement reads selected by the watchdog. These count separately from retries and stalls. |
 | `sameTransportWins` | Subset of `hedgeWins` that opened a fresh request on the current transport after comparing recent successful reads. |
-| `hedgeWaitMs` | For the most recent win, time from the first fragment to launching the extra GET. |
-| `maxH3ResumeMs`, `maxH2ResumeMs` | Longest successful recovery GET per transport across both addresses, from dispatch through the first complete data frame. Includes winning overlaps and ordinary retries. Excludes initial opens, renewals, failed reads and time writing locally. |
-| `hedgeReadMs` | For the most recent win, time from launch through staging the first verified frame. Includes scheduling, response headers and payload. |
+| `hedgeWaitMs` | For the latest win, time to launch from the first fragment or last delivery after a missed heartbeat. Zero for a speed comparison. |
+| `maxH3ResumeMs`, `maxH2ResumeMs` | Longest successful recovery GET per transport across both addresses, from dispatch through the first complete frame or a winning comparison sample. Includes winning overlaps and ordinary retries. Excludes initial opens, renewals, failed reads and time writing locally. |
+| `hedgeReadMs` | For the most recent win, time from launch through staging the verified frame or comparison sample. Includes scheduling, response headers and payload. |
 | `maxFrameReadMs` | Longest wait for a frame, including header, body and any wait for the sender. Includes interrupted reads and heartbeats. |
 | `maxLocalWriteMs` | Longest time writing a complete data frame to the local endpoint. |
 | `maxCreditQueueMs` | Longest wait for room in the local queue of credit updates. This excludes the remote response. |

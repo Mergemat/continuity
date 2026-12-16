@@ -15,8 +15,11 @@ type watchdog struct {
 	timer         *time.Timer
 	last          time.Time
 	partial       time.Time
+	delivered     time.Time
+	reserveUntil  time.Time
 	fragmentBytes int
 	slowBulk      bool
+	comparing     bool
 	race          *frameRace
 	fired         bool
 	replaying     bool
@@ -74,9 +77,10 @@ func (w *watchdog) enableRecovery(race *frameRace) {
 	}
 }
 
-func (w *watchdog) progress() { w.advance(false) }
+func (w *watchdog) progress()             { w.mark(false, false) }
+func (w *watchdog) advance(slowBulk bool) { w.mark(slowBulk, true) }
 
-func (w *watchdog) advance(slowBulk bool) {
+func (w *watchdog) mark(slowBulk, data bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.fired {
@@ -87,6 +91,11 @@ func (w *watchdog) advance(slowBulk bool) {
 	w.fragmentBytes = 0
 	w.slowBulk = slowBulk
 	w.last = time.Now()
+	w.reserveUntil = time.Time{}
+	w.delivered = time.Time{}
+	if data {
+		w.delivered = w.last
+	}
 	if w.timer == nil {
 		w.timer = time.AfterFunc(w.interval, w.tick)
 	} else {
@@ -132,6 +141,20 @@ func (w *watchdog) pause() {
 	w.timer.Stop()
 }
 
+// An early response can fail before or after the ordinary stall deadline.
+// Stop extending the wait as soon as its request has finished.
+func (w *watchdog) finishReserve() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.reserveUntil.IsZero() && !w.last.IsZero() && !w.fired && time.Since(w.last) >= w.interval {
+		if !time.Now().Before(w.reserveUntil) {
+			w.race.spent = 1 << (w.path ^ 2)
+		}
+		w.timer.Reset(0)
+	}
+	w.reserveUntil = time.Time{}
+}
+
 func (w *watchdog) hasReserve() bool {
 	if w.client.prefixWatch.Load() == w {
 		return w.client.prefixStandby(w.path)
@@ -166,6 +189,15 @@ func (w *watchdog) tick() {
 		limit = w.client.timeout
 	}
 	left := limit - now.Sub(w.last)
+	// The normal same-transport retry is already in flight. Let it use
+	// its ordinary timeout from dispatch while the original can still
+	// win. Never cancel and resend it just because four seconds elapsed.
+	if left <= 0 && !w.reserveUntil.IsZero() && w.partial.IsZero() && w.otherFamily() {
+		left = w.reserveUntil.Sub(now)
+		if left <= 0 {
+			w.race.spent = 1 << (w.path ^ 2)
+		}
+	}
 	if !w.partial.IsZero() && (limit < w.client.timeout || w.replaying && w.hasReserve()) {
 		frameLeft := w.interval - now.Sub(w.partial)
 		if frameLeft <= 0 {
@@ -173,6 +205,8 @@ func (w *watchdog) tick() {
 			return
 		}
 		left = w.hedge(now, min(left, frameLeft))
+	} else if w.partial.IsZero() && left > 0 && limit < w.client.timeout {
+		left = w.missedHeartbeat(now, left)
 	}
 	// A callback that raced a reset must respect the newer timestamp.
 	if left > 0 {

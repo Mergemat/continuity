@@ -13,6 +13,8 @@ func (c *Client) SameTransportWins() uint64 { return c.timings.sameTransportWins
 type flowTimings struct {
 	bulkHeadStarts       atomic.Uint64
 	bulkHedges           atomic.Uint64
+	speedChecks          atomic.Uint64
+	speedWins            atomic.Uint64
 	sameTransportWins    atomic.Uint64
 	frame, write, credit atomic.Int64
 	uploadQueue          atomic.Int64
@@ -51,7 +53,8 @@ func (f *flowClock) finish() {
 }
 
 // ResumeWaits reports the longest successful recovery GET on each path,
-// from dispatch to the first complete data frame. Exclude initial opens,
+// from dispatch through the first complete frame or winning speed
+// sample. Exclude initial opens,
 // renewals, failed attempts and time spent writing to the local endpoint.
 func (c *Client) ResumeWaits() (ms [4]int64) {
 	for i := range ms {
@@ -71,6 +74,12 @@ func (c *Client) recordResume(path int, start time.Time) {
 // BulkHedges counts early reserve requests on sustained slow downloads.
 // These requests are included in FrameHedges.
 func (c *Client) BulkHedges() uint64 { return c.timings.bulkHedges.Load() }
+
+// SpeedChecks counts comparisons and the subset that changed transports.
+// An ordinary retry or a later partial-frame recovery is not a speed win.
+func (c *Client) SpeedChecks() (checks, wins uint64) {
+	return c.timings.speedChecks.Load(), c.timings.speedWins.Load()
+}
 
 // BulkHeadStarts counts opening requests deferred by recent transfer rates.
 func (c *Client) BulkHeadStarts() uint64 { return c.timings.bulkHeadStarts.Load() }
