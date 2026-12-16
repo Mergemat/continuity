@@ -21,10 +21,13 @@ import (
 )
 
 func main() {
-	if len(os.Args) != 4 || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" {
+	if len(os.Args) != 5 || os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" {
 		log.Fatal("only for test-gateway.sh on a GitHub-hosted runner")
 	}
-	dir, address := os.Args[1], os.Args[2]
+	dir, address, port := os.Args[1], os.Args[2], os.Args[4]
+	if port != "18443" && port != "18444" {
+		log.Fatal("expected a gateway test port")
+	}
 	lo, err := net.InterfaceByName("lo")
 	if err != nil {
 		log.Fatal(err)
@@ -36,7 +39,7 @@ func main() {
 	for _, addr := range addrs {
 		if address == "192.0.2.241" && addr.String() == address+"/32" ||
 			address == "2001:db8::241" && addr.String() == address+"/128" {
-			check(dir, address, os.Args[3] == "true")
+			check(dir, address, port, os.Args[3] == "true")
 			return
 		}
 	}
@@ -46,7 +49,7 @@ func main() {
 	log.Fatal("expected the test IPv4 alias on lo")
 }
 
-func check(dir, address string, allPorts bool) {
+func check(dir, address, port string, allPorts bool) {
 	tlsConfig, _, err := identity.Load(filepath.Join(dir, "device"), []string{filepath.Join(dir, "gateway.pem")}, false)
 	if err != nil {
 		log.Fatal(err)
@@ -67,7 +70,7 @@ func check(dir, address string, allPorts bool) {
 		proto    int
 		delivery string
 	}{{h2, 2, link.UDPDeliveryH2}, {h3, 3, link.UDPDeliveryStream}} {
-		req, err := http.NewRequestWithContext(ctx, http.MethodHead, "https://"+net.JoinHostPort(address, "18443")+"/packet", nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodHead, "https://"+net.JoinHostPort(address, port)+"/packet", nil)
 		if err != nil {
 			log.Fatal(err)
 		}

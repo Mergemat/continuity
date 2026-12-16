@@ -250,8 +250,8 @@ if any(state.glob(".upgrade-*")):
     raise SystemExit("upgrade left an outstanding recovery record")
 PY
     # Both H2 and H3 must grant exactly the original device's port policy.
-    ./probe "$work" "$ip" "$all_ports"
-    if [[ -n $alternate ]]; then ./probe "$work" "$alternate" "$all_ports"; fi
+    ./probe "$work" "$ip" "$all_ports" "$port"
+    if [[ -n $alternate ]]; then ./probe "$work" "$alternate" "$all_ports" "$port"; fi
 }
 
 require_fresh
@@ -309,6 +309,9 @@ printf '%s\n' 'Gateway provision, pinned retries, rollback, upgrade and both tra
 # transform or upgrade a single-address installation to create a pair.
 remove_gateway
 install_started=false
+# The standalone gateway may still have TCP connections in TIME_WAIT.
+# Give the new pair a fresh port and keep the normal bind checks intact.
+port=18444
 require_fresh
 addresses=$(ip -o -6 address show to "$ipv6/128")
 [[ -z $addresses ]] || fail 'the IPv6 test address is in use'
