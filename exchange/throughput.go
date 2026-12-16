@@ -3,6 +3,7 @@ package exchange
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"time"
 )
@@ -10,15 +11,18 @@ import (
 // Compare two already authenticated routes when the current download
 // is making progress too slowly for a silence timeout to help. The
 // original stream keeps delivering bytes until its peer proves faster.
-// Try at most once, and never overlap an ordinary partial-frame hedge.
+// Spend at most one payload GET, never overlapping a partial-frame hedge.
 // Neither a slow peer nor a missing one can stall foreground reads.
 func (w *watchdog) compareThroughput(estimate time.Duration) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	c, h := w.client, w.race
 	pos := c.received.Load()
-	if w.fired || w.last.IsZero() || !h.eligible(pos) || !c.canMove(w.path) ||
-		c.frameHedges.Load() != 0 || c.timings.speedChecks.Load() != 0 {
+	if w.fired || w.comparing || w.last.IsZero() || !h.eligible(pos) || !c.canMove(w.path) ||
+		c.frameHedges.Load() != 0 || h.parent.Err() != nil {
+		return
+	}
+	if c.timings.speedChecks.Load() != 0 && (w.retryReceipt == 0 || pos < w.retryReceipt || estimate < time.Second) {
 		return
 	}
 	peer := w.path ^ 1
@@ -36,6 +40,7 @@ func (w *watchdog) compareThroughput(estimate time.Duration) {
 	history.nextTrial = now.Add(4 * time.Second)
 	history.mu.Unlock()
 	ctx, cancel := context.WithCancel(h.parent)
+	w.retryReceipt = 0
 	h.trialStop = cancel
 	w.comparing = true
 	c.timings.speedChecks.Add(1)
@@ -56,6 +61,15 @@ func (w *watchdog) checkPeer(ctx context.Context, path int, pos uint64, window t
 	defer cancel()
 	_, status, err := c.request(probe, path, "POST", "/flow"+partKey(pos), nil, false)
 	if err != nil || status != 204 || probe.Err() != nil {
+		// A busy peer can miss the short receipt without ever receiving a GET.
+		// A later serious slowdown may try one new cumulative cursor under
+		// the same pool budget. Never retry rejection or a canceled parent.
+		if window < time.Second && status == 0 && probe.Err() == context.DeadlineExceeded &&
+			errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			w.mu.Lock()
+			w.retryReceipt = pos + 2*paceWindow
+			w.mu.Unlock()
+		}
 		return 0, false
 	}
 	rtt := time.Since(sent)

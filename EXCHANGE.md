@@ -198,8 +198,10 @@ of delivery, then 384 KiB boundaries. The four outstanding updates
 can then cover 1.5 MiB before a response arrives. A validated
 POST or cursor GET response confirms all earlier offsets. An older,
 already covered update can be skipped or lose its response without
-forcing a path change. Local delivery alone never proves confirmation.
-An explicit rejection still fails the transfer.
+forcing a path change. If an older update times out while a higher
+cumulative update is already queued, the newer one can still finish.
+This never advances confirmed credit or sends an extra request. A timeout
+of the newest update or an explicit rejection still fails the transfer.
 
 The client advances the cursor only after writing a whole frame to the
 local endpoint. A truncated frame can be discarded and fetched again on
@@ -285,6 +287,20 @@ also bounds assembly of a single incomplete frame on the retry. A
 trickle of fragments cannot postpone it indefinitely. Exhausting the
 deadline consumes the existing retry budget for that cursor.
 
+For a managed HTTP/3 and HTTP/2 pair on one address, two consecutive
+timeouts can leave a working destination stranded. If HTTP/3 delivered
+at least 1 KiB before timing out, and HTTP/2 then times out without
+advancing that cursor, the client may return once to HTTP/3. This uses
+the same single fallback as retirement of a standby connection. A
+rejection, user cancellation, or a disabled path cannot trigger it.
+The target session and committed offset stay the same.
+
+On that return, after the first committed frame, four seconds of silence
+still trigger recovery. A frame with at least 1 KiB of payload may take
+up to eight seconds from its first header byte to assemble, capped by
+the request timeout. Renewing on the same carrier keeps that limit. It
+does not replenish the fallback.
+
 After local delivery and credit enqueue, the next frame again qualifies
 for early recovery. Headers and heartbeats do not move the cursor.
 Local write errors still terminate the transfer without replay.
@@ -316,6 +332,8 @@ normally sends a heartbeat every two seconds. The reserve must have
 already authenticated and negotiated cursor delivery over the same
 transport. A heartbeat clears the trigger. Local backpressure, ordinary
 idle time, partial frames and an earlier overlapping GET disqualify it.
+A speed comparison blocks this reserve while active. A completed
+receipt alone has not used the overlapping GET.
 The first stream stays open. This request uses the time normally
 allowed for the same-transport retry, starting when the GET leaves.
 An unanswered request consumes that attempt.

@@ -179,21 +179,30 @@ func TestMissedHeartbeat(t *testing.T) {
 }
 
 // A comparison in progress excludes an early family GET and vice versa.
-// Even a failed comparison has already spent the optional trial.
+// A failed comparison GET spends the slot. A receipt alone does not.
 func TestMissedHeartbeatComparison(t *testing.T) {
-	for _, mode := range []string{"during", "after", "family first"} {
+	for _, mode := range []string{"during", "after", "family first", "receipt timeout"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				var attempts, closed atomic.Int32
+				var timedOut atomic.Bool
 				var paths [4]Path
 				want := 0
-				if mode == "family first" {
+				if mode == "family first" || mode == "receipt timeout" {
 					want = 3
 				}
 				for i := range paths {
 					paths[i] = Path{Address: [2]string{"127.0.0.1:443", "[::1]:443"}[i/2], Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+						if mode == "receipt timeout" && r.Method == "POST" {
+							if i != 0 || !strings.HasSuffix(r.URL.Path, "/flow/7") {
+								t.Error("unexpected receipt", i)
+							}
+							<-r.Context().Done()
+							timedOut.Store(true)
+							return nil, r.Context().Err()
+						}
 						if i != want || !strings.HasSuffix(r.URL.Path, "/flow/7") {
 							t.Error("unexpected comparison", i)
 						}
@@ -226,7 +235,7 @@ func TestMissedHeartbeatComparison(t *testing.T) {
 					time.Sleep(2600 * time.Millisecond)
 				}
 				w.compareThroughput(2 * time.Second)
-				if mode == "after" {
+				if mode == "after" || mode == "receipt timeout" {
 					time.Sleep(3200 * time.Millisecond)
 				} else {
 					time.Sleep(400 * time.Millisecond)
@@ -234,6 +243,9 @@ func TestMissedHeartbeatComparison(t *testing.T) {
 				w.pause()
 				cancel()
 				synctest.Wait()
+				if mode == "receipt timeout" && !timedOut.Load() {
+					t.Fatal("missing receipt timeout")
+				}
 				if attempts.Load() != 1 || closed.Load() != 1 || c.frameHedges.Load() != 1 {
 					t.Fatal("unexpected overlap", attempts.Load(), closed.Load(), c.frameHedges.Load())
 				}

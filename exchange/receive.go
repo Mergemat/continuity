@@ -49,7 +49,20 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 	// in reserve at the same cursor. Use the normal stall limit
 	// for the intervening alternative, not the final request.
 	timer := c.watchRequest(path, fast || race != nil && race.reserved, cancel, initial && fast && first == nil && cursor == 0)
-	defer timer.pause()
+	if race != nil && race.returned {
+		timer.markReturn()
+	}
+	var closeBody io.ReadCloser
+	defer func() {
+		// Closing a body can itself block. Only time spent waiting for
+		// the response can qualify the next recovery attempt.
+		if timer.pause() && race != nil {
+			race.timedOut = race.winner == nil
+		}
+		if closeBody != nil {
+			closeBody.Close()
+		}
+	}()
 	var res *http.Response
 	var resumeStart time.Time
 	if first != nil {
@@ -72,7 +85,7 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 		if err != nil {
 			return err
 		}
-		defer res.Body.Close()
+		closeBody = res.Body
 	}
 	if !validFlow(res) {
 		return errRejected
@@ -226,6 +239,7 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 			}
 			select {
 			case updates <- pos:
+				c.queuedCredit.Store(pos)
 				if c.TraceDownload {
 					clock.finish()
 				}
@@ -294,11 +308,19 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 		path = first.path
 	}
 	var history resumeHistory
-	var moved bool
+	var moved, lastQUIC, returning bool
 	nextHedge := uint64(1) // require a committed prefix
 	for initial := true; ; initial = false {
 		before := c.received.Load()
-		race := frameRace{parent: ctx, minCursor: nextHedge, history: &history, reserved: fallback >= 0 && c.usable(fallback) && c.compatible(fallback)}
+		race := frameRace{
+			parent: ctx, minCursor: nextHedge, history: &history,
+			reserved: fallback >= 0 && c.usable(fallback) && c.compatible(fallback),
+			returned: returning,
+		}
+		// Evidence for the final retry applies only to the immediately
+		// following request. A new uplink or hedge invalidates it.
+		afterQUIC := lastQUIC
+		lastQUIC, returning = false, false
 		var retryBy time.Time
 		if tried != 0 && (c.uplink != nil || len(c.paths) == 4 && c.PreferH2) && first == nil {
 			retryBy = time.Now().Add(c.timeout)
@@ -389,10 +411,16 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 			continue
 		}
 		if err == errRotate {
+			// Renewal on the same carrier preserves its frame deadline,
+			// but never grants another attempt.
 			fallback = -1
-			path = c.Active()
-			failures = nil
-			tried = 0
+			next := c.Active()
+			returning = race.returned && next == path
+			path = next
+			if !race.returned || c.received.Load() != before {
+				failures = nil
+				tried = 0
+			}
 			continue
 		}
 		// Each newly delivered prefix establishes a new recovery point.
@@ -422,6 +450,16 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 			continue
 		}
 		next, ok := c.retry(path, &tried)
+		// Both stream watchdogs must have expired at the same cursor.
+		// Spend the existing spare-carrier fallback at most once per
+		// download. Never reopen the destination or replay an upload.
+		if !withdrawn && race.timedOut {
+			delivered := c.received.Load() - before
+			lastQUIC = ok && path == 0 && next == 1 && c.canReturnToQUIC(delivered)
+			if !ok && afterQUIC && path == 1 && delivered == 0 && c.ready[0].Load() && c.negotiated[0].Load() {
+				fallback, withdrawn, returning = 0, true, true
+			}
+		}
 		if !ok && fallback >= 0 && c.usable(fallback) && c.compatible(fallback) {
 			c.retries.Add(1)
 			c.redials.Add(1)
@@ -479,6 +517,13 @@ func (c *Client) acknowledge(ctx context.Context, updates <-chan uint64, stop co
 				continue
 			}
 			if _, _, err := c.doWithCredit(ctx, "POST", "/flow"+partKey(pos), nil, pos); err != nil {
+				// A newer cumulative POST can be in flight while a delayed
+				// response to an older one times out. Keep the newer worker
+				// responsible for failure. Never infer confirmation from a send.
+				if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) &&
+					!errors.Is(err, errRejected) && c.queuedCredit.Load() > pos {
+					continue
+				}
 				stop(err)
 				return
 			}

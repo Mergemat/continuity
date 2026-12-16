@@ -690,13 +690,20 @@ over slow HTTP/2. The same preference applies to the combined initial
 request on a warm path. Both paths stay available.
 
 The managed Mac core can test a verified transport at the same IP
-while the original stream keeps delivering bytes. It does this once
-per download at most, with four seconds between tests across the pool.
-The first step is an empty receipt for data already written. A slow
+while the original stream keeps delivering bytes. It can try at most
+one payload GET per download for this comparison. Each attempt starts
+with an empty receipt for data already written. Attempts across the
+pool must start at least four seconds apart. A slow
 receipt or more than 96 KiB of new delivery cancels the test. At exactly
 96 KiB, only the sustained HTTP/3 test can continue, and only if the
 receipt took at least half the previous window. This lets one delayed
 burst through while avoiding duplicate traffic on a recovering link.
+
+If the short 390 ms receipt expires without a response, a later slowdown
+on the same stream can trigger one more empty receipt. At least 192 KiB
+must have arrived since the first attempt, and the new measured time
+per 96 KiB must be at least one second. The new receipt carries the
+current cursor. Rejection and cancellation cannot trigger this retry.
 
 Two situations can trigger the test.
 
@@ -804,7 +811,7 @@ For streaming sessions, use these fields to distinguish where time went.
 | `replayTimeouts` | Incomplete frames reaching the full timeout on a retry before any new payload was delivered. Separate from early stalls. |
 | `bulkHeadStarts` | Opening HEAD requests delayed by recent bulk transfer measurements. |
 | `bulkHedges` | Subset of `frameHedges` used to compare delivery rates or recover an incomplete frame early after two very slow windows. |
-| `speedChecks`, `speedWins` | Sustained speed comparisons and the subset that moved the download to the faster transport. A win describes that sample only. The download can still fail later. |
+| `speedChecks`, `speedWins` | Comparison attempts, including a possible second receipt, and the subset that moved the download to the faster transport. A win describes that sample only. The download can still fail later. |
 | `frameHedges` | Extra cursor GETs for partial frames, missed heartbeats or slow delivery. A failed rate comparison leaves partial-frame recovery available. |
 | `hedgeWins` | Verified replacement reads selected by the watchdog. These count separately from retries and stalls. |
 | `sameTransportWins` | Subset of `hedgeWins` that opened a fresh request on the current transport after comparing recent successful reads. |

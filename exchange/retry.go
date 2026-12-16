@@ -1,5 +1,7 @@
 package exchange
 
+import "time"
+
 // A retry budget belongs to an individual request or a stream cursor.
 // Prevent looping when two stale, previously verified paths both fail.
 type attempts uint8
@@ -22,6 +24,17 @@ func (c *Client) hasReserve(i int) bool {
 		}
 	}
 	return false
+}
+
+// The managed packet client orders each pair [HTTP/3, HTTP/2]. Only
+// remember QUIC after at least 1 KiB reached the local socket on this
+// attempt. Dual addresses have a separate recovery budget.
+func (c *Client) canReturnToQUIC(delivered uint64) bool {
+	return delivered >= 1024 && c.PreferH2 && c.History != nil && c.HedgeFrames &&
+		c.SlowDownloadKbps == 0 && c.Stall == 4*time.Second && c.Streaming() &&
+		len(c.paths) == 2 && c.paths[0].Address == c.paths[1].Address &&
+		c.usable(0) && c.ready[0].Load() && c.negotiated[0].Load() &&
+		c.ready[1].Load() && c.negotiated[1].Load()
 }
 
 func (c *Client) retry(i int, tried *attempts) (int, bool) {

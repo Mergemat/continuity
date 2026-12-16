@@ -20,11 +20,13 @@ type watchdog struct {
 	fragmentBytes int
 	slowBulk      bool
 	comparing     bool
+	retryReceipt  uint64 // earliest cursor for one retry after a short receipt timeout
 	untilCursor   uint64
 	caughtUp      chan struct{}
 	race          *frameRace
 	fired         bool
 	replaying     bool
+	returned      bool // a final cursor return keeps its own deadlines even if the peer goes away
 	checkUploads  bool
 	interval      time.Duration
 	client        *Client
@@ -51,6 +53,14 @@ func (c *Client) watchInterval(i int, fast bool, cancel context.CancelFunc, chec
 	w.replaying = !fast && c.Stall > 0 && c.Stall < c.timeout
 	w.progress()
 	return w
+}
+
+// Record the return before the request goes out. The first complete
+// frame still gets the normal replay budget, with no speculation.
+func (w *watchdog) markReturn() {
+	w.mu.Lock()
+	w.returned = true
+	w.mu.Unlock()
 }
 
 // A retry has the full silence deadline until its first data frame is
@@ -113,6 +123,17 @@ func (w *watchdog) mark(slowBulk, data bool) {
 	}
 }
 
+// The alternate has already failed to deliver a single frame in the
+// full request timeout. On the one return to the previous stream, keep
+// the silence deadline but allow a progressing frame twice as long to
+// assemble. A trickle still cannot move this absolute deadline.
+func (w *watchdog) frameLimit() time.Duration {
+	if w.returned && w.fragmentBytes >= 4+1024 {
+		return min(w.client.timeout, 2*w.interval)
+	}
+	return w.interval
+}
+
 // One frame may require many socket reads. Update the silence clock,
 // but keep a fixed start for the first byte of an uncommitted frame.
 // The existing timer is already scheduled no later than either deadline.
@@ -131,7 +152,7 @@ func (w *watchdog) fragment(n int) {
 		if w.slowBulk && w.race.eligible(w.client.received.Load()) {
 			w.timer.Reset(w.hedgeDelay())
 		}
-	} else if (w.interval < w.client.timeout || w.replaying) && !now.Before(w.partial.Add(w.interval)) && w.hasReserve() {
+	} else if (w.interval < w.client.timeout || w.replaying) && !now.Before(w.partial.Add(w.frameLimit())) && (w.returned || w.hasReserve()) {
 		// A standby may have authenticated since the timer last ran.
 		w.expire(true)
 		return
@@ -139,12 +160,13 @@ func (w *watchdog) fragment(n int) {
 	w.last = now
 }
 
-func (w *watchdog) pause() {
+func (w *watchdog) pause() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.retireHedge()
 	w.last = time.Time{}
 	w.timer.Stop()
+	return w.fired
 }
 
 // An early response can fail before or after the ordinary stall deadline.
@@ -180,7 +202,7 @@ func (w *watchdog) tick() {
 		w.interval = w.client.timeout
 	}
 	limit := w.interval
-	if limit < w.client.timeout && !w.hasReserve() {
+	if limit < w.client.timeout && !w.returned && !w.hasReserve() {
 		// A still-borrowed authenticated exchange has a distinct pinned pool
 		// for its existing same-path retry. Only shorten complete silence.
 		// Do not hedge or impose a frame deadline on a progressing body.
@@ -204,8 +226,8 @@ func (w *watchdog) tick() {
 			w.race.spent = 1 << (w.path ^ 2)
 		}
 	}
-	if !w.partial.IsZero() && (limit < w.client.timeout || w.replaying && w.hasReserve()) {
-		frameLeft := w.interval - now.Sub(w.partial)
+	if !w.partial.IsZero() && (w.returned || limit < w.client.timeout || w.replaying && w.hasReserve()) {
+		frameLeft := w.frameLimit() - now.Sub(w.partial)
 		if frameLeft <= 0 {
 			w.expire(true)
 			return

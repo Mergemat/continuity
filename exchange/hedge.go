@@ -37,6 +37,8 @@ func (s *resumeHistory) choose(path int, now time.Time, limit time.Duration) int
 // locally, acknowledges new data or changes the selected path. The main
 // download goroutine owns the winner after the watchdog has stopped.
 type frameRace struct {
+	timedOut   bool // request watchdog fired without a winning stream
+	returned   bool // resumed the working path after both carriers timed out
 	reserved   bool
 	parent     context.Context
 	minCursor  uint64
@@ -67,12 +69,13 @@ func (w *watchdog) hedgeDelay() time.Duration {
 
 // Data delivery arms a single early cursor GET if the next two-second
 // heartbeat is overdue. A heartbeat, headers or idle time alone never
-// arm it. Existing partial-frame and throughput races take precedence.
+// arm it. An active comparison or any prior overlapping GET excludes it.
+// A completed receipt by itself has not used that GET.
 func (w *watchdog) missedHeartbeat(now time.Time, left time.Duration) time.Duration {
 	c, h := w.client, w.race
 	if w.delivered.IsZero() || w.comparing || w.interval != 4*time.Second || !c.PreferH2 ||
 		!h.eligible(c.received.Load()) || c.frameHedges.Load() != 0 ||
-		h.trialStop != nil || h.parent.Err() != nil || !w.otherFamily() {
+		h.parent.Err() != nil || !w.otherFamily() {
 		return left
 	}
 	if due := 2950*time.Millisecond - now.Sub(w.delivered); due > 0 {

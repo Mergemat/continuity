@@ -39,6 +39,7 @@ type Client struct {
 	received         atomic.Uint64
 	preview          atomic.Pointer[previewCredit]
 	confirmed        atomic.Uint64    // cumulative download credit verified by the gateway
+	queuedCredit     atomic.Uint64    // newest cumulative POST handed to the credit workers
 	resumedFrame     [2]atomic.Uint64 // first committed cursor of the latest H2 retry
 	restored         atomic.Int32     // restored path + 1 until the first credit receipt
 	// Stall is an optional first-attempt progress timeout. Set it before
