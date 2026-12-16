@@ -38,6 +38,11 @@ to a network observer. The cursor and offset are inside TLS. The core
 keeps recent delivery rates and route availability in memory for the
 current device pool, without retaining a list of destinations.
 
+When you change networks the Mac can contact the paired gateway through
+both interfaces briefly. Each network can observe its own connection.
+The gateway can link the two addresses through the same device
+certificate and session. The interface name and index stay on the Mac.
+
 The gateway suppresses per-connection HTTP library logs, which can contain
 peer addresses and handshake details. Service failures still reach the operator.
 The VPS host, operating system and network can record their own traffic metadata.

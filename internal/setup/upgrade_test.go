@@ -89,6 +89,13 @@ func TestUpgradeLocal(t *testing.T) {
 	}
 }
 
+func TestUpgradeReleaseMatchesInstaller(t *testing.T) {
+	if strings.Count(installer, "\ntarget_release = '") != 1 ||
+		!strings.Contains(installer, "\ntarget_release = '"+upgradeRelease+"'\n") {
+		t.Fatal("gateway upgrade target in remote.sh must match upgradeRelease")
+	}
+}
+
 func TestGatewayUpgrade(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("requires Python 3")

@@ -78,8 +78,9 @@ with a verified opening. It waits up to 2 ms for local bytes. A partial TLS
 ClientHello can use another 3 ms. With no data, it opens the stream normally.
 On a compatible HTTP/3 gateway, the first two sequential TCP/443 flows
 can reuse the verified connection for up to three seconds after the check.
-Starting UDP ends that opportunity. Other flows retain the normal path
-selection and admission checks.
+A fast, uninterrupted download can [extend reuse for one more flow](EXCHANGE.md#combined-opening).
+Starting UDP ends that opportunity. Other flows retain their normal
+path selection and admission checks.
 Standalone profiles opt in with `queue_start` and allow up to 40 ms.
 
 In automatic mode, both transports start together. A managed TCP flow can
@@ -289,7 +290,7 @@ check to a web-enabled device. A request with `Continuity-UDP: 1` also
 requires a UDP grant. Success is HTTP 204 with `Continuity-Packet: 1`.
 This check allocates no destination sockets or session slots.
 
-Wait for exactly `continuity-ready-v1` on stdout before installing routes.
+By default, wait for `continuity-ready-v1` on stdout before installing routes.
 Send a line containing `check` after the route change and expect the same
 response. Only one command may be outstanding. Allow a timeout longer
 than five seconds. A successful check confirms that at least one bound
@@ -301,3 +302,33 @@ The supervisor restores routes and DNS on failure, timeout or child exit.
 On shutdown restore system state before closing stdin. EOF stops the
 child, including when its supervisor disappears. Older gateways without
 the packet capability cannot be used in supervised mode.
+
+### Changing networks
+
+Celare 0.4.4 and later can keep the packet device, routes and DNS in place
+while the Mac changes networks. A supervised core with a pinned gateway,
+ordered UDP and `CONTINUITY_MANAGED_REBIND=1` signals support with
+`continuity-ready-v2` at startup and after a successful `check`.
+On a v1 response the supervisor must use the original commands.
+
+Use the same private pipes and one outstanding command at a time. Each
+command is one line of up to 96 bytes. No credentials travel over this
+channel. Send `prepare en0 6 192.0.2.10` with the actual interface name,
+positive decimal index and one canonical IP already in the profile.
+Leave out the port. The core validates the interface and checks the
+selected address with the original identity and server pin. The gateway
+must grant the same TCP and UDP ports within five seconds.
+
+After `continuity-prepared-v1` the original path still serves applications.
+Recheck the network. Within ten seconds send `commit` for
+`continuity-committed-v1` or `abort` for `continuity-aborted-v1`.
+An expired candidate or `continuity-rejected-v1` leaves the active path
+in place. If the commit reply is lost the supervisor cannot assume
+which interface owns traffic. An unknown command stops the child.
+
+The core publishes the verified transports together and retires the
+previous sockets. New flows use the new path. Established streams can
+resume with the same session ID and committed offset. Ordered UDP can
+reattach to its existing gateway socket. Individual packets can be lost.
+A connection still opening, an expired gateway session or an app bound
+directly to the old interface can fail. There is no kill switch.

@@ -129,9 +129,18 @@ A saved profile must still have its device identity, original gateway certificat
 and known SSH host key. If a file is missing, restore the original pairing from
 a trusted backup. Setup cannot reset the pin for a saved profile.
 
-Continuity 0.2.4 can recheck an existing 0.2.1, 0.2.2 or 0.2.3 pairing. A normal retry
+Continuity 0.2.6 can recheck existing 0.2.1–0.2.4 pairings. A normal retry
 verifies the running gateway, executable, permissions and certificates. It
 leaves that server version installed.
+
+## Switching networks
+
+With Celare 0.4.4 and a 0.2.6 Mac core, keep your usual profile selected.
+When you change networks the Mac checks the new route to your gateway
+before moving traffic. It can resume active downloads without reconnecting
+to the destination. Some apps may still need to retry. An IPv6-only
+profile needs IPv6 on the new network. See [pairing both addresses](#one-profile-for-ipv4-and-ipv6)
+when setting up a new gateway.
 
 ## Update the Mac core
 

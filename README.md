@@ -32,7 +32,9 @@ continuity setup root@YOUR_VPS --all-ports
 ## What to expect
 
 Continuity uses its own [Exchange protocol](EXCHANGE.md) over HTTP/3 and HTTP/2 to resume interrupted streams.
-It requires a matching client and gateway. Xray links and mobile clients are unsupported.
+With Celare 0.4.4 and the [updated Mac core](INSTALL.md#update-the-mac-core), a download can
+continue when you change networks. The new network must reach the same gateway.
+Continuity requires a matching client and gateway. Xray links and mobile clients are unsupported.
 
 The packet integration is experimental. There is no kill switch or independent security audit.
 A gateway restart ends open sessions. The paired certificates expire after 90 days.

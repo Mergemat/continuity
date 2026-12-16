@@ -21,6 +21,20 @@ esac
     fail 'expected VERSION=0.1.0 or VERSION=0.1.0-rc.1'
 [ "$(uname -s)" = Darwin ] || fail 'macOS signing tools are required'
 commit=$(git rev-parse --verify HEAD)
+# Stable releases must be usable for both a fresh install and an upgrade.
+# Check the committed sources before spending time building four targets.
+case $version in
+    *-*) ;; # CI and prerelease archives are never upgrade targets.
+    *)
+        notes="docs/releases/v$version.md"
+        git show "$commit:$notes" 2>/dev/null | grep -q '[^[:space:]]' ||
+            fail "missing release notes in HEAD: $notes"
+        git show "$commit:internal/setup/upgrade.go" | grep -Fxq "const upgradeRelease = \"$version\"" ||
+            fail 'review the paired gateway upgrade version in internal/setup/upgrade.go'
+        git show "$commit:internal/setup/remote.sh" | grep -Fxq "target_release = '$version'" ||
+            fail 'review the remote upgrade table in internal/setup/remote.sh'
+        ;;
+esac
 for file in LICENSE THIRD_PARTY_NOTICES; do
     [ -f "$file" ] && [ ! -L "$file" ] || fail "expected a regular file: $file"
 done

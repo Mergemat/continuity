@@ -174,6 +174,16 @@ sustains about 45 Mbps.
 The gateway budgets an extra 512 KiB per eight available session slots,
 capped at 4 MiB across all devices. Each session owns its pages.
 
+On a long, fast HTTP/3 path the gateway can lend more to a single
+bulk download. With at least 1 MiB confirmed, a full buffer and at
+least 224 KiB newly acknowledged within 55 ms, the grant can grow
+by one 512 KiB step. The active sender must show a congestion window
+of at least 1.25 MiB and larger than the buffer, a minimum RTT of
+150 ms or more and a smoothed RTT within 5% of that minimum. This
+path can use up to half of the extra budget, for at most 3 MiB total
+per stream. The sender spreads writes over the measured round trip.
+QUIC still controls congestion and packet pacing.
+
 When another bulk download for that device is active, the next credit
 starts draining the extra window. Sustained slow credit, a quiet response
 without credit progress, or download EOF also retires the allowance.
@@ -185,7 +195,7 @@ The receiver sends a credit update at 256 KiB boundaries with up to four
 updates in flight. While locally delivered bytes exceed the confirmed
 offset by more than 1 MiB, it uses 512 KiB boundaries through 1.5 MiB
 of delivery, then 384 KiB boundaries. The four outstanding updates
-can then cover the expanded replay window. A validated
+can then cover 1.5 MiB before a response arrives. A validated
 POST or cursor GET response confirms all earlier offsets. An older,
 already covered update can be skipped or lose its response without
 forcing a path change. Local delivery alone never proves confirmation.
@@ -213,6 +223,9 @@ sample by adding `Exchange-Offset` to the preview GET. The URL still
 acknowledges exactly the committed prefix. The header carries a positive
 decimal byte distance of one to twelve 32 KiB pages. The client estimates
 three receipt round trips of foreground progress, rounded down to pages.
+For a measured 96 KiB window between one second and 1.5 seconds,
+the client requests an offset only if that estimate spans at least
+two pages. At 1.5 seconds and above the comparison starts at the cursor.
 The server requires the gap and 192 KiB of sample data in its replay
 buffer. It rejects an invalid offset with 400 and insufficient data
 with 409, leaving credit unchanged in both cases.
@@ -464,13 +477,24 @@ after the client validates the request, the full grant, its port policy,
 the pinned TLS 1.3 identity and the negotiated HTTP/3 connection. A grant
 does not open a target or teach the device pool that a target is reachable.
 
-The client can reuse this connection for up to two sequential TCP/443
+Initially the client can reuse this connection for two sequential TCP/443
 flows started within three seconds of the grant. There must be local
 bytes ready and no other preferred, healthy path. No extra packet checks
 are sent to obtain this hint. The first UDP flow ends reuse. If a TCP
 flow still owns the connection, it keeps its stream and UDP gets another
 connection. A failed combined opening or a retry retires the hint. A
 canceled final credit after delivery leaves the connection available.
+
+In automatic mode a verified close can extend this offer to one more
+flow on the same connection. It requires at least 1 MiB of uninterrupted
+delivery at 5 Mbps or faster without a recent faster alternative. The
+extension expires three seconds after the last delivery. No extra
+probe or keepalive is sent. A renewed connection that falls silent
+can use a previously authenticated HTTP/2 path even if its current
+opening is still pending. The client cancels the outstanding HEAD
+before requesting the existing stream at its committed offset.
+A refusal remains final.
+
 After a confirmed opening, a completely silent response can resume on
 a fresh transport at the last committed cursor. The normal upload and
 download limits still apply.

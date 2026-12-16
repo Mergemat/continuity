@@ -208,7 +208,7 @@ See [the wire format and failure model](PROTOCOL.md) for details.
 
 Use Go 1.27.5 and the macOS command-line tools. Download and verify
 modules with `go mod download` and `go mod verify`. Run `make test`,
-`make release VERSION=0.2.4` and `sh tools/release/verify.sh 0.2.4 dist`.
+`make release VERSION=0.2.6` and `sh tools/release/verify.sh 0.2.6 dist`.
 Each executable reports the release version and exact commit with
 `--version`. To refresh dependency notices after a dependency update,
 run `python3 tools/release/notices.py > THIRD_PARTY_NOTICES`.
@@ -228,13 +228,18 @@ The release verifier checks all five values in each architecture of the CLI.
 Both installers verify their own files. Rebuilding the Mac CLI alone cannot
 recreate these pins.
 
-For a release, commit `docs/releases/vX.Y.Z.md` on main and push the matching
-`vX.Y.Z` tag. The release job repeats CI and verifies the three archives
+Before tagging a stable release, review the pairing format, pin each
+supported previous gateway archive and executable, and advance both
+`upgradeRelease` in `internal/setup/upgrade.go` and `target_release`
+in `internal/setup/remote.sh`. Update the upgrade fixtures. Commit these
+changes and `docs/releases/vX.Y.Z.md` on main. Run the exact release
+build and verifier above from that commit before pushing `vX.Y.Z`.
+Use `VERSION=0.0.0-ci` for a local packaging test without a release. The release job repeats CI and verifies the three archives
 before publishing them with SHA-256 checksums. To update the Homebrew formula,
 check out the tag and use the actual published archives.
 
 ```sh
-version=0.2.4
+version=0.2.6
 out=$(mktemp -d)
 gh release download "v$version" --repo Mergemat/continuity --dir "$out" &&
   sh tools/release/verify.sh "$version" "$out" &&

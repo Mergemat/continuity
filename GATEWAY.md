@@ -396,8 +396,11 @@ fresh race. A dial still in use by other flows is shared. All attempts
 must fit the same six-second recovery budget. Only a CONNECT
 attempt advances the epoch. A lost response allows one new CONNECT
 with a higher epoch, switching addresses when possible.
-There are at most six recovery cycles per minute. A rejection, exhausted
-retries or failure of both attempts closes the local association.
+The client allows six recovery cycles per minute for transport failures.
+Following a newly authenticated network change does not consume or
+reset that allowance. Each move still has the same time and attempt
+limits. A rejection, exhausted retries or failure of both attempts
+closes the local association.
 Closing SOCKS normally sends `00` to release the session immediately.
 After an unexpected disconnect the gateway keeps the session for up to
 ten seconds from detection, subject to existing inactivity deadlines.
@@ -689,9 +692,11 @@ request on a warm path. Both paths stay available.
 The managed Mac core can test a verified transport at the same IP
 while the original stream keeps delivering bytes. It does this once
 per download at most, with four seconds between tests across the pool.
-The first step is an empty receipt for data already written. If that
-takes too long, or the original stream delivers another 96 KiB during
-the wait, the test stops. This limits extra traffic on a shared link.
+The first step is an empty receipt for data already written. A slow
+receipt or more than 96 KiB of new delivery cancels the test. At exactly
+96 KiB, only the sustained HTTP/3 test can continue, and only if the
+receipt took at least half the previous window. This lets one delayed
+burst through while avoiding duplicate traffic on a recovering link.
 
 Two situations can trigger the test.
 
@@ -702,6 +707,10 @@ Two situations can trigger the test.
   A verified end marker can shorten a sample to 32 KiB. HTTP/2 can take
   up to two seconds and 224 KiB to prove a lead of at least 1.5 times
   the original progress once it has delivered at least 144 KiB.
+  If the measured time is under 1.5 seconds and at least two pages
+  would overlap, a gateway that advertised support can send the
+  offset preview described below. The receipt still has to return
+  within half a window or 720 milliseconds, whichever is shorter.
 * **Sustained slow HTTP/3.** After at least four windows, both latest
   windows take at least 450 milliseconds per 96 KiB, with the faster of
   the two under a second. A compatible HTTP/2
