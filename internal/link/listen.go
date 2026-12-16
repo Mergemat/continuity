@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Mergemat/continuity/exchange"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 )
@@ -68,6 +69,7 @@ func (b Bindings) Serve(ctx context.Context, cfg *tls.Config, handler http.Handl
 		// handshake data. Serve errors still reach the caller through done.
 		h2 := &http.Server{ErrorLog: log.New(io.Discard, "", 0), TLSConfig: cfg.Clone(), Handler: handler, Protocols: http2Only(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 45 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 8192}
 		h3 := &http3.Server{ReadHeaderTimeout: 5 * time.Second, Logger: slog.New(slog.DiscardHandler), EnableDatagrams: datagrams, TLSConfig: cfg.Clone(), Handler: handler, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 8192}
+		h3.ConnContext = replayContext
 		if sized, ok := handler.(interface{ IncomingStreams() int }); ok {
 			h3.QUICConfig = &quic.Config{MaxIncomingStreams: int64(sized.IncomingStreams())}
 		}
@@ -100,4 +102,11 @@ func (b Bindings) Serve(ctx context.Context, cfg *tls.Config, handler http.Handl
 		return nil
 	}
 	return err
+}
+
+func replayContext(ctx context.Context, c *quic.Conn) context.Context {
+	return exchange.WithReplayPath(ctx, func() (uint64, time.Duration, time.Duration) {
+		s := c.ConnectionStats()
+		return s.CongestionWindow, s.MinRTT, s.SmoothedRTT
+	})
 }

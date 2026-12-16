@@ -195,7 +195,7 @@ func replayBurst(s *Session) {
 	for _, gap := range []int{0, 145, 25, 25} {
 		now = now.Add(time.Duration(gap) * time.Millisecond)
 		f.end = f.base + flowCredit
-		s.replayCredit(f.base+ackStep, now)
+		s.replayCredit(f.base+ackStep, now, nil)
 		f.base += ackStep
 		s.shrinkReplay()
 	}
@@ -255,7 +255,7 @@ func TestReplayRetiresOnContentionOrSlowCredit(t *testing.T) {
 			f.end = f.base + expandedCredit
 			for i := 0; i < 3; i++ {
 				pos := f.base + ackStep
-				a.replayCredit(pos, f.lastCredit.Add(150*time.Millisecond))
+				a.replayCredit(pos, f.lastCredit.Add(150*time.Millisecond), nil)
 				f.base = pos
 				a.shrinkReplay()
 				if i == 0 && (mode == "slow") == f.draining {
@@ -318,7 +318,7 @@ func BenchmarkReplayCredit(b *testing.B) {
 	for b.Loop() {
 		f.end = f.base + flowCredit
 		now = now.Add(45 * time.Millisecond)
-		s.replayCredit(f.base+ackStep, now)
+		s.replayCredit(f.base+ackStep, now, nil)
 		f.base += ackStep
 		s.shrinkReplay()
 	}

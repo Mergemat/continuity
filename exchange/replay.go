@@ -8,36 +8,51 @@ import (
 
 const expandedCredit = flowCredit + flowCredit/2
 
-// ReplayBudget gives a few sustained downloads an extra 512 KiB of replay.
+// ReplayBudget lends sustained downloads replay space in 512 KiB units.
 // Zero disables lending. A smaller limit never revokes outstanding credit.
 // The pool tracks active counts by authenticated peer, never payloads.
 type ReplayBudget struct {
 	used, limit atomic.Int32
 	mu          sync.Mutex
-	active      map[[32]byte]int
+	active      map[[32]byte]replayPeer
 }
 
-// Count active bulk sessions by the already authenticated certificate.
-// Avoid competing windows filling the same connection's write queue.
-func (p *ReplayBudget) bulk(peer [32]byte, delta int) int {
+type replayPeer struct {
+	count            int
+	interactiveUntil time.Time
+}
+
+// A second opening can be a short exchange that never earns a bulk
+// slot. Retain its timestamp only while this peer has a bulk transfer.
+func (p *ReplayBudget) opening(peer [32]byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if state, ok := p.active[peer]; ok {
+		state.interactiveUntil = time.Now().Add(time.Second)
+		p.active[peer] = state
+	}
+}
+
+func (p *ReplayBudget) bulk(peer [32]byte, delta int) replayPeer {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.active == nil {
-		p.active = make(map[[32]byte]int)
+		p.active = make(map[[32]byte]replayPeer)
 	}
-	n := p.active[peer] + delta
-	if n == 0 {
+	state := p.active[peer]
+	state.count += delta
+	if state.count == 0 {
 		delete(p.active, peer)
 	} else if delta != 0 {
-		p.active[peer] = n
+		p.active[peer] = state
 	}
-	return n
+	return state
 }
 
 // Session.mu protects the activity marker and the ring. Ordinary small
 // transfers never acquire an activity slot. Only a cumulative receipt
 // can release data. Stop new reads while an oversized ring drains.
-func (s *Session) replayCredit(pos uint64, now time.Time) {
+func (s *Session) replayCredit(pos uint64, now time.Time, path *replayPath) {
 	f := s.flow
 	if s.replay == nil || pos < ackStep || s.ctx.Err() != nil {
 		return
@@ -51,11 +66,16 @@ func (s *Session) replayCredit(pos uint64, now time.Time) {
 		f.bulk = true
 		delta = 1
 	}
-	if s.replay.bulk(s.peer, delta) > 1 || f.draining {
+	peer := s.replay.bulk(s.peer, delta)
+	interactive := now.Before(peer.interactiveUntil)
+	if peer.count > 1 || f.draining || f.loans() > 1 && (interactive || path == nil || path.token != f.sender) {
 		f.draining = len(f.pages) > flowCredit/pageSize
 		f.lastCredit = now
 		f.previousGap, f.creditLag = 0, 0
 		f.burst = false
+		return
+	}
+	if !interactive && f.growQUIC(s.replay, pos, now, path) {
 		return
 	}
 	f.considerGrowth(s.replay, pos, now)
@@ -79,9 +99,11 @@ func (s *Session) shrinkReplay() {
 	if !f.draining || f.end-f.base > flowCredit-pageSize {
 		return
 	}
+	n := f.loans()
 	f.resize(f.base, flowCredit/pageSize)
+	f.probeUntil = time.Time{}
 	f.draining = false
-	s.replay.used.Add(-1)
+	s.replay.used.Add(-n)
 }
 
 // SetLimit caps concurrent 512 KiB allowances at eight (4 MiB total).

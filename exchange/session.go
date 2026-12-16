@@ -82,8 +82,9 @@ func (s *Session) Close() {
 		// A canceled HTTP handler can outlive the producer. Invalidate the
 		// retained range under the same lock used by readAt before release.
 		f.base = f.end
+		returned := f.loans()
 		f.pages = nil
-		s.replay.used.Add(-1)
+		s.replay.used.Add(-returned)
 	}
 }
 
@@ -244,6 +245,9 @@ func (s *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.id == "" && (r.Method == "HEAD" || IsStart(r)) && key == "" {
 		s.id = id
 		s.peer = fingerprint
+		if s.replay != nil {
+			s.replay.opening(s.peer)
+		}
 		if r.Header.Get(flowHeader) == flowVersion {
 			s.flow = &flowBuffer{pages: make([][]byte, flowCredit/pageSize)}
 		}

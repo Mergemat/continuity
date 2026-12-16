@@ -38,8 +38,11 @@ type previewCredit struct {
 // Protected by Session.mu. Data copied into a response buffer can safely
 // outlive an ACK, including a late write on a disconnected path.
 type flowBuffer struct {
+	probeUntil             time.Time
+	sender                 *byte // Identity only. Never retain a QUIC connection.
 	pages                  [][]byte
 	bulk, draining, burst  bool
+	served                 bool
 	lastCredit             time.Time
 	previousGap, creditLag time.Duration
 	base, end              uint64
@@ -146,10 +149,28 @@ func (s *Session) serveFlow(w http.ResponseWriter, r *http.Request, key string, 
 		}
 		shift = n
 	}
+	var path *replayPath
+	if r.ProtoMajor == 3 {
+		path, _ = r.Context().Value(replayPathKey{}).(*replayPath)
+	}
+	if !preview && (r.Method == http.MethodGet || starting) {
+		previous := f.sender
+		f.sender = nil
+		if path != nil {
+			f.sender = path.token
+		}
+		if previous != f.sender && !f.probeUntil.IsZero() {
+			f.probeUntil = time.Time{}
+			if f.loans() > 1 {
+				f.draining = true
+				s.shrinkReplay()
+			}
+		}
+	}
 	if pos > f.base {
 		now := time.Now()
 		if r.Method == "POST" {
-			s.replayCredit(pos, now)
+			s.replayCredit(pos, now, path)
 			if r.ProtoMajor == 2 && !starting && exact(r.Header, previewHeader, "adopt") {
 				f.adopted = pos
 			}
@@ -158,6 +179,14 @@ func (s *Session) serveFlow(w http.ResponseWriter, r *http.Request, key string, 
 		s.shrinkReplay()
 		f.lastProgress = now
 		s.signal()
+	}
+	// A reconnecting peer may need proof of the new cursor before its
+	// next upload. When no bytes are ready, confirm immediately instead
+	// of waiting for the upload or a heartbeat. Keep ordinary first
+	// requests and data-bearing responses coalesced.
+	flush := starting || r.Method == http.MethodGet && f.served && pos == f.end && !s.outEOF && !preview
+	if starting || r.Method == http.MethodGet {
+		f.served = true
 	}
 	s.mu.Unlock()
 	if r.Method == "POST" && !starting {
@@ -179,10 +208,11 @@ func (s *Session) serveFlow(w http.ResponseWriter, r *http.Request, key string, 
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.WriteHeader(200)
 	ctl := http.NewResponseController(w)
-	if starting && ctl.Flush() != nil {
+	if flush && ctl.Flush() != nil {
 		return
 	}
 	buf := make([]byte, 4+pageSize)
+	var nextWrite time.Time
 	opened := time.Now()
 	idle := time.NewTimer(2 * time.Second)
 	defer idle.Stop()
@@ -203,7 +233,23 @@ func (s *Session) serveFlow(w http.ResponseWriter, r *http.Request, key string, 
 		if limit != 0 {
 			dst = dst[:min(uint64(pageSize), limit-pos)]
 		}
-		n := f.readAt(dst, pos)
+		n := 0
+		var interval time.Duration
+		hold := false
+		if !f.probeUntil.IsZero() && path != nil && f.sender == path.token {
+			interval = s.replayInterval(path)
+			// A link can slow down before QUIC sees the first delayed ACK.
+			// Allow one additional 384 KiB credit step until a fresh receipt
+			// spans that RTT. Always leave the ordinary MiB available so the
+			// client can return credit, even while sharing or draining.
+			if pos-f.base >= flowCredit {
+				probing := pos-f.base >= flowCredit+expandedCredit/4 && f.lastCredit.Before(f.probeUntil)
+				hold = probing || f.draining || time.Now().Before(s.replay.bulk(s.peer, 0).interactiveUntil)
+			}
+		}
+		if !hold {
+			n = f.readAt(dst, pos)
+		}
 		eof, change := s.outEOF && pos == f.end, s.changed
 		if n == 0 && pos == f.end && (eof || f.bulk && time.Since(f.lastCredit) >= 2*time.Second) {
 			s.releaseBulk()
@@ -216,6 +262,19 @@ func (s *Session) serveFlow(w http.ResponseWriter, r *http.Request, key string, 
 			code = rotateFrame
 			n = 0
 		case n > 0:
+			if interval > 0 {
+				if wait := time.Until(nextWrite); wait > 0 {
+					idle.Reset(wait)
+					select {
+					case <-s.ctx.Done():
+						return
+					case <-r.Context().Done():
+						return
+					case <-idle.C:
+					}
+				}
+				nextWrite = time.Now().Add(interval * time.Duration(n) / pageSize)
+			}
 			pos += uint64(n)
 		case eof:
 			code = endFrame
