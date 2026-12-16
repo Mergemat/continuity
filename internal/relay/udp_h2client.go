@@ -4,8 +4,12 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net/http"
+	"net/http/httptrace"
 	"strconv"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -21,9 +25,31 @@ func setUDPResume(h http.Header, handle string, epoch uint64, opening string) {
 	}
 }
 
+// A failed HTTP/2 handshake can consume an attempt without sending the
+// POST. Require positive evidence of a network failure and no assignment
+// to a connection. A reused connection, a lost response or an untrusted
+// certificate must never be mistaken for an unused attempt.
+func watchUDPH2Dial(ctx context.Context) (context.Context, func() bool) {
+	var failed, assigned atomic.Bool
+	trace := &httptrace.ClientTrace{
+		ConnectDone: func(_, _ string, err error) {
+			if err != nil {
+				failed.Store(true)
+			}
+		},
+		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+				failed.Store(true)
+			}
+		},
+		GotConn: func(httptrace.GotConnInfo) { assigned.Store(true) },
+	}
+	return httptrace.WithClientTrace(ctx, trace), func() bool { return failed.Load() && !assigned.Load() }
+}
+
 // The H2 POST is available only over a transport from this device's
 // pinned, interface-bound pool. The pipe lifetime spans the whole flow.
-func (p *udpPool) attachH2(ctx context.Context, remote, handle string, epoch uint64, opening string) (*udpLink, error) {
+func (p *udpPool) attachH2(ctx context.Context, remote, handle string, epoch uint64, opening string, missedDial *bool) (*udpLink, error) {
 	if !p.ordered || p.repair || p.pinned == nil {
 		return nil, ErrDenied
 	}
@@ -42,9 +68,17 @@ func (p *udpPool) attachH2(ctx context.Context, remote, handle string, epoch uin
 	r.Header.Set("Content-Type", "application/octet-stream")
 	r.Header.Set("Cache-Control", "no-store")
 	setUDPResume(r.Header, handle, epoch, opening)
-	pipe, res, err := openH2Pipe(ctx, p.ctx, tr, r)
+	life := p.ctx
+	var unused func() bool
+	if missedDial != nil && p.current != nil && epoch != 0 {
+		life, unused = watchUDPH2Dial(life)
+	}
+	pipe, res, err := openH2Pipe(ctx, life, tr, r)
 	if err != nil {
 		if !errors.Is(err, ErrDenied) && !errors.Is(err, context.Canceled) {
+			if unused != nil && unused() {
+				*missedDial = true
+			}
 			p.pinned.RetirePacketH2(remote, tr)
 		}
 		return nil, err
@@ -139,7 +173,7 @@ func (p *udpPool) openRecords(ctx context.Context, cfg ClientConfig, handle stri
 		}
 		attempt, stop := context.WithTimeout(ctx, 3*time.Second)
 		if useH2 {
-			l, err = p.attachH2(attempt, primary, handle, epoch, opening[i])
+			l, err = p.attachH2(attempt, primary, handle, epoch, opening[i], &missedDial)
 		} else {
 			var path *udpTransport
 			var remote string
@@ -233,5 +267,5 @@ func (n *Native) resumeCutUDP(ctx context.Context, cfg ClientConfig, handle stri
 	}
 	attempt, stop := context.WithTimeout(ctx, 3*time.Second)
 	defer stop()
-	return q.attachH2(attempt, primary, handle, epoch, "")
+	return q.attachH2(attempt, primary, handle, epoch, "", nil)
 }
