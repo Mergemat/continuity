@@ -189,8 +189,13 @@ func TestLiveBulkStaged(t *testing.T) {
 			r, w := io.Pipe()
 			defer w.Close()
 			var paths [2]Path
+			var c *Client
 			paths[1].Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+				if req.Method == "POST" {
+					return &http.Response{StatusCode: 204, ProtoMajor: 2, TLS: testState(), Body: http.NoBody}, nil
+				}
 				time.Sleep(rtt)
+				c.received.Store(pos + uint64(committed))
 				res := &http.Response{StatusCode: 200, ProtoMajor: 2, TLS: testState(), Header: make(http.Header)}
 				AdvertiseStart(res.Header)
 				res.Body = bufferedFrame{io.MultiReader(bytes.NewReader(trialFrames(data, false)), r), r}
@@ -199,11 +204,11 @@ func TestLiveBulkStaged(t *testing.T) {
 			h := &PathHistory{quickUntil: time.Now().Add(time.Minute)}
 			h.rememberStart(0)
 			h.rememberStart(1)
-			c := NewClient(paths, 4*time.Second)
+			c = NewClient(paths, 4*time.Second)
 			c.History, c.PreferH2 = h, true
 			c.ready[1].Store(true)
 			c.negotiated[1].Store(true)
-			c.received.Store(pos + uint64(committed))
+			c.received.Store(pos)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			race := &frameRace{parent: t.Context()}

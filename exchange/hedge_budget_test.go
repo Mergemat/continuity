@@ -49,6 +49,9 @@ func TestHedgeBudget(t *testing.T) {
 				}
 				for i := range paths {
 					paths[i] = Path{Address: "localhost", Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+						if len(r.Header.Values(previewHeader)) != 0 {
+							t.Error("ordinary hedge marked as a speed trial")
+						}
 						h := make(http.Header)
 						h.Set(flowHeader, flowVersion)
 						res := &http.Response{TLS: testState(), ProtoMajor: 3 - i, Header: h, StatusCode: 200}
@@ -205,7 +208,7 @@ func TestTrialHedgeSpacing(t *testing.T) {
 	for _, gap := range []int{hedgeSpacing - 1, hedgeSpacing} {
 		t.Run(strconv.Itoa(gap), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				const prefix = 4 * pageSize
+				const prefix = 3 * pageSize // startup and a slow 64 KiB prefix
 				cut := prefix + gap
 				payload := make([]byte, 13*pageSize)
 				for i := range payload {

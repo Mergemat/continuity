@@ -19,6 +19,10 @@ func (q *uploadBudget) acquire(ctx context.Context, n int, first bool) error {
 	return err
 }
 
+func (q *uploadBudget) release(n, capacity, target int) {
+	q.complete(n, capacity, target, func() {})
+}
+
 func queueUploadBytes(q *uploadBudget, ctx context.Context, n int) <-chan error {
 	done := make(chan error, 1)
 	go func() { done <- q.acquire(ctx, n, false) }()
@@ -32,6 +36,32 @@ func checkUploadBudget(t *testing.T, q *uploadBudget, used, waiting int) {
 	if q.used != used || q.waiting.Len() != waiting {
 		t.Fatalf("used=%d queued=%d, want %d and %d", q.used, q.waiting.Len(), used, waiting)
 	}
+}
+
+func TestUploadBudgetReceiptBeforeAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var q uploadBudget
+		if err := q.acquire(t.Context(), initialUpload, true); err != nil {
+			t.Fatal(err)
+		}
+		next := queueUploadBytes(&q, t.Context(), uploadStart)
+		checkUploadBudget(t, &q, initialUpload, 1)
+		ready := q.waiting.Front().Value.(*admission).ready
+		published := false
+		q.complete(initialUpload, uploadStart, uploadStart/2, func() {
+			published = true
+			select {
+			case <-ready:
+				t.Error("admitted next part before publishing receipt")
+			default:
+			}
+		})
+		if !published || <-next != nil {
+			t.Fatal("lost receipt or admission")
+		}
+		q.release(uploadStart, uploadStart, uploadStart)
+		checkUploadBudget(t, &q, 0, 0)
+	})
 }
 
 func TestUploadBudgetFIFO(t *testing.T) {

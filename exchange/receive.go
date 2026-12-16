@@ -45,7 +45,10 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 		return err
 	}
 	req.Header.Set("Cache-Control", "no-store")
-	timer := c.watchRequest(path, fast, cancel, initial && fast && first == nil && cursor == 0)
+	// A retired spare leaves one ordinary authenticated carrier
+	// in reserve at the same cursor. Use the normal stall limit
+	// for the intervening alternative, not the final request.
+	timer := c.watchRequest(path, fast || race != nil && race.reserved, cancel, initial && fast && first == nil && cursor == 0)
 	defer timer.pause()
 	var res *http.Response
 	var resumeStart time.Time
@@ -58,7 +61,14 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 			resumeStart = time.Now()
 		}
 		c.attempts.Add(1)
-		res, err = p.Transport.RoundTrip(req)
+		if !fast && cursor > 0 && race != nil {
+			res, race.reattached, err = c.recoverRoute(race.parent, path, req, cancel, 0)
+			if race.reattached != nil {
+				return nil
+			}
+		} else {
+			res, err = p.Transport.RoundTrip(req)
+		}
 		if err != nil {
 			return err
 		}
@@ -67,6 +77,7 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 	if !validFlow(res) {
 		return errRejected
 	}
+	resuming := first == nil && !fast && cursor > 0 && c.PreferH2 && path%2 == 1 && res.ProtoMajor == 2
 	// A pre-opened trial has already confirmed its requested cursor.
 	// The incumbent may have delivered more while that GET was in flight.
 	if first == nil {
@@ -86,8 +97,16 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 	// primes the sample without charging its recovery time.
 	automatic := c.History != nil && c.SlowDownloadKbps == 0
 	var winner *liveWinner
+	adopt := false
 	var previous time.Time
 	if automatic && c.PreferH2 && first != nil && first.trialRTT > 0 {
+		// Send the first new delivery receipt without waiting for another
+		// 256 KiB boundary. The incumbent may have already crossed one.
+		if res.ProtoMajor == 2 {
+			adopt = true
+			c.preview.Store(&previewCredit{path: path, after: c.received.Load()})
+			defer c.preview.Store(nil)
+		}
 		winner = c.History.beginWinner(path)
 		defer c.History.withdraw(winner)
 	}
@@ -154,6 +173,11 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 			rate.started = rate.started || size >= 4096
 		} else if measure {
 			slow = rate.observe(int(size), time.Since(start), c.SlowDownloadKbps)
+			if first != nil && first.rollbackAfter > 0 && size >= 4096 && rate.bytes == 0 {
+				// Ignore staged bytes. Only fresh network reads after committing a
+				// complete page can justify returning to the original transport.
+				slow = rate.estimate > first.rollbackAfter
+			}
 		}
 		var arrived time.Time
 		if winner != nil && size >= 4096 && rate.windows > 0 && rate.bytes == 0 {
@@ -191,7 +215,12 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 			previous = arrived
 		}
 		pos := c.received.Add(uint64(size))
-		if creditDue(pos-uint64(size), pos, c.confirmed.Load()) {
+		if resuming {
+			c.resumedFrame[path/2].Store(pos)
+			resuming = false
+		}
+		if adopt || creditDue(pos-uint64(size), pos, c.confirmed.Load()) {
+			adopt = false
 			if c.TraceDownload {
 				clock.begin(&c.timings.credit)
 			}
@@ -208,28 +237,37 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 			timer.enableRecovery(race)
 			fast = true
 		}
-		if slow && c.SlowSwitches() == 0 && c.canMove(path) {
-			return errSlow
+		if slow && c.SlowSwitches() == 0 {
+			// A receipt can already have moved the active index to QUIC
+			// while this slower HTTP/2 body remains open.
+			peer := path ^ 1
+			if c.canMove(path) || first != nil && first.rollbackAfter > 0 &&
+				c.Active() == peer && c.usable(peer) && c.ready[peer].Load() && c.negotiated[peer].Load() {
+				return errSlow
+			}
 		}
 		timer.advance(automatic && size >= 4096 && rate.trickleWindows >= 2 && c.hedgeWins.Load() == 0)
-		if automatic && c.PreferH2 && size >= 4096 && rate.bytes == 0 {
-			if rate.windows == 1 && rate.previous >= 1200*time.Millisecond {
-				timer.compareThroughput(rate.previous)
-			} else if rate.estimate >= time.Second {
-				timer.compareThroughput(rate.estimate)
+		if automatic && c.PreferH2 && size >= 4096 {
+			if window := rate.comparisonWindow(); window > 0 {
+				timer.compareThroughput(window)
 			}
 		}
 	}
 }
 
-// Credit receipts can lag local delivery by more than one base window.
-// In that case acknowledge every other boundary, keeping the same four
-// workers. A 512 KiB boundary is always acknowledged, even as the pending
-// amount crosses the threshold in either direction.
+// When receipts lag by more than a base window, retain the initial
+// 512 KiB spacing through 1.5 MiB. Thereafter four 384 KiB steps cover
+// the expanded ring without adding workers. Both schedules acknowledge
+// the transition. The 256 and 384 KiB grids meet every 768 KiB, so even
+// changing schedules cannot strand a full 1 MiB ring.
 func creditDue(before, pos, confirmed uint64) bool {
 	step := uint64(ackStep)
 	if pos > flowCredit && pos-flowCredit > confirmed {
-		step *= 2
+		if pos <= expandedCredit {
+			step *= 2
+		} else {
+			step = expandedCredit / (flowCredit / ackStep)
+		}
 	}
 	return pos/step != before/step
 }
@@ -245,6 +283,8 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 	buf := make([]byte, pageSize)
 	var failures error
 	var tried attempts
+	fallback := -1
+	withdrawn := false
 	path := c.Active()
 	first := c.first
 	if first != nil {
@@ -254,9 +294,23 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 	nextHedge := uint64(1) // require a committed prefix
 	for initial := true; ; initial = false {
 		before := c.received.Load()
-		race := frameRace{parent: ctx, minCursor: nextHedge, history: &history}
+		race := frameRace{parent: ctx, minCursor: nextHedge, history: &history, reserved: fallback >= 0 && c.usable(fallback) && c.compatible(fallback)}
+		var retryBy time.Time
+		if tried != 0 && len(c.paths) == 4 && c.PreferH2 && first == nil {
+			retryBy = time.Now().Add(c.timeout)
+		}
 		err := c.receive(ctx, path, ep, updates, buf, tried == 0, initial, first, &race)
+		if err != nil && path%2 == 1 {
+			c.resumedFrame[path/2].Store(0)
+		}
 		first = nil
+		if win := race.reattached; win != nil {
+			c.adoptFamily(win.path)
+			fallback = -1
+			path, first = win.path, win
+			tried |= repeated
+			continue
+		}
 		if win := race.winner; win != nil {
 			if ctx.Err() != nil || errors.Is(err, errRejected) {
 				win.cancel()
@@ -267,6 +321,7 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 				}
 				// The winner has staged a frame but has not delivered it.
 				nextHedge = race.minCursor
+				fallback = -1
 				tried = 1 << path
 				path, first = win.path, win
 				failures = nil
@@ -292,15 +347,19 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 			return err
 		}
 		if err == errSlow {
+			fallback = -1
 			// The entire frame is committed. The replacement GET supplies the
 			// cursor. Keep active unchanged until the new stream is verified.
 			c.slowSwitches.Add(1)
-			c.noteSlow(path)
+			if c.SlowDownloadKbps != 0 {
+				c.noteSlow(path)
+			}
 			tried = 0
 			path ^= 1
 			continue
 		}
 		if err == errRotate {
+			fallback = -1
 			path = c.Active()
 			failures = nil
 			tried = 0
@@ -308,14 +367,41 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 		}
 		// Each newly delivered prefix establishes a new recovery point.
 		if c.received.Load() != before {
+			fallback = -1
 			failures = nil
 			tried = 0
 		}
 		failures = errors.Join(failures, err)
 		tried |= race.spent
+		// This flow used a separately qualified standby connection.
+		// Retire it only for this flow. Keep the original carrier as a
+		// last choice at the same cursor, ahead of any untried address.
+		if tr, ok := c.paths[path].Transport.(interface{ WithdrawResume() bool }); !withdrawn && ok && tr.WithdrawResume() {
+			withdrawn = true
+			fallback = path
+		}
 		next, ok := c.retry(path, &tried)
+		if !ok && fallback >= 0 && c.usable(fallback) && c.compatible(fallback) {
+			c.retries.Add(1)
+			c.redials.Add(1)
+			c.restored.Store(int32(fallback + 1))
+			next, ok = fallback, true
+		}
 		if !ok {
+			if j, ok := c.lateFamily(path, err, retryBy); ok && before == c.received.Load() {
+				first, err = c.resumeFamily(ctx, j, retryBy, 0)
+				if err != nil {
+					return errors.Join(failures, err)
+				}
+				c.adoptFamily(j)
+				tried |= repeated
+				path = j
+				continue
+			}
 			return failures
+		}
+		if next == fallback {
+			fallback = -1
 		}
 		path = next
 	}

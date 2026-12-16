@@ -262,6 +262,9 @@ func (s *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if s.flow != nil {
 				w.Header().Set(flowHeader, flowVersion)
 				w.Header().Set(startHeader, startVersion)
+				if r.ProtoMajor == 2 {
+					w.Header().Set(previewHeader, previewVersion)
+				}
 			}
 			w.WriteHeader(200)
 		case "POST":

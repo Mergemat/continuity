@@ -47,7 +47,7 @@ func TestComparisonRecovery(t *testing.T) {
 				prefix, delay := twoWindows, 375*time.Millisecond
 				ramp := tc.name == "slow start" || tc.name == "shared link" || tc.name == "burst only" || tc.name == "two bursts"
 				if tc.name == "first window" || ramp {
-					prefix, delay = 4*pageSize, 575*time.Millisecond
+					prefix, delay = 3*pageSize, 575*time.Millisecond
 				}
 				// Milliseconds from the cursor GET to HTTP headers and each
 				// successive page. Keep partial foreground bytes in the race.
@@ -56,7 +56,7 @@ func TestComparisonRecovery(t *testing.T) {
 				var pace time.Duration
 				switch tc.name {
 				case "coalesced ramp":
-					prefix, delay = 4*pageSize, 480*time.Millisecond
+					prefix, delay = 3*pageSize, 480*time.Millisecond
 					times = []int{247, 566, 781, 1158, 1269, 1302, 1457, 1458}
 					progress, pace = 116694, 480*time.Millisecond
 				case "late first frame", "unconfirmed overlap", "split flight", "weak flight", "recovered stream", "late split":
@@ -67,7 +67,7 @@ func TestComparisonRecovery(t *testing.T) {
 						progress, pace = 4*pageSize+4096, 245*time.Millisecond
 					}
 				case "slow second window":
-					prefix, delay = 4*pageSize, 1240*time.Millisecond/3+1
+					prefix, delay = 3*pageSize, 1240*time.Millisecond/3+1
 					times = []int{264, 895, 1156, 1388, 1702, 1928, 2164, 2373}
 					progress, pace = 194985, 410*time.Millisecond
 				}
@@ -85,8 +85,9 @@ func TestComparisonRecovery(t *testing.T) {
 					paths[i] = Path{Address: "192.0.2.1:8443", Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 						res := &http.Response{StatusCode: 204, Header: make(http.Header), TLS: testState(), ProtoMajor: 3 - i, Body: http.NoBody}
 						if r.Method == "POST" {
-							if tc.name == "unconfirmed overlap" {
-								// No cumulative POST has returned when the trial wins.
+							if tc.name == "unconfirmed overlap" && (i == 0 || peer.Load() != 0) {
+								// Only the peer's initial receipt can return. No
+								// intervening foreground credit has been confirmed.
 								<-r.Context().Done()
 								return nil, r.Context().Err()
 							}

@@ -22,6 +22,19 @@ const (
 	rotateFrame = endFrame - 1
 )
 
+const (
+	previewHeader  = "Exchange-Preview"
+	previewVersion = "offset/1"
+	offsetHeader   = "Exchange-Offset"
+	previewSample  = 2 * paceWindow
+	maxOffset      = 12 * pageSize
+)
+
+type previewCredit struct {
+	path  int
+	after uint64 // last local delivery before a winning preview took over
+}
+
 // Protected by Session.mu. Data copied into a response buffer can safely
 // outlive an ACK, including a late write on a disconnected path.
 type flowBuffer struct {
@@ -33,6 +46,7 @@ type flowBuffer struct {
 	// The gateway refreshes its lease when a request arrives. Only count
 	// progress on another request, never writes to the current response.
 	lastProgress time.Time
+	adopted      uint64 // cumulative credit explicitly sent by the winning HTTP/2 preview
 }
 
 func (f *flowBuffer) append(data []byte) {
@@ -112,10 +126,33 @@ func (s *Session) serveFlow(w http.ResponseWriter, r *http.Request, key string, 
 		w.WriteHeader(409)
 		return
 	}
+	preview := r.ProtoMajor == 2 && !starting && r.Method == "GET" && exact(r.Header, previewHeader, "1")
+	var shift uint64
+	if len(r.Header.Values(offsetHeader)) != 0 {
+		raw := r.Header.Get(offsetHeader)
+		n, err := strconv.ParseUint(raw, 10, 32)
+		if !preview || err != nil || n == 0 || n > maxOffset || n%pageSize != 0 ||
+			!exact(r.Header, offsetHeader, strconv.FormatUint(n, 10)) {
+			s.mu.Unlock()
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		// A preview can only use buffered data. Never wait for future
+		// bytes or release the intervening unacknowledged prefix.
+		if n+previewSample > f.end-pos {
+			s.mu.Unlock()
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		shift = n
+	}
 	if pos > f.base {
 		now := time.Now()
 		if r.Method == "POST" {
 			s.replayCredit(pos, now)
+			if r.ProtoMajor == 2 && !starting && exact(r.Header, previewHeader, "adopt") {
+				f.adopted = pos
+			}
 		}
 		f.base = pos
 		s.shrinkReplay()
@@ -126,6 +163,17 @@ func (s *Session) serveFlow(w http.ResponseWriter, r *http.Request, key string, 
 	if r.Method == "POST" && !starting {
 		w.WriteHeader(204)
 		return
+	}
+	if shift != 0 {
+		w.Header().Set(offsetHeader, strconv.FormatUint(shift, 10))
+		pos += shift
+	}
+	start := pos
+	var limit uint64
+	if preview {
+		// HTTP/2 can enqueue the replay window before losing a speed trial.
+		// Leave a page in flight beyond one ordinary cumulative credit.
+		limit = start + ackStep + pageSize
 	}
 	w.Header().Set(flowHeader, flowVersion)
 	w.Header().Set("Content-Type", "application/octet-stream")
@@ -148,9 +196,16 @@ func (s *Session) serveFlow(w http.ResponseWriter, r *http.Request, key string, 
 		if f.lastProgress.After(renewed) {
 			renewed = f.lastProgress
 		}
-		n := f.readAt(buf[4:], pos)
-		eof, change := s.outEOF, s.changed
-		if n == 0 && (eof || f.bulk && time.Since(f.lastCredit) >= 2*time.Second) {
+		if limit != 0 && f.adopted > start {
+			limit = 0
+		}
+		dst := buf[4:]
+		if limit != 0 {
+			dst = dst[:min(uint64(pageSize), limit-pos)]
+		}
+		n := f.readAt(dst, pos)
+		eof, change := s.outEOF && pos == f.end, s.changed
+		if n == 0 && pos == f.end && (eof || f.bulk && time.Since(f.lastCredit) >= 2*time.Second) {
 			s.releaseBulk()
 			s.shrinkReplay()
 		}
@@ -172,7 +227,12 @@ func (s *Session) serveFlow(w http.ResponseWriter, r *http.Request, key string, 
 				return
 			case <-r.Context().Done():
 				return
-			case <-idle.C: // heartbeat while the upstream is quiet
+			case <-idle.C:
+				// Reuse the heartbeat deadline. A missing confirmation falls
+				// back to an ordinary cursor GET, never a fabricated EOF.
+				if limit != 0 && pos == limit {
+					code = rotateFrame
+				}
 			}
 		}
 		binary.BigEndian.PutUint32(buf, code)

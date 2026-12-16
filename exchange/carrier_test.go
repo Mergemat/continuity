@@ -22,7 +22,10 @@ func TestSlowCarrierRequiresWinningBulkTrial(t *testing.T) {
 	for _, tc := range []string{"bulk", "manual", "unmanaged", "partial hedge", "short", "unverified", "failed"} {
 		t.Run(tc, func(t *testing.T) {
 			old := new(recordingCarrier)
-			peer := roundTrip(func(*http.Request) (*http.Response, error) {
+			peer := roundTrip(func(r *http.Request) (*http.Response, error) {
+				if r.Method == "POST" {
+					return &http.Response{StatusCode: 204, ProtoMajor: 3, TLS: testState(), Body: http.NoBody}, nil
+				}
 				n := paceWindow
 				if tc == "short" {
 					n = pageSize

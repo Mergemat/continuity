@@ -69,6 +69,28 @@ func (p *pace) observe(size int, wait time.Duration, kbps int) bool {
 	return switchPath
 }
 
+// comparisonWindow returns the measured time per 96 KiB. The first
+// receipt can leave after 64 KiB of slow delivery while the foreground
+// completes its first window. The peer must still prove a payload lead.
+func (p *pace) comparisonWindow() time.Duration {
+	const slow = 1200 * time.Millisecond
+	if p.bytes == 0 {
+		if p.windows == 1 && p.previous >= slow {
+			return p.previous
+		}
+		// Below a second per window we only test an advertised HTTP/2
+		// preview. Give normal startup at least four full windows.
+		if p.estimate >= time.Second || p.windows >= 4 && p.estimate >= 450*time.Millisecond {
+			return p.estimate
+		}
+	} else if p.windows == 0 && p.bytes >= 2*paceWindow/3 {
+		if d := p.wait * paceWindow / time.Duration(p.bytes); d >= slow {
+			return min(d, 2*time.Second)
+		}
+	}
+	return 0
+}
+
 // Only move a live stream to an already negotiated, compatible transport
 // on the same endpoint. Ordinary failure recovery can still change IPs.
 func (c *Client) canMove(i int) bool {
@@ -89,6 +111,7 @@ type PathHistory struct {
 	quickUntil time.Time
 	bulk       [4]bulkSample
 	live       [2]*liveWinner
+	routes     routeHistory
 	nextTrial  time.Time
 	uploads    uploadBudget
 }

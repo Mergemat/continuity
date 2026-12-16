@@ -32,6 +32,12 @@ The protocol uses real HTTPS, and its handshake and traffic patterns can differ 
 browser's. [TLS 1.3 has limits against traffic analysis](https://www.rfc-editor.org/rfc/rfc8446.html#appendix-E.3).
 The experimental padding in the legacy checker does not apply to a paired VPN.
 
+During a slow download the core can request a short sample from the same
+gateway over a second transport. The extra traffic and timing are visible
+to a network observer. The cursor and offset are inside TLS. The core
+keeps recent delivery rates and route availability in memory for the
+current device pool, without retaining a list of destinations.
+
 The gateway suppresses per-connection HTTP library logs, which can contain
 peer addresses and handshake details. Service failures still reach the operator.
 The VPS host, operating system and network can record their own traffic metadata.

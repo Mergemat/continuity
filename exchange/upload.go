@@ -157,7 +157,7 @@ func (q *uploadBudget) admit(ctx context.Context, n int, first bool) (int, error
 	}
 }
 
-func (q *uploadBudget) release(n, capacity, target int) {
+func (q *uploadBudget) complete(n, capacity, target int, publish func()) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.used -= n
@@ -170,6 +170,9 @@ func (q *uploadBudget) release(n, capacity, target int) {
 	} else if target > capacity && capacity <= q.limit/window {
 		q.limit = max(q.limit, window*target)
 	}
+	// An admitted sender may size its next read immediately. Publish
+	// this receipt to its one-slot channel before waking the queue.
+	publish()
 	q.wake()
 }
 

@@ -115,11 +115,12 @@ func (c *Client) StartPath() (int, bool) {
 }
 
 type firstStream struct {
-	path     int
-	response *http.Response
-	cancel   context.CancelFunc
-	staged   int // undelivered payload already read by the hedge
-	trialRTT time.Duration
+	path          int
+	response      *http.Response
+	cancel        context.CancelFunc
+	staged        int // undelivered payload already read by the hedge
+	trialRTT      time.Duration
+	rollbackAfter time.Duration
 }
 
 // Authenticate each replacement link normally. An interrupted POST may
@@ -180,6 +181,9 @@ func (c *Client) start(parent context.Context, i int, data []byte) error {
 	c.negotiated[i].Store(true)
 	c.active.Store(int32(i))
 	c.streaming.Store(true)
+	if !c.openedAt.IsZero() {
+		c.noteOpening(i, res, nil)
+	}
 	c.rememberStart(i)
 	return nil
 }

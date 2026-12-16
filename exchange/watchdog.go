@@ -20,6 +20,8 @@ type watchdog struct {
 	fragmentBytes int
 	slowBulk      bool
 	comparing     bool
+	untilCursor   uint64
+	caughtUp      chan struct{}
 	race          *frameRace
 	fired         bool
 	replaying     bool
@@ -94,6 +96,10 @@ func (w *watchdog) mark(slowBulk, data bool) {
 	w.reserveUntil = time.Time{}
 	w.delivered = time.Time{}
 	if data {
+		if w.caughtUp != nil && w.client.received.Load() >= w.untilCursor {
+			close(w.caughtUp)
+			w.caughtUp = nil
+		}
 		w.delivered = w.last
 	}
 	if w.timer == nil {

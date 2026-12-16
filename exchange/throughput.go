@@ -17,10 +17,14 @@ func (w *watchdog) compareThroughput(estimate time.Duration) {
 	defer w.mu.Unlock()
 	c, h := w.client, w.race
 	pos := c.received.Load()
-	if w.fired || w.last.IsZero() || !h.eligible(pos) || c.frameHedges.Load() != 0 || !c.canMove(w.path) {
+	if w.fired || w.last.IsZero() || !h.eligible(pos) || !c.canMove(w.path) ||
+		c.frameHedges.Load() != 0 || c.timings.speedChecks.Load() != 0 {
 		return
 	}
 	peer := w.path ^ 1
+	if estimate < time.Second && (peer%2 != 1 || !c.canPreview[peer].Load()) {
+		return
+	}
 	now := time.Now()
 	// Avoid a burst of concurrent tests on a shared bottleneck.
 	history := c.History
@@ -34,10 +38,34 @@ func (w *watchdog) compareThroughput(estimate time.Duration) {
 	ctx, cancel := context.WithCancel(h.parent)
 	h.trialStop = cancel
 	w.comparing = true
-	c.frameHedges.Add(1)
-	c.timings.bulkHedges.Add(1)
 	c.timings.speedChecks.Add(1)
 	go w.fetch(ctx, cancel, peer, pos, now, estimate)
+}
+
+// Two transports can share one congested downlink. Starting a second
+// download there can queue seconds of duplicates before cancellation
+// arrives. First send only a cumulative receipt for bytes already
+// delivered. A short round trip permits a comparison, never a handoff.
+func (w *watchdog) checkPeer(ctx context.Context, path int, pos uint64, window time.Duration) (uint64, bool) {
+	c := w.client
+	budget := min(window/2, 720*time.Millisecond)
+	if window < time.Second {
+		budget = 390 * time.Millisecond
+	}
+	probe, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	_, status, err := c.request(probe, path, "POST", "/flow"+partKey(pos), nil, false)
+	if err != nil || status != 204 || probe.Err() != nil {
+		return 0, false
+	}
+	c.confirmCredit(pos)
+	// The foreground continued during the receipt. Start the payload
+	// race at its latest complete frame or skip it if it has recovered.
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	now := c.received.Load()
+	return now, !w.fired && !w.last.IsZero() && c.canMove(w.path) &&
+		probe.Err() == nil && now-pos < paceWindow
 }
 
 // A cursor GET over HTTP/2 can take several flights to reach its steady
@@ -47,6 +75,8 @@ type h2Trial struct {
 	window, limit   time.Duration
 	timer           *time.Timer
 	headers, pageBy time.Duration
+	shifted         bool
+	warmAt          time.Duration
 	client          *Client
 	cursor          uint64
 }
@@ -77,6 +107,11 @@ func readTrial(r io.Reader, compare bool, ramp *h2Trial) []byte {
 	goal := paceWindow
 	if ramp != nil {
 		goal = 2*paceWindow + 1
+		if ramp.shifted {
+			// The server already has these bytes. Stop after two windows
+			// and let receive read any trailing EOF after the handoff.
+			goal = previewSample
+		}
 	}
 	if compare {
 		data = make([]byte, 0, goal+pageSize-1)
@@ -121,6 +156,8 @@ func readTrial(r io.Reader, compare bool, ramp *h2Trial) []byte {
 					if deadline >= ramp.limit {
 						continue
 					}
+				case 2 * pageSize:
+					ramp.warmAt = time.Since(ramp.start)
 				case pageSize:
 					elapsed := time.Since(ramp.start)
 					gap := ramp.window / 3
@@ -141,7 +178,7 @@ func readTrial(r io.Reader, compare bool, ramp *h2Trial) []byte {
 		if ramp != nil && start < paceWindow && len(data) >= paceWindow {
 			// Skip a second sample if the foreground has recovered.
 			elapsed := time.Since(ramp.start)
-			progress := ramp.client.received.Load() - ramp.cursor
+			progress := max(ramp.cursor, ramp.client.received.Load()) - ramp.cursor
 			if progress >= 4*paceWindow/3 || (progress >= paceWindow && elapsed < 4*ramp.window/5) {
 				return nil
 			}
@@ -175,4 +212,48 @@ func trialFrames(data []byte, ended bool) []byte {
 		out = binary.BigEndian.AppendUint32(out, endFrame)
 	}
 	return out
+}
+
+// Estimate three receipt round trips at the faster of the last two
+// windows, rounded down to whole pages. The gap is never acknowledged
+// on behalf of the preview, even when the peer is faster.
+func previewOffset(rtt, window time.Duration) uint64 {
+	pages := 3 * rtt * (paceWindow / pageSize) / window
+	return uint64(min(maxOffset/pageSize, max(1, pages))) * pageSize
+}
+
+// Ignore the first two pages of startup, then require a 25% speed advantage
+// over the previous route. The live lead check must pass as well.
+func (p *h2Trial) faster(size int, measured, elapsed time.Duration) bool {
+	if size < previewSample || p.warmAt == 0 || elapsed < p.warmAt {
+		return false
+	}
+	budget := measured * time.Duration(size-2*pageSize) / paceWindow
+	return (elapsed-p.warmAt)*5 <= 4*budget
+}
+
+// Only the preview waits. The receive loop signals after a complete local
+// write. The comparison deadline and the foreground's lifetime both bound it.
+func (w *watchdog) waitForCursor(ctx context.Context, cursor uint64) bool {
+	w.mu.Lock()
+	if w.fired || ctx.Err() != nil {
+		w.mu.Unlock()
+		return false
+	}
+	if w.client.received.Load() >= cursor {
+		w.mu.Unlock()
+		return true
+	}
+	done := make(chan struct{})
+	w.caughtUp, w.untilCursor = done, cursor
+	w.mu.Unlock()
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		w.mu.Lock()
+		w.caughtUp = nil
+		w.mu.Unlock()
+		return false
+	}
 }

@@ -25,23 +25,74 @@ type carrier struct {
 	fresh         *http.ClientConn
 }
 
-// Only a successful standby HEAD can move this individual exchange
-// off the original pool. The admission deadline never moves it back.
+// A verified standby HEAD or an authenticated cursor retry can
+// qualify this socket. The admission deadline never moves it back.
 type relief struct {
-	c        *carrier
-	prefix   <-chan bool
-	selected atomic.Pointer[http.ClientConn]
+	interrupted atomic.Bool // watchdog expired before the original could be used
+	c           *carrier
+	prefix      <-chan bool
+	until       time.Time // a cursor retry cannot borrow a later flow's window
+	selected    atomic.Pointer[http.ClientConn]
 }
 
 func (r *relief) WaitForPrefix(done <-chan bool) { r.prefix = done }
 
-func (c *carrier) SlowCarrier() {
+func (c *carrier) SlowCarrier() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.closed && c.opening == nil && time.Now().After(c.until) {
 		c.until = time.Now().Add(8 * time.Second)
 		c.tried = false
 	}
+	return c.until
+}
+
+// Keep eligibility local to the HTTP/2 stream which lost a managed
+// throughput comparison. No other transfer may move as a result.
+type direct struct {
+	c        *carrier
+	recovery atomic.Pointer[relief]
+}
+
+// A completed speed comparison may retire an idle pool socket only.
+func (d *direct) CloseIdleConnections() { d.c.Transport.CloseIdleConnections() }
+
+func (d *direct) SlowCarrier() {
+	d.recovery.Store(&relief{c: d.c, until: d.c.SlowCarrier()})
+}
+
+// A stalled or interrupted spare does not prove the original socket failed.
+// Withdraw it from this exchange only, at most once. Other live
+// readers of the same connection keep their own cancellation handles.
+func (d *direct) WithdrawResume() bool {
+	r := d.recovery.Load()
+	if r == nil || (r.selected.Load() == nil && !r.interrupted.Load()) {
+		return false
+	}
+	d.c.mu.Lock()
+	defer d.c.mu.Unlock()
+	return !d.c.closed && d.recovery.CompareAndSwap(r, nil)
+}
+
+func (d *direct) RoundTrip(req *http.Request) (*http.Response, error) {
+	if r := d.recovery.Load(); r != nil {
+		return r.RoundTrip(req)
+	}
+	return d.c.Transport.RoundTrip(req)
+}
+
+func (d *direct) ResumeFlow(req *http.Request, valid func(*http.Response) bool) (*http.Response, error) {
+	r := d.recovery.Load()
+	if r == nil || r.selected.Load() != nil || !time.Now().Before(r.until) {
+		return d.RoundTrip(req)
+	}
+	if req.Method != http.MethodGet || req.Body != nil || req.ContentLength != 0 || valid == nil || !r.matches(req) {
+		if req.Body != nil {
+			req.Body.Close()
+		}
+		return nil, errors.New("invalid recovery request")
+	}
+	return r.qualify(req, valid)
 }
 
 func (c *carrier) next() http.RoundTripper {
@@ -50,7 +101,7 @@ func (c *carrier) next() http.RoundTripper {
 	if !c.closed && time.Now().Before(c.until) {
 		return &relief{c: c}
 	}
-	return c
+	return &direct{c: c}
 }
 
 func (c *carrier) close() {
@@ -74,9 +125,13 @@ func (c *carrier) close() {
 	c.CloseIdleConnections()
 }
 
+func (r *relief) matches(req *http.Request) bool {
+	return req.URL != nil && req.URL.Scheme == "https" && req.URL.Host == r.c.address && req.Host == r.c.address
+}
+
 func (r *relief) RoundTrip(req *http.Request) (*http.Response, error) {
 	c := r.c
-	if req.URL == nil || req.URL.Scheme != "https" || req.URL.Host != c.address || req.Host != c.address {
+	if !r.matches(req) {
 		if req.Body != nil {
 			req.Body.Close()
 		}
@@ -108,10 +163,14 @@ func (r *relief) RoundTrip(req *http.Request) (*http.Response, error) {
 	return c.Transport.RoundTrip(req)
 }
 
-// The first real bodyless HEAD qualifies the new socket. Other flows
+// The first verified response qualifies the new socket. Other flows
 // cannot use it until that response arrives. One attempt per window,
 // using the existing pinned Transport's DialContext, TLS and ALPN.
 func (r *relief) standby(req *http.Request) (*http.Response, error) {
+	return r.qualify(req, nil)
+}
+
+func (r *relief) qualify(req *http.Request, valid func(*http.Response) bool) (*http.Response, error) {
 	c := r.c
 	ctx, cancel := context.WithTimeout(req.Context(), 3*time.Second)
 	defer cancel()
@@ -131,21 +190,21 @@ func (r *relief) standby(req *http.Request) (*http.Response, error) {
 	}
 	if ctx.Err() != nil || !time.Now().Before(c.until) {
 		c.mu.Unlock()
-		return c.originalHead(req)
+		return r.originalRequest(req)
 	}
 	cc := c.fresh
 	first := cc == nil || cc.Err() != nil
 	if first {
 		if c.tried {
 			c.mu.Unlock()
-			return c.originalHead(req)
+			return r.originalRequest(req)
 		}
 		c.tried = true
 		c.opening = make(chan struct{})
 		c.cancel = cancel
 	} else if cc.Reserve() != nil {
 		c.mu.Unlock()
-		return c.originalHead(req)
+		return r.originalRequest(req)
 	}
 	c.mu.Unlock()
 
@@ -155,10 +214,30 @@ func (r *relief) standby(req *http.Request) (*http.Response, error) {
 		cc, err = c.Transport.NewClientConn(ctx, "https", c.address)
 	}
 	if err == nil {
-		res, err = cc.RoundTrip(req.WithContext(ctx))
+		if valid != nil {
+			// A live cursor uses its download watchdog, including after
+			// the short standby context ends. Pool shutdown must still
+			// interrupt an unpublished connection awaiting headers.
+			if first {
+				c.mu.Lock()
+				if c.closed {
+					err = net.ErrClosed
+				} else {
+					c.cancel = func() { cc.Close() }
+				}
+				c.mu.Unlock()
+			}
+			if err == nil {
+				res, err = cc.RoundTrip(req)
+			}
+		} else {
+			res, err = cc.RoundTrip(req.WithContext(ctx))
+		}
 	}
 	ok := err == nil && res.StatusCode == http.StatusOK && res.ProtoMajor == 2 && res.TLS != nil && res.TLS.Version == tls.VersionTLS13 && len(res.TLS.VerifiedChains) > 0
-	if ok && req.Header.Get("Exchange-Target") != "" {
+	if ok && valid != nil {
+		ok = valid(res)
+	} else if ok && req.Header.Get("Exchange-Target") != "" {
 		v := res.Header.Values("Exchange-Connected")
 		ok = len(v) == 1 && v[0] == "1"
 	}
@@ -177,15 +256,17 @@ func (r *relief) standby(req *http.Request) (*http.Response, error) {
 		c.mu.Unlock()
 	}
 	if err != nil {
-		return c.originalHead(req)
+		return r.originalRequest(req)
 	}
 	return res, nil
 }
 
-// A transport failure can retry this same session's empty HEAD once.
+// A transport failure can retry the same bodyless operation once.
 // An HTTP rejection, expired caller or closed pool is never retried.
-func (c *carrier) originalHead(req *http.Request) (*http.Response, error) {
+func (r *relief) originalRequest(req *http.Request) (*http.Response, error) {
+	c := r.c
 	if err := req.Context().Err(); err != nil {
+		r.interrupted.Store(true)
 		return nil, err
 	}
 	c.mu.Lock()

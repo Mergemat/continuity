@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"strconv"
 	"time"
 )
 
@@ -36,13 +37,15 @@ func (s *resumeHistory) choose(path int, now time.Time, limit time.Duration) int
 // locally, acknowledges new data or changes the selected path. The main
 // download goroutine owns the winner after the watchdog has stopped.
 type frameRace struct {
-	parent    context.Context
-	minCursor uint64
-	history   *resumeHistory
-	stop      context.CancelFunc
-	trialStop context.CancelFunc
-	winner    *firstStream
-	spent     attempts
+	reserved   bool
+	parent     context.Context
+	minCursor  uint64
+	history    *resumeHistory
+	stop       context.CancelFunc
+	trialStop  context.CancelFunc
+	winner     *firstStream
+	reattached *firstStream
+	spent      attempts
 }
 
 // Zero disables speculation for the remainder of this download.
@@ -124,7 +127,7 @@ func (w *watchdog) retireHedge() {
 }
 
 func validFlow(res *http.Response) bool {
-	return res.TLS != nil && len(res.TLS.VerifiedChains) > 0 && (res.ProtoMajor == 2 || res.ProtoMajor == 3) && res.StatusCode == http.StatusOK && exact(res.Header, flowHeader, flowVersion)
+	return len(res.Header.Values(offsetHeader)) == 0 && res.TLS != nil && len(res.TLS.VerifiedChains) > 0 && (res.ProtoMajor == 2 || res.ProtoMajor == 3) && res.StatusCode == http.StatusOK && exact(res.Header, flowHeader, flowVersion)
 }
 
 type bufferedFrame struct {
@@ -156,7 +159,22 @@ func (w *watchdog) fetch(ctx context.Context, cancel context.CancelFunc, path in
 		}
 	}()
 	var timeout *time.Timer
+	var shift uint64
+	measured := estimate
 	if limit > 0 {
+		sent := time.Now()
+		cursor, ok := w.checkPeer(ctx, path, pos, measured)
+		if !ok {
+			return
+		}
+		pos, start = cursor, time.Now()
+		if measured < time.Second {
+			// Let the foreground supply the next few flights while a new
+			// HTTP/2 stream ramps up. Charge only real delivery as credit.
+			shift = previewOffset(start.Sub(sent), measured)
+			estimate = 1500 * time.Millisecond
+			limit = 3 * estimate / 4
+		}
 		timeout = time.AfterFunc(limit, cancel)
 		defer timeout.Stop()
 	}
@@ -166,6 +184,16 @@ func (w *watchdog) fetch(ctx context.Context, cancel context.CancelFunc, path in
 		return
 	}
 	req.Header.Set("Cache-Control", "no-store")
+	if limit > 0 {
+		c.frameHedges.Add(1)
+		c.timings.bulkHedges.Add(1)
+		if path%2 == 1 {
+			req.Header.Set(previewHeader, "1")
+			if shift != 0 {
+				req.Header.Set(offsetHeader, strconv.FormatUint(shift, 10))
+			}
+		}
+	}
 	c.attempts.Add(1)
 	res, err := p.Transport.RoundTrip(req)
 	if err != nil {
@@ -176,35 +204,52 @@ func (w *watchdog) fetch(ctx context.Context, cancel context.CancelFunc, path in
 			res.Body.Close()
 		}
 	}()
+	if shift != 0 {
+		if !exact(res.Header, offsetHeader, strconv.FormatUint(shift, 10)) {
+			return
+		}
+		// Consume the marker here. receive only accepts contiguous
+		// streams and the winner will be reframed at its actual cursor.
+		res.Header.Del(offsetHeader)
+	}
 	if !validFlow(res) || (other || limit > 0) && res.ProtoMajor != 3-path%2 {
 		return
 	}
 	c.confirmCredit(pos)
+	if shift != 0 {
+		c.previewed.Store(int32(path + 1))
+	}
+	pos += shift
 	// Headers, heartbeats and truncated frames cannot win.
 	var data []byte
 	headers := time.Since(start)
 	ramp := limit > 0 && path%2 == 1 && res.ProtoMajor == 2 && headers <= 750*time.Millisecond
 	if ramp {
 		p := h2Trial{start: start, window: estimate, limit: limit, timer: timeout,
-			headers: headers, client: c, cursor: pos}
+			headers: headers, client: c, cursor: pos, shifted: shift != 0}
 		// The first frame may arrive coalesced after several RTTs.
 		p.pageBy = min(limit, headers+estimate/3, 850*time.Millisecond)
 		if !p.arm(max(p.pageBy, min(4*headers, time.Second))) {
 			return
 		}
 		data = readTrial(res.Body, true, &p)
+		if shift != 0 && !p.faster(len(data), measured, time.Since(start)) {
+			return
+		}
 		if len(data) >= paceWindow {
 			limit = p.limit
 		}
+	} else if shift != 0 {
+		return
 	} else {
 		data = trialPayload(res.Body, limit > 0)
 	}
-	if len(data) == 0 {
+	if len(data) == 0 || shift != 0 && !w.waitForCursor(ctx, pos) {
 		return
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if ctx.Err() != nil || w.fired || w.last.IsZero() {
+	if ctx.Err() != nil || w.fired || w.last.IsZero() || c.received.Load() < pos {
 		return
 	}
 	if other {
@@ -218,7 +263,7 @@ func (w *watchdog) fetch(ctx context.Context, cancel context.CancelFunc, path in
 	// comparison. Never redeliver them. Check progress under the same
 	// lock used to pause the watchdog before a local write.
 	delivered := c.received.Load() - pos
-	ended := limit > 0 && (len(data) < paceWindow || ramp && len(data) <= 2*paceWindow)
+	ended := limit > 0 && (len(data) < paceWindow || shift == 0 && ramp && len(data) <= 2*paceWindow)
 	if limit > 0 {
 		// Count in-flight payload for the speed test only. Discard
 		// exactly the committed prefix when transferring ownership.
@@ -248,7 +293,10 @@ func (w *watchdog) fetch(ctx context.Context, cancel context.CancelFunc, path in
 	if limit > 0 {
 		// Use one observed cursor round trip. Bound the estimate in
 		// case headers themselves sat behind a backlog.
-		h.winner.trialRTT = min(headers, 450*time.Millisecond)
+		h.winner.trialRTT = max(time.Nanosecond, min(headers, 450*time.Millisecond))
+		if shift != 0 {
+			h.winner.rollbackAfter = 3 * measured / 2
+		}
 		c.timings.speedWins.Add(1)
 	}
 	// Count the bytes that the original stream committed while the

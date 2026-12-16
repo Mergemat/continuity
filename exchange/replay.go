@@ -115,7 +115,13 @@ func (f *flowBuffer) considerGrowth(pool *ReplayBudget, pos uint64, now time.Tim
 	// Suppress expansion when the base window has recently sustained
 	// about 45 Mbps. Limit the history so a path change can recover.
 	step := pos - f.base
-	if gap <= 400*time.Millisecond {
+	// After several full windows, allow a longer wait for credit.
+	// Keep the full-ring, burst-rate and pooled allowance checks.
+	maxPause := 400 * time.Millisecond
+	if pos >= 4*flowCredit {
+		maxPause = 550 * time.Millisecond
+	}
+	if gap <= maxPause {
 		target := time.Duration(step) * 47 * time.Millisecond / ackStep
 		f.creditLag = min(200*time.Millisecond, max(-200*time.Millisecond, f.creditLag+gap-target))
 	} else {
@@ -126,7 +132,7 @@ func (f *flowBuffer) considerGrowth(pool *ReplayBudget, pos uint64, now time.Tim
 	quick := gap <= 45*time.Millisecond && f.end-f.base == flowCredit &&
 		step >= ackStep-pageSize && step <= ackStep+pageSize
 	burst := f.burst
-	f.burst = quick && prev >= 70*time.Millisecond && prev <= 400*time.Millisecond
+	f.burst = quick && prev >= 70*time.Millisecond && prev <= maxPause
 	if pos < 2*flowCredit || !quick || !burst || prev+gap > 75*time.Millisecond ||
 		f.creditLag < 0 || !pool.acquire() {
 		return

@@ -686,21 +686,40 @@ The managed Mac core requires evidence before it gives HTTP/3 priority
 over slow HTTP/2. The same preference applies to the combined initial
 request on a warm path. Both paths stay available.
 
-The managed Mac core can compare the active stream with a verified
-peer on the same IP while the download continues. It considers a first
-window taking at least 1.2 seconds per 96 KiB, or two consecutive windows
-each taking at least a second per 96 KiB. The other transport must have
-already negotiated cursor delivery. The core issues at most one comparison
-GET per download and one per four seconds across the pool.
+The managed Mac core can test a verified transport at the same IP
+while the original stream keeps delivering bytes. It does this once
+per download at most, with four seconds between tests across the pool.
+The first step is an empty receipt for data already written. If that
+takes too long, or the original stream delivers another 96 KiB during
+the wait, the test stops. This limits extra traffic on a shared link.
 
-The main stream keeps delivering bytes. A comparison normally needs
-96 KiB of complete frames and a twofold lead over current progress.
-HTTP/2 can take several round trips to reach its steady rate. If early
-data justifies waiting longer, the core can compare up to 224 KiB within
-two seconds. A sample of at least 144 KiB can qualify with a 1.5-fold
-lead. A verified end marker can shorten a sample to 32 KiB. The decision
-also includes the cost of catching up. A losing comparison costs bandwidth
-and may slow a shared link. No second connection to the destination opens.
+Two situations can trigger the test.
+
+* **Slow from the start or after a slowdown.** The first 64 KiB or more
+  after startup takes at least 1.2 seconds per 96 KiB, or two complete
+  windows each take at least one second per 96 KiB. The second transport
+  usually needs 96 KiB of complete frames and twice the live progress.
+  A verified end marker can shorten a sample to 32 KiB. HTTP/2 can take
+  up to two seconds and 224 KiB to prove a lead of at least 1.5 times
+  the original progress once it has delivered at least 144 KiB.
+* **Sustained slow HTTP/3.** After at least four windows, both latest
+  windows take at least 450 milliseconds per 96 KiB, with the faster of
+  the two under a second. A compatible HTTP/2
+  gateway can supply a [preview further ahead](EXCHANGE.md#previewing-buffered-data)
+  if the receipt comes back within 390 milliseconds. The original stream
+  must deliver the intervening bytes. The preview must beat the recent
+  rate by at least 25% after its first 64 KiB and hold a live lead.
+
+Both checks reuse the same destination connection. Slow or canceled
+previews can still cost bandwidth, especially on a shared route.
+Older gateways keep the first check.
+
+If the second check wins on a short burst and slows down again, the
+client can return once after two fresh windows. When a download over
+1 MiB finishes, the core can close idle connections to the sampled IP
+if that preview lost or its winning rate was below 3 Mbps. This avoids
+reusing a stalled idle connection. The next request may need a fresh
+handshake. Other active streams stay open.
 
 New connections need not wait for the whole download to finish. Once
 the winning stream delivers two fresh windows, a window delivered
@@ -723,6 +742,11 @@ and client identity. Its standby HEAD has a three-second budget. A
 transport failure can retry that empty HEAD on the original connection
 with the same session ID. A rejection or caller cancellation ends the
 attempt. No extra upload or new connection to the destination is needed.
+If the standby fails while resuming a download, the client can return
+to the original connection after the usual alternatives fail. A data
+upload that lost its receipt may repeat the same part once after a
+verified HTTP/2 retry delivers fresh bytes on its original path.
+The gateway checks the part number and digest before acknowledging it.
 The extra handshake can cost time and bandwidth if both paths are slow.
 
 Two consecutive windows of at least two seconds each also allow

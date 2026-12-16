@@ -84,6 +84,68 @@ func TestReplayCreditSpacing(t *testing.T) {
 	}
 }
 
+func TestReplayCreditAcrossSchedules(t *testing.T) {
+	const expandedStep = 384 << 10
+	// Check boundaries with a lagging receipt and with up-to-date
+	// receipts. A partial frame may carry us across the switch.
+	for _, tc := range []struct {
+		offset           uint64
+		lagging, current bool
+	}{
+		{expandedCredit, true, true},
+		{expandedCredit + ackStep, false, true},
+		{expandedCredit + expandedStep, true, false},
+		{expandedCredit + 2*ackStep, false, true},
+		{expandedCredit + 2*expandedStep, true, true},
+	} {
+		for _, skew := range []uint64{0, 1, pageSize - 1} {
+			pos := tc.offset + skew
+			before := pos - pageSize
+			if creditDue(before, pos, 0) != tc.lagging || creditDue(before, pos, before) != tc.current {
+				t.Fatalf("unexpected credit at %d", pos)
+			}
+		}
+	}
+	// Assume either schedule can be selected on every frame. Every
+	// common boundary must advance even if the other credits are lost.
+	for boundary := uint64(expandedCredit); boundary <= 8*flowCredit; boundary += 2 * expandedStep {
+		for _, offset := range []uint64{0, 1, pageSize - 1} {
+			pos := boundary + offset
+			for _, confirmed := range []uint64{0, pos - flowCredit - 1, pos - flowCredit, pos - pageSize} {
+				if !creditDue(pos-pageSize, pos, confirmed) {
+					t.Fatalf("missed common credit at %d with %d confirmed", pos, confirmed)
+				}
+			}
+		}
+	}
+}
+
+func TestReplayLongPauseAfterSeveralWindows(t *testing.T) {
+	for _, tc := range []struct {
+		start uint64
+		pause time.Duration
+		want  bool
+	}{
+		{2 * flowCredit, 450 * time.Millisecond, false},
+		{4 * flowCredit, 450 * time.Millisecond, true},
+		{4 * flowCredit, 551 * time.Millisecond, false},
+	} {
+		var pool ReplayBudget
+		pool.SetLimit(1)
+		now := time.Now()
+		f := flowBuffer{pages: make([][]byte, flowCredit/pageSize), base: tc.start, lastCredit: now}
+		for _, gap := range []time.Duration{tc.pause, 25 * time.Millisecond, 25 * time.Millisecond} {
+			f.end = f.base + flowCredit
+			now = now.Add(gap)
+			f.considerGrowth(&pool, f.base+ackStep, now)
+			f.base += ackStep
+		}
+		if (pool.used.Load() != 0) != tc.want {
+			t.Fatalf("start %d, pause %v: loan %d", tc.start, tc.pause, pool.used.Load())
+		}
+	}
+}
+
 func TestReplayRequiresSustainedBurst(t *testing.T) {
 	for _, tc := range []struct {
 		name                string

@@ -197,6 +197,9 @@ func TestMissedHeartbeatComparison(t *testing.T) {
 						if i != want || !strings.HasSuffix(r.URL.Path, "/flow/7") {
 							t.Error("unexpected comparison", i)
 						}
+						if r.Method == "POST" {
+							return &http.Response{StatusCode: 204, ProtoMajor: 3, TLS: testState(), Body: http.NoBody}, nil
+						}
 						attempts.Add(1)
 						defer closed.Add(1)
 						<-r.Context().Done()

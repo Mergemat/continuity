@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -18,7 +20,7 @@ import (
 // Same authenticated gateway on two listeners so a test can drain the
 // new connection with GOAWAY while leaving the original one intact.
 func TestCarrierStandby(t *testing.T) {
-	for _, mode := range []string{"healthy", "silent", "mixed", "refused", "wrong pin", "reset", "rejected", "missing grant", "withdrawn", "cancel", "goaway", "shutdown", "expired"} {
+	for _, mode := range []string{"healthy", "silent", "mixed", "refused", "wrong pin", "reset", "rejected", "missing grant", "withdrawn", "cancel", "goaway", "shutdown", "expired", "cursor", "cursor rejected", "cursor missing", "cursor expired", "cursor close", "cursor interrupted", "cursor refused"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 			defer cancel()
@@ -51,6 +53,26 @@ func TestCarrierStandby(t *testing.T) {
 								return
 							}
 						}
+					}
+					if r.URL.Path == "/id/flow/32" && name == "new" {
+						if mode == "cursor rejected" {
+							w.WriteHeader(403)
+							return
+						}
+						if mode != "cursor missing" {
+							w.Header().Set("Cursor", "ready")
+						}
+						if mode != "cursor close" && mode != "cursor interrupted" {
+							w.WriteHeader(200)
+							w.(http.Flusher).Flush()
+						}
+						close(held)
+						select {
+						case <-release:
+							io.WriteString(w, "tail")
+						case <-r.Context().Done():
+						}
+						return
 					}
 					if r.URL.Path == "/hold" {
 						close(held)
@@ -97,7 +119,7 @@ func TestCarrierStandby(t *testing.T) {
 					t.Error("unexpected dial")
 				}
 				if dials.Add(1) > 1 {
-					if mode == "refused" {
+					if mode == "refused" || mode == "cursor refused" {
 						return nil, net.ErrClosed
 					}
 					target = fresh.Listener.Addr().String()
@@ -121,6 +143,98 @@ func TestCarrierStandby(t *testing.T) {
 			}
 			original := c.next()
 			send(original, "GET", "/start", "old", 200)
+			if strings.HasPrefix(mode, "cursor") {
+				current, other := original.(*direct), c.next()
+				current.SlowCarrier()
+				if current.WithdrawResume() {
+					t.Fatal("withdrawn before use")
+				}
+				// Ordinary reads and credits cannot open the spare.
+				send(current, "GET", "/overlap", "old", 200)
+				send(current, "POST", "/id/flow/31", "old", 200)
+				if dials.Load() != 1 {
+					t.Fatal("speculative carrier")
+				}
+				if mode == "cursor expired" {
+					current.recovery.Load().until = time.Now().Add(-time.Second)
+				}
+				req, _ := http.NewRequestWithContext(ctx, "GET", old.URL+"/id/flow/32", nil)
+				valid := func(r *http.Response) bool { return r.Header.Get("Cursor") == "ready" }
+				if mode == "cursor interrupted" {
+					watch, stop := context.WithCancel(ctx)
+					defer stop()
+					done := make(chan error, 1)
+					go func() { _, err := current.ResumeFlow(req.WithContext(watch), valid); done <- err }()
+					select {
+					case <-held:
+					case <-ctx.Done():
+						t.Fatal("no cursor request")
+					}
+					stop()
+					if !errors.Is(<-done, context.Canceled) || !current.WithdrawResume() || current.WithdrawResume() {
+						t.Fatal("lost interrupted request or repeated withdrawal")
+					}
+					send(current, "GET", "/id/flow/32", "old", 200)
+					if dials.Load() != 2 {
+						t.Fatal("unexpected standby dial")
+					}
+					return
+				}
+				if mode == "cursor close" {
+					done := make(chan error, 1)
+					go func() { _, err := current.ResumeFlow(req, valid); done <- err }()
+					select {
+					case <-held:
+					case <-ctx.Done():
+						t.Fatal("no resume")
+					}
+					p.Close()
+					if !errors.Is(<-done, net.ErrClosed) || dials.Load() != 2 || current.WithdrawResume() {
+						t.Fatal("retry outlived shutdown")
+					}
+					return
+				}
+				res, err := current.ResumeFlow(req, valid)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer res.Body.Close()
+				resume()
+				if mode == "cursor" {
+					b, e := io.ReadAll(res.Body)
+					if string(b) != "tail" || e != nil {
+						t.Fatalf("lost live response %q: %v", b, e)
+					}
+					send(current, "PUT", "/end", "new", 200)
+					if !current.WithdrawResume() || current.WithdrawResume() {
+						t.Fatal("withdrawal must be one-shot")
+					}
+					send(current, "GET", "/id/flow/36", "old", 200)
+				} else {
+					if mode == "cursor rejected" && res.StatusCode != 403 {
+						t.Fatal("replayed rejection")
+					}
+					if mode == "cursor refused" && res.Header.Get("Socket") != "old" {
+						t.Fatal("did not use original")
+					}
+					if current.recovery.Load().selected.Load() != nil || c.fresh != nil {
+						t.Fatal("unverified carrier")
+					}
+					if current.WithdrawResume() {
+						t.Fatal("withdrew failed qualification")
+					}
+					send(current, "PUT", "/end", "old", 200)
+				}
+				send(other, "DELETE", "/other", "old", 200)
+				want := int32(2)
+				if mode == "cursor expired" {
+					want = 1
+				}
+				if dials.Load() != want || heads.Load() != 0 {
+					t.Fatalf("dials %d, heads %d", dials.Load(), heads.Load())
+				}
+				return
+			}
 			c.SlowCarrier()
 			if dials.Load() != 1 {
 				t.Fatal("speculative dial")

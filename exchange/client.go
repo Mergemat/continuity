@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,10 +33,14 @@ type Client struct {
 	samples          [4]bulkSample // download worker hands this to connect through done
 	slowSwitches     atomic.Uint64
 	negotiated       [4]atomic.Bool
+	canPreview       [4]atomic.Bool
 	canAbort         [4]atomic.Bool
 	streaming        atomic.Bool
 	received         atomic.Uint64
-	confirmed        atomic.Uint64 // cumulative download credit verified by the gateway
+	preview          atomic.Pointer[previewCredit]
+	confirmed        atomic.Uint64    // cumulative download credit verified by the gateway
+	resumedFrame     [2]atomic.Uint64 // first committed cursor of the latest H2 retry
+	restored         atomic.Int32     // restored path + 1 until the first credit receipt
 	// Stall is an optional first-attempt progress timeout. Set it before
 	// Connect. It only applies when the alternate has already authenticated.
 	Stall          time.Duration
@@ -54,6 +59,7 @@ type Client struct {
 	// TraceDownload enables duration and heartbeat counters for cursor downloads.
 	TraceDownload bool
 	timings       flowTimings
+	previewed     atomic.Int32
 
 	paths    []Path
 	timeout  time.Duration
@@ -70,6 +76,9 @@ type Client struct {
 	opening  *startupPath // set before use, never shared with another client
 	started  atomic.Bool
 
+	openedAt, established time.Time
+
+	unreachable [4]atomic.Bool // HEAD ended in a transport failure, never a rejection
 	prefixWatch atomic.Pointer[watchdog]
 	prefixReady [4]atomic.Bool
 }
@@ -95,7 +104,7 @@ func newClient(paths []Path, timeout time.Duration) *Client {
 	return c
 }
 
-// Opened reports successful HEADs by transport across configured addresses.
+// Opened reports authenticated paths by transport across configured addresses.
 func (c *Client) Opened() [2]bool {
 	return [2]bool{c.ready[0].Load() || c.ready[2].Load(), c.ready[1].Load() || c.ready[3].Load()}
 }
@@ -135,6 +144,10 @@ func (c *Client) disable(i int) {
 }
 
 func (c *Client) request(parent context.Context, i int, method, key string, b []byte, fast bool) ([]byte, int, error) {
+	return c.part(parent, i, method, key, b, fast, 0)
+}
+
+func (c *Client) part(parent context.Context, i int, method, key string, b []byte, fast bool, credit uint64) ([]byte, int, error) {
 	if c.lost[i].Load() {
 		return nil, 0, errors.New("path removed")
 	}
@@ -159,6 +172,18 @@ func (c *Client) request(parent context.Context, i int, method, key string, b []
 		req.Header.Set("Exchange-Target", c.target)
 	}
 	req.Header.Set("Cache-Control", "no-store")
+	var won *previewCredit
+	if method == "POST" {
+		if p := c.preview.Load(); p != nil && p.path == i {
+			// Receipts queued before the handover can arrive out of order.
+			if raw, ok := strings.CutPrefix(key, "/flow/"); ok {
+				if pos, err := strconv.ParseUint(raw, 10, 63); err == nil && pos > p.after {
+					won = p
+					req.Header.Set(previewHeader, "adopt")
+				}
+			}
+		}
+	}
 	if method == "PUT" {
 		req.Header.Set("Content-Type", "application/octet-stream")
 	}
@@ -170,8 +195,22 @@ func (c *Client) request(parent context.Context, i int, method, key string, b []
 		stall = c.watchRequest(i, true, cancel, method == "PUT" && len(b) > 0)
 		defer stall.pause()
 	}
-	res, err := path.Transport.RoundTrip(req)
+	var res *http.Response
+	if !fast && credit != 0 && method == http.MethodPost && len(b) == 0 && key == "/flow"+partKey(credit) {
+		res, _, err = c.recoverRoute(parent, i, req, cancel, credit)
+		if res == nil && err == nil {
+			return nil, 0, nil
+		}
+	} else {
+		res, err = path.Transport.RoundTrip(req)
+	}
+	if method == "HEAD" && !c.openedAt.IsZero() && parent.Err() == nil {
+		defer c.noteOpening(i, res, err)
+	}
 	if err != nil {
+		if method == "HEAD" && c.PreferH2 && len(c.paths) == 4 && res == nil && parent.Err() == nil && routeFailure(err) {
+			c.unreachable[i].Store(true)
+		}
 		return nil, 0, err
 	}
 	defer res.Body.Close()
@@ -179,12 +218,16 @@ func (c *Client) request(parent context.Context, i int, method, key string, b []
 		return nil, 0, errRejected
 	}
 	status := res.StatusCode
+	if won != nil && status == http.StatusNoContent && res.ProtoMajor == 2 {
+		c.preview.CompareAndSwap(won, nil)
+	}
 	if method == "HEAD" && status == 200 {
 		if c.target != "" && !exact(res.Header, "Exchange-Connected", "1") {
 			return nil, status, errRejected
 		}
 		c.canAbort[i].Store(res.Header.Get("Exchange-Abort") == "1")
 		c.negotiated[i].Store(exact(res.Header, flowHeader, flowVersion))
+		c.canPreview[i].Store(res.ProtoMajor == 2 && exact(res.Header, previewHeader, previewVersion))
 		supportsStart := supportsPrefix(res.Header)
 		if supportsStart {
 			c.rememberStart(i)
@@ -328,12 +371,32 @@ func (c *Client) doWithCredit(ctx context.Context, method, key string, b []byte,
 
 func (c *Client) doRequest(ctx context.Context, method, key string, b []byte, credit uint64, fast bool) ([]byte, int, error) {
 	first := c.Active()
+	// Only outstanding data PUTs can seek a missing receipt after
+	// the response has resumed on the original H2 path.
+	oldPart := method == http.MethodPut && len(b) > 0 && first%2 == 1 && c.PreferH2 && c.Streaming()
+	var before uint64
+	if oldPart {
+		before = c.received.Load()
+	}
+	// A restored connection may still be draining. Its peers just
+	// failed, so give the first credit batch the full request timeout.
+	restored := credit != 0 && c.restored.Load() == int32(first+1)
+	if restored {
+		fast = false
+	}
 	var failures error
 	var tried attempts
 	for i := first; ; {
-		d, status, err := c.request(ctx, i, method, key, b, fast && tried == 0)
+		var by time.Time
+		if credit > 0 && tried != 0 && len(c.paths) == 4 && c.PreferH2 {
+			by = time.Now().Add(c.timeout)
+		}
+		d, status, err := c.part(ctx, i, method, key, b, fast && tried == 0, credit)
 		if err == nil {
-			if tried != 0 {
+			if restored {
+				c.restored.CompareAndSwap(int32(first+1), 0)
+			}
+			if tried != 0 && status != 0 {
 				c.active.CompareAndSwap(int32(first), int32(i))
 			}
 			return d, status, nil
@@ -346,7 +409,28 @@ func (c *Client) doRequest(ctx context.Context, method, key string, b []byte, cr
 		}
 		failures = errors.Join(failures, fmt.Errorf("path %d %s %s: %w", i, method, key, err))
 		next, ok := c.retry(i, &tried)
+		if !ok && oldPart && i != first && c.resumedFrame[first/2].Load() > before &&
+			c.Active() == first && c.usable(first) && c.ready[first].Load() && c.compatible(first) {
+			// All other paths failed, but the original H2 has delivered
+			// a fresh cursor frame while this PUT was outstanding. Retry
+			// the same number and bytes once. The gateway checks the
+			// retained digest before acknowledging a duplicate.
+			oldPart = false
+			c.redials.Add(1)
+			c.retries.Add(1)
+			next, ok = first, true
+		}
 		if !ok {
+			// A failed cumulative receipt must not tear down a recovering
+			// download. It can use the same bounded, bodyless fallback as a
+			// cursor GET, but cannot make a path eligible for application writes.
+			if j, ok := c.lateFamily(i, err, by); ok && credit != 0 {
+				_, err = c.resumeFamily(ctx, j, by, credit)
+				if err == nil || ctx.Err() == nil && !errors.Is(err, errRejected) && c.confirmed.Load() >= credit {
+					return nil, 0, nil
+				}
+				return nil, 0, errors.Join(failures, err)
+			}
 			return nil, 0, failures
 		}
 		i = next
@@ -463,6 +547,7 @@ func (c *Client) upload(ctx context.Context, ep Endpoint, abort context.CancelCa
 					}
 					abort(e)
 				}
+				publish := func() { done <- feedback{next, len(b), e} }
 				if charge {
 					single := next
 					if e == nil {
@@ -474,9 +559,10 @@ func (c *Client) upload(ctx context.Context, ep Endpoint, abort context.CancelCa
 							next = max(next, min(readLimit(share), len(b)*uploadGrowth))
 						}
 					}
-					budget.release(size, len(b), single)
+					budget.complete(size, len(b), single, publish)
+				} else {
+					publish()
 				}
-				done <- feedback{next, len(b), e}
 			}()
 		}
 		if err == io.EOF {
@@ -597,7 +683,13 @@ func (c *Client) connect(parent context.Context, ep Endpoint, target string, rea
 	stop := context.AfterFunc(ctx, closeEP)
 	defer func() { cancel(nil); stop(); closeEP() }()
 	c.target = target
+	if len(c.paths) == 4 && c.PreferH2 && c.History != nil && target != "" {
+		c.openedAt = time.Now()
+	}
 	err := c.open(ctx, prefix)
+	if err == nil && !c.openedAt.IsZero() {
+		c.established = time.Now()
+	}
 	opened := err == nil
 	if ready != nil {
 		err = errors.Join(err, ready(err))
@@ -643,6 +735,23 @@ func (c *Client) connect(parent context.Context, ep Endpoint, target string, rea
 	_, _, err = c.do(ctx, "DELETE", "", nil)
 	if err == nil && c.History != nil {
 		c.rememberSuccess()
+		c.releaseSlowPreview()
 	}
 	return err
+}
+
+func (c *Client) releaseSlowPreview() {
+	i := int(c.previewed.Load()) - 1
+	if i < 0 || c.received.Load() <= flowCredit {
+		return
+	}
+	if c.timings.speedWins.Load() > 0 && (c.samples[i].at.IsZero() || c.samples[i].kbps >= 3000) {
+		return
+	}
+	if closer, ok := c.paths[i].Transport.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+		if q, ok := c.paths[i^1].Transport.(interface{ CloseIdleConnections() }); ok {
+			q.CloseIdleConnections()
+		}
+	}
 }

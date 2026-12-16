@@ -16,12 +16,16 @@ import (
 
 type flowReader struct {
 	*bytes.Reader
-	ctx    context.Context
-	delay  time.Duration
-	closed *atomic.Int32
+	ctx       context.Context
+	delay     time.Duration
+	closed    *atomic.Int32
+	recoverAt int
 }
 
 func (r *flowReader) Read(dst []byte) (int, error) {
+	if r.recoverAt > 0 && r.Len() < r.recoverAt {
+		r.delay = 20 * time.Millisecond
+	}
 	if len(dst) > 4 && r.delay > 0 {
 		select {
 		case <-time.After(r.delay):
@@ -34,7 +38,8 @@ func (r *flowReader) Read(dst []byte) (int, error) {
 func (r *flowReader) Close() error { r.closed.Add(1); return nil }
 
 func TestBulkComparison(t *testing.T) {
-	for _, name := range []string{"faster", "larger offset", "slower", "late", "heartbeat", "truncated", "denied", "fast enough", "busy pool", "unsupported", "manual", "non-managed", "wrong identity", "duplicate cursor version", "wrong trial protocol", "single slow window", "foreground ends"} {
+	for _, name := range []string{"faster", "larger offset", "slower", "late", "heartbeat", "truncated", "denied", "fast enough", "busy pool", "unsupported", "manual", "non-managed", "wrong identity", "duplicate cursor version", "wrong trial protocol", "single slow window", "foreground ends",
+		"busy downlink", "ignored cancellation", "denied receipt", "wrong receipt identity", "cursor moved", "recovered foreground"} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				const step = pageSize / 2
@@ -48,18 +53,50 @@ func TestBulkComparison(t *testing.T) {
 				for i := range data {
 					data[i] = byte((i*i + 3*i + 1) % 251)
 				}
-				var gets, closed atomic.Int32
+				var gets, closed, checks atomic.Int32
 				var paths [2]Path
 				for i := range paths {
 					paths[i] = Path{Address: "localhost", Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
 						res := &http.Response{StatusCode: 204, Header: make(http.Header), TLS: testState(), ProtoMajor: 3 - i, Body: http.NoBody}
 						if req.Method == "POST" {
+							if i == 1 && gets.Load() == 1 {
+								if checks.Add(1) != 1 || req.ContentLength != 0 || req.Header.Get(previewHeader) != "" ||
+									!strings.HasSuffix(req.URL.Path, "/flow/"+strconv.Itoa(13*step)) {
+									t.Errorf("unexpected peer receipt %v, size %d", req.URL, req.ContentLength)
+								}
+								switch name {
+								case "busy downlink":
+									start := time.Now()
+									<-req.Context().Done()
+									if time.Since(start) != 555*time.Millisecond {
+										t.Errorf("receipt timeout %v", time.Since(start))
+									}
+									return nil, req.Context().Err()
+								case "ignored cancellation":
+									time.Sleep(650 * time.Millisecond)
+								case "denied receipt":
+									res.StatusCode = 403
+								case "wrong receipt identity":
+									res.TLS = nil
+								case "cursor moved":
+									time.Sleep(410 * time.Millisecond)
+								case "recovered foreground":
+									time.Sleep(500 * time.Millisecond)
+								}
+							}
 							return res, nil
+						}
+						if got := exact(req.Header, previewHeader, "1"); got != (i == 1) {
+							t.Errorf("preview GET on path %d = %t", i, got)
 						}
 						gets.Add(1)
 						_, cursor, _ := strings.Cut(req.URL.Path, "/flow/")
 						pos, err := strconv.Atoi(cursor)
-						if err != nil || (i == 0 && pos != 0) || (i == 1 && pos != 13*step) {
+						want := 13 * step
+						if name == "cursor moved" {
+							want += 2 * step
+						}
+						if err != nil || (i == 0 && pos != 0) || (i == 1 && pos != want) {
 							t.Errorf("unexpected cursor %d on path %d", pos, i)
 							return nil, io.ErrUnexpectedEOF
 						}
@@ -106,7 +143,11 @@ func TestBulkComparison(t *testing.T) {
 						if i == 1 && name == "heartbeat" {
 							payload = binary.BigEndian.AppendUint32(nil, 0)
 						}
-						res.Body = &flowReader{bytes.NewReader(payload), req.Context(), delay, &closed}
+						r := &flowReader{Reader: bytes.NewReader(payload), ctx: req.Context(), delay: delay, closed: &closed}
+						if name == "recovered foreground" && i == 0 {
+							r.recoverAt = len(payload) - 13*(step+4)
+						}
+						res.Body = r
 						return res, nil
 					})}
 				}
@@ -140,10 +181,17 @@ func TestBulkComparison(t *testing.T) {
 				case "fast enough", "unsupported", "single slow window", "busy pool", "manual", "non-managed":
 					want = 0
 				}
-				if attempts != want || gets.Load() != int32(want+1) || closed.Load() != gets.Load() || c.stalls.Load() != 0 || c.retries.Load() != 0 {
+				if n, _ := c.SpeedChecks(); n != want || checks.Load() != int32(want) {
+					t.Fatalf("comparison count = %d, receipts = %d, want %d", n, checks.Load(), want)
+				}
+				switch name {
+				case "busy downlink", "ignored cancellation", "denied receipt", "wrong receipt identity", "recovered foreground":
+					want = 0
+				}
+				if attempts != want || c.BulkHedges() != want || gets.Load() != int32(want+1) || closed.Load() != gets.Load() || c.stalls.Load() != 0 || c.retries.Load() != 0 {
 					t.Fatalf("attempts=%d wanted=%d gets=%d closed=%d stalls=%d retries=%d", attempts, want, gets.Load(), closed.Load(), c.stalls.Load(), c.retries.Load())
 				}
-				if name == "faster" || name == "larger offset" {
+				if name == "faster" || name == "larger offset" || name == "cursor moved" {
 					if wins != 1 || c.Active() != 1 || elapsed >= 4*time.Second {
 						t.Fatalf("wins=%d active=%d duration=%v", wins, c.Active(), elapsed)
 					}

@@ -183,7 +183,9 @@ limits new allocations without invalidating existing replay data.
 
 The receiver sends a credit update at 256 KiB boundaries with up to four
 updates in flight. While locally delivered bytes exceed the confirmed
-offset by more than 1 MiB, it uses 512 KiB boundaries instead. A validated
+offset by more than 1 MiB, it uses 512 KiB boundaries through 1.5 MiB
+of delivery, then 384 KiB boundaries. The four outstanding updates
+can then cover the expanded replay window. A validated
 POST or cursor GET response confirms all earlier offsets. An older,
 already covered update can be skipped or lose its response without
 forcing a path change. Local delivery alone never proves confirmation.
@@ -195,6 +197,57 @@ the selected retry path. A failed local write terminates the stream because a
 partial write cannot be replayed safely. A resumed download must deliver
 progress before another recovery attempt is possible. The stream survives
 transport failure only while the original server session remains available.
+
+### Previewing buffered data
+
+For an HTTP/2 speed comparison the client sends `Exchange-Preview: 1`
+on a cursor GET. The gateway sends at most 288 KiB before waiting for
+a new HTTP/2 credit marked `Exchange-Preview: adopt` past the preview's
+start. Only the winning reader sends this mark, after its first new
+local delivery. A losing reader closes the response. The server can
+ask the client to renew a paused preview after two seconds.
+
+A gateway can advertise `Exchange-Preview: offset/1` on an authenticated
+HTTP/2 cursor HEAD. A client with this capability can ask for a later
+sample by adding `Exchange-Offset` to the preview GET. The URL still
+acknowledges exactly the committed prefix. The header carries a positive
+decimal byte distance of one to twelve 32 KiB pages. The client estimates
+three receipt round trips of foreground progress, rounded down to pages.
+The server requires the gap and 192 KiB of sample data in its replay
+buffer. It rejects an invalid offset with 400 and insufficient data
+with 409, leaving credit unchanged in both cases.
+
+The gateway echoes the exact offset and starts the response that many
+bytes ahead. A missing, different, duplicate or unsolicited offset cannot
+win. The original reader keeps sole ownership of the gap. After 192 KiB
+the preview must have delivered its last 128 KiB fast enough to beat the
+faster of the last two complete foreground windows. It can wait for the
+gap to close only within its own deadline. Before a handoff the client
+discards overlap, including progress made during this wait. A timeout,
+EOF or cancellation on the foreground abandons any outstanding preview.
+Only a complete local write advances the committed cursor.
+
+A short burst can make a preview look faster than it is. The client
+excludes the staged bytes and measures fresh delivery. If two successive
+96 KiB windows each take over 1.5 times the original time per window,
+the client can return to the authenticated original transport once.
+The returned GET uses the latest committed cursor. A return never
+reopens the destination.
+
+### An address becoming reachable
+
+A managed download can recover even if both transports on the second
+configured IP were unreachable at startup. After a failed retry with
+time remaining, the client can send a bodyless request for the existing
+session's cursor on that IP. It uses the same protocol as the authenticated
+stream. A successful receipt confirms credit only. A verified cursor
+response is required to make the new path available for application data.
+
+A new connection in the same pool can also establish that the old IP
+has no local route and the other IP works. After half the retry budget,
+up to four requests per pool can test that hint in parallel with a silent
+retry. A download needs a complete frame to win this race. Both requests
+share the original deadline. No additional target connection opens.
 
 ### Detecting incomplete frames
 
@@ -257,7 +310,7 @@ An unanswered request consumes that attempt.
 **Slow delivery.** A managed stream can also compare sustained delivery
 with the other transport on the same IP. See [slow transfers](GATEWAY.md#slow-transfers)
 for the trigger and proof required. Only the ordinary reader commits
-bytes. The overlapping GET begins at the last committed cursor and
+bytes. The overlapping GET acknowledges the last committed cursor and
 can stage up to 224 KiB of payload. A win drops every byte already
 committed during the comparison, even across different frame boundaries.
 A partial frame on the original stream counts toward its measured
@@ -309,6 +362,7 @@ origin connection. The overlap uses the existing cursor protocol.
 Reproduce the partial-frame, heartbeat and backpressure cases with
 
 ```sh
+go test -race -count=20 -run '^Test(PreviewGets|PreviewPost|ShiftedReturn|PreviewIdleScope|LateFamilyCursor|LateFamilyCredit|UploadBudgetReceiptBeforeAdmission)$' ./exchange
 go test -race -count=20 -run '^Test(HedgeBudget|RepeatedRecovery|FrameRace|TrickleResume|DownloadWaits|CursorRetrySkipsLegacy|LivePartialFrame)$' ./exchange ./internal/link
 ```
 
