@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -22,6 +23,7 @@ type httpStream struct {
 	body   io.ReadCloser
 	send   func([]byte) error
 	finish func()
+	closed <-chan struct{}
 }
 
 func (s *httpStream) write(c *tls.Conn, timeout time.Duration, data []byte) error {
@@ -113,7 +115,7 @@ func acceptHTTP(ctx context.Context, c *tls.Conn, protocols *http.Protocols) (*h
 					return err
 				}
 				return flush()
-			}, finish: func() { close(release) }}
+			}, closed: ended, finish: sync.OnceFunc(func() { close(release) })}
 			select {
 			case ready <- stream:
 				// The handler must outlive every use of the body and response writer.

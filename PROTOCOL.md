@@ -55,11 +55,14 @@ connection pair supplies the same exporter inputs as raw mode.
 
 Prefix the selected interactive proof label with `http2-` before hashing.
 HTTP DATA boundaries have no framing significance. Side-specific
-half-close records remain inside the stream. The client waits for the
-server to close after the final acknowledgement, subject to the path
-timeout. Each connection is dedicated to this trial and is retired on
-failure or completion. The diagnostic does not reuse connections or
-support an HTTP intermediary that terminates TLS.
+half-close records remain inside the stream. Once both directions have
+finished and the peer has acknowledged all records, the server ends the
+response. This allows HTTP/2 to send the final acknowledgement before TLS
+teardown. The client waits for the response to end and closes its socket.
+The server allows up to one path timeout for the client to do so. A stream
+ending with an outstanding record still counts as a failed path. Each
+connection is dedicated to this trial. The diagnostic requires end-to-end
+TLS and retires both connections on failure or completion.
 
 ### Optional padding
 

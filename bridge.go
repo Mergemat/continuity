@@ -307,9 +307,13 @@ func (p Pair) bridge(parent context.Context, local Endpoint, h2, server bool) er
 		// A failed final ACK must be retried on the standby before
 		// either direction can be considered complete.
 		if active && sentFinal && head == tail && rx.final && rx.committed+1 == rx.next {
-			if h2 && !server {
-				// A request-body write may still be in the HTTP transport buffer.
-				// Wait for the server to process our last ACK before retiring TLS.
+			if h2 {
+				// Server Flush can return while the final ACK is still in the
+				// transport buffer. Stop the request reader, end the response,
+				// and let the client retire its socket after receiving the ACK.
+				if server {
+					streams[path].body.Close()
+				}
 				deadline.Reset(p.Timeout)
 				select {
 				case <-ended[path]:
@@ -317,6 +321,16 @@ func (p Pair) bridge(parent context.Context, local Endpoint, h2, server bool) er
 					return ctx.Err()
 				case <-deadline.C:
 					return errors.New("HTTP exchange did not finish")
+				}
+				if server {
+					streams[path].finish()
+					select {
+					case <-streams[path].closed:
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-deadline.C:
+						return errors.New("HTTP peer did not finish")
+					}
 				}
 			}
 			return nil
