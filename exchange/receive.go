@@ -38,7 +38,7 @@ func (c *Client) receive(ctx context.Context, path int, ep Endpoint, updates cha
 			cancel()
 		}
 	}()
-	p := c.paths[path]
+	p := c.route(path)
 	cursor := c.received.Load()
 	req, err := http.NewRequestWithContext(ctx, "GET", "https://"+p.Address+"/"+c.id+"/flow"+partKey(cursor), nil)
 	if err != nil {
@@ -275,6 +275,9 @@ func creditDue(before, pos, confirmed uint64) bool {
 func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
+	if c.uplink != nil {
+		defer c.moveWait.wake(true)
+	}
 	updates := make(chan uint64, flowCredit/ackStep)
 	// Do not serialize four independent credits behind a single RTT.
 	for range flowCredit / ackStep {
@@ -291,14 +294,17 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 		path = first.path
 	}
 	var history resumeHistory
+	var moved bool
 	nextHedge := uint64(1) // require a committed prefix
 	for initial := true; ; initial = false {
 		before := c.received.Load()
 		race := frameRace{parent: ctx, minCursor: nextHedge, history: &history, reserved: fallback >= 0 && c.usable(fallback) && c.compatible(fallback)}
 		var retryBy time.Time
-		if tried != 0 && len(c.paths) == 4 && c.PreferH2 && first == nil {
+		if tried != 0 && (c.uplink != nil || len(c.paths) == 4 && c.PreferH2) && first == nil {
 			retryBy = time.Now().Add(c.timeout)
 		}
+		fresh := moved
+		moved = false
 		err := c.receive(ctx, path, ep, updates, buf, tried == 0, initial, first, &race)
 		if err != nil && path%2 == 1 {
 			c.resumedFrame[path/2].Store(0)
@@ -346,6 +352,30 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 		if errors.Is(err, errRejected) {
 			return err
 		}
+		// A verified uplink was published before the former sockets
+		// closed. Resume this exact session at its last local write.
+		// The replacement address may never have worked at startup.
+		if u, j := c.changed(); u != nil && u != c.attached.Load() {
+			first, err = c.reattach(ctx, u, j)
+			if err != nil {
+				return err
+			}
+			// A fresh verified uplink still has its ordinary response
+			// retry if the first frame is incomplete.
+			fallback, path, tried, failures = -1, first.path, 0, nil
+			moved = true
+			continue
+		}
+		// Until the first complete frame, the newly authenticated route
+		// is stronger evidence than an address from the previous network.
+		// Allow one retry on it, under the ordinary per-cursor budget.
+		if fresh && c.received.Load() == before && err != errSlow && err != errRotate && c.usable(path) {
+			tried = repeated
+			c.retries.Add(1)
+			c.redials.Add(1)
+			failures = err
+			continue
+		}
 		if err == errSlow {
 			fallback = -1
 			// The entire frame is committed. The replacement GET supplies the
@@ -380,6 +410,17 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 			withdrawn = true
 			fallback = path
 		}
+		if tried == 0 && fallback < 0 && c.retirePendingHead(ctx, path) {
+			c.opening.transport.WithdrawOpening()
+			first, err = c.resumeFamily(ctx, path^1, time.Now().Add(c.timeout), 0)
+			if err != nil {
+				return errors.Join(failures, err)
+			}
+			path = first.path
+			c.adoptFamily(path)
+			tried = repeated
+			continue
+		}
 		next, ok := c.retry(path, &tried)
 		if !ok && fallback >= 0 && c.usable(fallback) && c.compatible(fallback) {
 			c.retries.Add(1)
@@ -390,12 +431,21 @@ func (c *Client) downloadFlow(parent context.Context, ep Endpoint) error {
 		if !ok {
 			if j, ok := c.lateFamily(path, err, retryBy); ok && before == c.received.Load() {
 				first, err = c.resumeFamily(ctx, j, retryBy, 0)
-				if err != nil {
-					return errors.Join(failures, err)
+				if err == nil {
+					c.adoptFamily(j)
+					tried |= repeated
+					path = j
+					continue
 				}
-				c.adoptFamily(j)
-				tried |= repeated
-				path = j
+				failures = errors.Join(failures, err)
+			}
+			if u, j := c.awaitUplink(ctx, c.attached.Load(), err, retryBy); u != nil {
+				first, err = c.reattach(ctx, u, j)
+				if err != nil {
+					return err
+				}
+				fallback, path, tried, failures = -1, first.path, 0, nil
+				moved = true
 				continue
 			}
 			return failures

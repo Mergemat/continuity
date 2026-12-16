@@ -90,7 +90,7 @@ func (c *Client) StartPath() (int, bool) {
 	defer h.mu.Unlock()
 	now := time.Now()
 	first := h.last
-	if c.PreferH2 && c.SlowDownloadKbps == 0 && !now.Before(h.quickUntil) {
+	if c.PreferH2 && c.SlowDownloadKbps == 0 && !now.Before(h.quickUntil) && !c.preferBorrowed(now, first) {
 		first |= 1
 	}
 	for _, i := range []int{first, first ^ 1, first ^ 2, first ^ 3} {

@@ -223,3 +223,20 @@ func (t *startupTransport) WithdrawOpening() {
 		}
 	}
 }
+
+// An authenticated download may leave one extra sequential opening on
+// this socket. Any UDP association, path replacement or withdrawal wins.
+func (t *startupTransport) RetainOpening(hint exchange.OpeningHint, until time.Time) {
+	p := t.pool
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	o := &p.opening
+	if o.active != t || o.path != t.path || t.withdrawn || t.detached || o.stop ||
+		p.preferred != t.address || p.paths[t.address] != t.path || p.preferH2 ||
+		p.ctx.Err() != nil || !p.warm(t.address) || !time.Now().Before(until) {
+		return
+	}
+	o.hint = hint
+	o.used = 1
+	o.until = until
+}

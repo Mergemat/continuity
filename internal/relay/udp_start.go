@@ -101,35 +101,76 @@ func (p *udpPool) sessionPath(ctx context.Context, primary, other string, previo
 	return path, remote, err
 }
 
+// The controller publishes only checked Natives for the same device and
+// grant. A preference change can reverse the two configured addresses.
+func (p *udpPool) published(c ClientConfig) (*Native, error) {
+	n := p.current()
+	if n == nil {
+		return nil, context.Canceled
+	}
+	q := n.udp
+	if !n.managed || !n.config.UDP || n.grant.Load() == nil || q == nil || !q.ordered || q.pinned == nil || q.pinned != n.pool ||
+		q.cfg == nil || q.cfg != n.tls || q.device != n.config.Interface || q.repair || q.retry ||
+		c.Identity != n.config.Identity || c.ServerCertificate != n.config.ServerCertificate {
+		return nil, ErrDenied
+	}
+	if !(c.Remote == n.config.Remote && c.AlternateRemote == n.config.AlternateRemote ||
+		c.Remote == n.config.AlternateRemote && c.AlternateRemote == n.config.Remote) {
+		return nil, ErrDenied
+	}
+	return n, nil
+}
+
+// A new uplink has its own authenticated preference, even on recovery.
+func (p *udpPool) initialRoute(c ClientConfig) (primary, other string, h2 bool) {
+	primary, other = c.Remote, c.AlternateRemote
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stopLending()
+	if other != "" && (p.preferred == other || p.preferred == "" && !p.warm(primary) && p.warm(other)) {
+		primary, other = other, primary
+	}
+	return primary, other, p.preferH2
+}
+
 // Both opening and recovery send at most two serial CONNECT requests.
 // Opening retries share an ID. Resume retries advance the epoch even
 // when the preceding response is lost. Rejections are always final.
 func (p *udpPool) openSession(parent context.Context, c ClientConfig, previous *udpLink, stats *udpStats) (*udpLink, error) {
 	ctx, cancel := context.WithTimeout(parent, 6*time.Second)
 	defer cancel()
+	if p.current != nil && p.ordered && p.pinned != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		n, err := p.published(c)
+		if err != nil {
+			return nil, err
+		}
+		p, c = n.udp, n.config
+	}
 	primary, other := c.Remote, c.AlternateRemote
 	handle := "new"
 	var epoch uint64
 	var opening [2]string
+	moved := previous != nil && p.current != nil && previous.pool != p
+	if previous == nil || moved {
+		primary, other, _ = p.initialRoute(c)
+	}
 	if previous == nil {
-		p.mu.Lock()
-		p.stopLending()
-		if other != "" && (p.preferred == other || p.preferred == "" && !p.warm(primary) && p.warm(other)) {
-			primary, other = other, primary
-		}
-		p.mu.Unlock()
 		var nonce [16]byte
 		rand.Read(nonce[:])
 		id := hex.EncodeToString(nonce[:])
 		opening = [2]string{id + ".0", id + ".1"}
 	} else {
-		if other != "" && previous.remote == primary {
+		if !moved && other != "" && previous.remote == primary {
 			primary, other = other, primary
 		}
 		handle, epoch = previous.handle, previous.epoch+1
 	}
 	if p.ordered && p.pinned != nil {
-		return p.openRecords(ctx, primary, other, handle, epoch, opening, previous, stats)
+		c.Remote, c.AlternateRemote = primary, other
+		return p.openRecords(ctx, c, handle, epoch, opening, previous, stats)
 	}
 	path, remote, err := p.sessionPath(ctx, primary, other, previous, stats)
 	if err != nil {

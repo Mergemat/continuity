@@ -87,6 +87,7 @@ func TestStreamPacketPreflight(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer paths.Close()
+	disableUnpairedTCP(paths, l.client)
 	if _, _, err := paths.CheckStreamPacket(t.Context(), false, p); err != nil {
 		t.Fatal(err)
 	}

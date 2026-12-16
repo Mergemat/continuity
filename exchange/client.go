@@ -61,6 +61,10 @@ type Client struct {
 	timings       flowTimings
 	previewed     atomic.Int32
 
+	uplink   func() *Uplink
+	retired  <-chan struct{}
+	attached atomic.Pointer[Uplink]
+	moveWait uplinkWait
 	paths    []Path
 	timeout  time.Duration
 	id       string
@@ -160,7 +164,12 @@ func (c *Client) part(parent context.Context, i int, method, key string, b []byt
 		case <-ctx.Done():
 		}
 	}()
+	// A late standby HEAD still carries the opening target. A replacement
+	// uplink can only receive operations on the existing session.
 	path := c.paths[i]
+	if method != http.MethodHead {
+		path = c.route(i)
+	}
 	req, err := http.NewRequestWithContext(ctx, method, "https://"+path.Address+"/"+c.id+key, bytes.NewReader(b))
 	if err != nil {
 		return nil, 0, err
@@ -294,18 +303,32 @@ func (c *Client) open(ctx context.Context, prefix []byte) error {
 		if early && i == primary {
 			continue
 		}
+		head := ctx
+		var standby *openingStandby
+		if early && i == primary^1 {
+			head, standby = c.openingHead(ctx, i)
+		}
 		go func() {
+			if standby != nil {
+				defer standby.cancel()
+			}
 			ready := h2[i/2]
 			if ready != nil && i%2 == 1 {
 				defer close(ready) // publish the result before releasing its peer
 			}
-			c.headStart(ctx, i)
-			if err := ctx.Err(); err != nil {
+			c.headStart(head, i)
+			if err := head.Err(); err != nil {
+				if standby != nil {
+					standby.done <- err
+				}
 				done <- trial{i, err}
 				return
 			}
 			start := time.Now()
-			_, _, err := c.request(ctx, i, "HEAD", "", nil, false)
+			_, _, err := c.request(head, i, "HEAD", "", nil, false)
+			if standby != nil {
+				standby.done <- err
+			}
 			if ready != nil && i%2 == 0 && err == nil {
 				// QUIC can win the first handshake even when the stream
 				// connection is already warm or delivers data faster.
@@ -370,7 +393,21 @@ func (c *Client) doWithCredit(ctx context.Context, method, key string, b []byte,
 }
 
 func (c *Client) doRequest(ctx context.Context, method, key string, b []byte, credit uint64, fast bool) ([]byte, int, error) {
+	// The receiver stores active before attached. Read in reverse
+	// order so a concurrent move uses the published preference.
+	attached := c.attached.Load()
 	first := c.Active()
+	// The previous network may have vanished while the application was
+	// idle. These methods operate only on an existing session. The gateway
+	// cannot create a connection from a receipt, PUT or DELETE.
+	u, preferred := c.changed()
+	if u != nil && u != attached {
+		first = preferred
+	}
+	// The first replacement can itself be retired before its reply.
+	// Budget one retry for each of two successive publications.
+	const maxRebinds = 2
+	rebinds := 0
 	// Only outstanding data PUTs can seek a missing receipt after
 	// the response has resumed on the original H2 path.
 	oldPart := method == http.MethodPut && len(b) > 0 && first%2 == 1 && c.PreferH2 && c.Streaming()
@@ -388,24 +425,45 @@ func (c *Client) doRequest(ctx context.Context, method, key string, b []byte, cr
 	var tried attempts
 	for i := first; ; {
 		var by time.Time
-		if credit > 0 && tried != 0 && len(c.paths) == 4 && c.PreferH2 {
+		if tried != 0 && (c.uplink != nil || credit > 0 && len(c.paths) == 4 && c.PreferH2) {
 			by = time.Now().Add(c.timeout)
+		}
+		var pending time.Time
+		if u != nil && u != c.attached.Load() && tried == 0 && (method == http.MethodPut || credit != 0) {
+			pending = time.Now().Add(c.timeout)
 		}
 		d, status, err := c.part(ctx, i, method, key, b, fast && tried == 0, credit)
 		if err == nil {
 			if restored {
 				c.restored.CompareAndSwap(int32(first+1), 0)
 			}
+			// A late receipt still counts. It cannot select a transport
+			// on a replacement that happens to use the same path index.
 			if tried != 0 && status != 0 {
-				c.active.CompareAndSwap(int32(first), int32(i))
+				c.moveWait.mu.Lock()
+				if u == c.attached.Load() {
+					c.active.CompareAndSwap(int32(first), int32(i))
+				}
+				c.moveWait.mu.Unlock()
 			}
 			return d, status, nil
 		}
 		if ctx.Err() != nil || errors.Is(err, errRejected) {
 			return nil, status, err
 		}
+		if !pending.IsZero() && !c.waitForCursor(ctx, u, i, pending) {
+			return nil, status, err
+		}
 		if credit > 0 && c.confirmed.Load() >= credit {
 			return nil, 0, nil
+		}
+		// Preserve the exact part, EOF, receipt or DELETE. Each new
+		// publication gets its own proven path regardless of startup order.
+		if next, j := c.changed(); rebinds < maxRebinds && next != nil && next != u {
+			u, i, fast = next, j, false
+			rebinds++
+			c.retries.Add(1)
+			continue
 		}
 		failures = errors.Join(failures, fmt.Errorf("path %d %s %s: %w", i, method, key, err))
 		next, ok := c.retry(i, &tried)
@@ -429,7 +487,18 @@ func (c *Client) doRequest(ctx context.Context, method, key string, b []byte, cr
 				if err == nil || ctx.Err() == nil && !errors.Is(err, errRejected) && c.confirmed.Load() >= credit {
 					return nil, 0, nil
 				}
-				return nil, 0, errors.Join(failures, err)
+				failures = errors.Join(failures, err)
+			}
+			if rebinds < maxRebinds && (method == http.MethodPut || method == http.MethodDelete || credit != 0) {
+				if next, j := c.awaitUplink(ctx, u, err, by); next != nil {
+					if credit > 0 && c.confirmed.Load() >= credit {
+						return nil, 0, nil
+					}
+					u, i, fast = next, j, false
+					rebinds++
+					c.retries.Add(1)
+					continue
+				}
 			}
 			return nil, 0, failures
 		}
@@ -736,6 +805,7 @@ func (c *Client) connect(parent context.Context, ep Endpoint, target string, rea
 	if err == nil && c.History != nil {
 		c.rememberSuccess()
 		c.releaseSlowPreview()
+		c.retainOpening()
 	}
 	return err
 }

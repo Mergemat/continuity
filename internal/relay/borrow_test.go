@@ -399,3 +399,72 @@ func TestCanceledCreditKeepsOpening(t *testing.T) {
 		t.Fatal("cancellation discarded the next valid opening")
 	}
 }
+
+// A complete exchange grants exactly one more use, including after
+// the two initial offers are exhausted. An incomplete exchange cannot.
+type receivedBody struct{ bytes.Buffer }
+
+func (*receivedBody) Read([]byte) (int, error) { return 0, io.EOF }
+func (*receivedBody) CloseWrite() error        { return nil }
+func (*receivedBody) Close() error             { return nil }
+
+func TestManagedH3OpeningRenewal(t *testing.T) {
+	n, lab := checkedH3(t, true)
+	origin := listener(t)
+	lab.tcpTarget.Store(origin.Addr().(*net.TCPAddr))
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	if err := origin.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	p := n.udp
+	p.mu.Lock()
+	path := p.opening.path
+	p.mu.Unlock()
+	data := bytes.Repeat([]byte("test"), 320<<10)
+	for i := range 3 {
+		c := n.pool.Client(5 * time.Second)
+		c.PreferH2 = true
+		release := p.lend(c)
+		if release == nil {
+			t.Fatalf("opening %d was unavailable", i)
+		}
+		var ep receivedBody
+		done := make(chan error, 1)
+		go func() { done <- c.ConnectPrefix(ctx, &ep, testTarget.String(), []byte{byte(i)}) }()
+		conn, err := origin.AcceptTCP()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.SetDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(conn)
+		if err != nil || !bytes.Equal(got, []byte{byte(i)}) {
+			t.Fatalf("request %d: %x %v", i, got, err)
+		}
+		if _, err = conn.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		conn.Close()
+		if err := <-done; err != nil || !bytes.Equal(ep.Bytes(), data) {
+			t.Fatalf("response %d: %d bytes, %v", i, ep.Len(), err)
+		}
+		release()
+		p.mu.Lock()
+		renewed := p.opening.path == path && p.opening.used == 1 && p.mayLend()
+		p.mu.Unlock()
+		if !renewed {
+			t.Fatalf("lost grant after healthy delivery %d", i)
+		}
+	}
+	release := p.lend(n.pool.Client(time.Second))
+	if release == nil {
+		t.Fatal("missing renewal")
+	}
+	release()
+	if p.canLend() || lab.tcpCalls.Load() != 3 {
+		t.Fatal("extra grant or target dial")
+	}
+}

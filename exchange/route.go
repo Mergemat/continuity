@@ -112,7 +112,7 @@ func (c *Client) proveRoute(ctx context.Context, j int, by time.Time, credit uin
 // Only a real cursor recovery may leave a draining HTTP/2 socket.
 // Receipts and speculative reads use the original pool.
 func (c *Client) replay(i int, r *http.Request) (*http.Response, error) {
-	tr := c.paths[i].Transport
+	tr := c.route(i).Transport
 	if r.Method == http.MethodGet {
 		if spare, ok := tr.(interface {
 			ResumeFlow(*http.Request, func(*http.Response) bool) (*http.Response, error)

@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Mergemat/continuity/exchange"
 	"github.com/Mergemat/continuity/internal/identity"
 	"github.com/Mergemat/continuity/internal/link"
 	"github.com/Mergemat/continuity/internal/ports"
@@ -40,6 +41,11 @@ type Native struct {
 	config   ClientConfig
 	tls      *tls.Config
 	pool     *link.Pool
+	dnsIP    string
+	uplink   atomic.Pointer[exchange.Uplink]
+	next     func() *exchange.Uplink
+	retire   context.CancelFunc
+	retired  chan struct{}
 }
 
 func NewNative(ctx context.Context, config NativeConfig) (*Native, error) {
@@ -60,21 +66,43 @@ func NewNative(ctx context.Context, config NativeConfig) (*Native, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Keep initial packet reconnects on the same numeric interface as
+	// the link sockets, just as Prepare does for later uplinks.
+	index := 0
+	if config.Managed && config.UDPStream {
+		dev, err := net.InterfaceByName(c.Interface)
+		if err != nil {
+			return nil, err
+		}
+		index = dev.Index
+	}
+	n, err := openNative(ctx, config, cfg, index)
+	if err != nil {
+		return nil, err
+	}
+	if err := n.setupDNS(ctx, config.DNSHTTPSIP); err != nil {
+		n.Close()
+		return nil, err
+	}
+	return n, nil
+}
+
+// A prepared successor inherits the in-memory identity, trust pins and
+// policy. It never reopens paths supplied by a control message.
+func openNative(ctx context.Context, config NativeConfig, cfg *tls.Config, index int) (*Native, error) {
+	c := config.ClientConfig
 	d := new(net.Dialer)
-	if err = link.BindDevice(d, c.Interface); err != nil {
+	if err := link.BindDeviceIndex(d, c.Interface, index); err != nil {
 		return nil, err
 	}
 	pool, err := link.NewPool(ctx, cfg, d, c.Remote, c.Remote, c.AlternateRemote)
 	if err != nil {
 		return nil, err
 	}
-	n := &Native{managed: config.Managed, extended: config.Extended, linkDNS: config.DNSLinkLocal, config: c, tls: cfg, pool: pool}
-	if err := n.setupDNS(ctx, config.DNSHTTPSIP); err != nil {
-		pool.Close()
-		return nil, err
-	}
+	n := &Native{managed: config.Managed, extended: config.Extended, linkDNS: config.DNSLinkLocal, config: c, tls: cfg, pool: pool, dnsIP: config.DNSHTTPSIP}
 	if c.UDP {
 		n.udp = newUDPPool(ctx, cfg, c.Interface)
+		n.udp.index = index
 		n.udp.repair = config.UDPRepair
 		n.udp.retry = config.UDPRetry
 		n.udp.ordered = config.UDPStream
@@ -85,11 +113,19 @@ func NewNative(ctx context.Context, config NativeConfig) (*Native, error) {
 	return n, nil
 }
 func (n *Native) Close() {
-	if n.udp != nil {
-		n.udp.close()
-	}
 	if n.dns != nil {
 		n.dns.close()
+	}
+	n.closeUplink()
+}
+
+// A retired uplink no longer owns the session's resolver.
+func (n *Native) closeUplink() {
+	if n.retire != nil {
+		n.retire()
+	}
+	if n.udp != nil {
+		n.udp.close()
 	}
 	n.pool.Close()
 }
@@ -117,6 +153,9 @@ func (n *Native) TCP(ctx context.Context, conn net.Conn, dst netip.AddrPort) {
 		return
 	}
 	c := n.pool.Client(12 * time.Second)
+	if n.next != nil {
+		c.FollowUplink(n.next, n.retired)
+	}
 	c.TraceDownload = n.config.Stats
 	c.Stall = 4 * time.Second
 	c.HedgeFrames = true
@@ -241,7 +280,8 @@ func (n *Native) ports() ports.Grant {
 	}
 	return ports.Grant{}
 }
-func (n *Native) Check(ctx context.Context) error {
+func (n *Native) Check(ctx context.Context) error { return n.check(ctx, false) }
+func (n *Native) check(ctx context.Context, replacement bool) error {
 	var g ports.Grant
 	var path link.PacketPath
 	var probe *openingProbe
@@ -252,7 +292,11 @@ func (n *Native) Check(ctx context.Context) error {
 		g, path, err = n.pool.CheckRetryPacket(ctx, n.extended, n.udp)
 	} else if ordered && n.managed {
 		probe = &openingProbe{pool: n.udp}
-		g, path, err = n.pool.CheckManagedPacket(ctx, n.extended, probe)
+		check := n.pool.CheckManagedPacket
+		if replacement {
+			check = n.pool.CheckReplacementPacket
+		}
+		g, path, err = check(ctx, n.extended, probe)
 	} else if ordered {
 		g, path, err = n.pool.CheckStreamPacket(ctx, n.extended, n.udp)
 	} else {
@@ -271,6 +315,14 @@ func (n *Native) Check(ctx context.Context) error {
 		}
 	}
 	if ordered || retry {
+		if n.next != nil {
+			u := n.pool.Uplink(path)
+			if u == nil {
+				return ErrDenied
+			}
+			u.Retired = n.retired
+			n.uplink.CompareAndSwap(nil, u)
+		}
 		n.udp.mu.Lock()
 		n.udp.preferred, n.udp.preferH2 = path.Address, path.H2
 		if probe != nil {

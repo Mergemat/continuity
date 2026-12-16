@@ -78,7 +78,7 @@ func TestManagedLifecycle(t *testing.T) {
 				return nil
 			}
 			serve := func(ready func()) error { ready(); <-ctx.Done(); return nil }
-			go func() { done <- manage(ctx, cancel, bufio.NewScanner(input), replies, verify, serve) }()
+			go func() { done <- manage(ctx, cancel, bufio.NewScanner(input), replies, verify, nil, serve) }()
 			ready := bufio.NewReader(output)
 			for i := range 2 {
 				if i == 1 {

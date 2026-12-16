@@ -17,6 +17,9 @@ import (
 // destination flow gets its own CONNECT stream, reassembly and epoch.
 // Sharing stops at the authenticated outer transport.
 type udpPool struct {
+	// Installed before publication only on managed ordered pools. Closing
+	// the prior uplink ends its attachment, not the application flow.
+	current func() *Native
 	opening firstOpening // protected by mu
 	ordered bool
 	pinned  *link.Pool
@@ -28,6 +31,7 @@ type udpPool struct {
 	cancel    context.CancelFunc
 	cfg       *tls.Config
 	device    string
+	index     int
 	mu        sync.Mutex
 	paths     map[string]*udpTransport
 	preferred string
@@ -54,7 +58,7 @@ func (p *udpPool) close() {
 	p.workers.Wait()
 }
 
-func dialUDPPath(ctx context.Context, cfg *tls.Config, remote, device string) (*quic.Conn, *http3.ClientConn, error) {
+func dialUDPPath(ctx context.Context, cfg *tls.Config, remote, device string, index int) (*quic.Conn, *http3.ClientConn, error) {
 	addr, err := netip.ParseAddrPort(remote)
 	if err != nil {
 		return nil, nil, err
@@ -62,7 +66,7 @@ func dialUDPPath(ctx context.Context, cfg *tls.Config, remote, device string) (*
 	tc := cfg.Clone()
 	tc.ServerName = addr.Addr().Unmap().String()
 	tc.NextProtos = []string{http3.NextProtoH3}
-	conn, err := dialUDPLink(ctx, addr, tc, device)
+	conn, err := dialUDPLink(ctx, addr, tc, device, index)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -139,7 +143,7 @@ func (p *udpPool) begin(remote string) (*udpTransport, error) {
 		p.paths[remote] = path
 		p.workers.Go(func() {
 			defer p.retire(remote, path)
-			path.conn, path.h3, path.err = dialUDPPath(dial, p.cfg, remote, p.device)
+			path.conn, path.h3, path.err = dialUDPPath(dial, p.cfg, remote, p.device, p.index)
 			cancel()
 			p.mu.Lock()
 			discarded := p.paths[remote] != path

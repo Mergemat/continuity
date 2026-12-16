@@ -24,6 +24,7 @@ var dns6 = netip.MustParseAddrPort("[2001:db8::53]:53")
 const dnsType = "application/dns-message"
 
 type resolver struct {
+	current   func() *Native // set before the first lookup, immutable thereafter
 	url       string
 	transport *http.Transport
 	cancel    context.CancelFunc
@@ -54,7 +55,7 @@ func (n *Native) setupDNS(parent context.Context, ip string) error {
 	}
 	target := netip.AddrPortFrom(address, 443).String()
 	ctx, cancel := context.WithCancel(parent)
-	d := &resolver{url: "https://" + target + "/dns-query", cancel: cancel}
+	d := &resolver{url: "https://" + target + "/dns-query", cancel: cancel, current: func() *Native { return n }}
 	d.transport = &http.Transport{
 		ForceAttemptHTTP2: true, MaxConnsPerHost: 2, MaxIdleConnsPerHost: 2,
 		IdleConnTimeout: 30 * time.Second, TLSHandshakeTimeout: 7 * time.Second,
@@ -65,8 +66,17 @@ func (n *Native) setupDNS(parent context.Context, ip string) error {
 			if addr != target || ctx.Err() != nil || dialCtx.Err() != nil || d.closed {
 				return nil, ErrDenied
 			}
+			// Fresh inner TLS connections start on the published pool.
+			// Existing ones resume the same exchange, never a second POST.
+			cur := d.current()
+			if cur == nil || cur.dns != d || cur.pool == nil || cur.next != nil && cur.uplink.Load() == nil {
+				return nil, ErrDenied
+			}
 			a, b := net.Pipe()
-			c := n.pool.Client(8 * time.Second)
+			c := cur.pool.Client(8 * time.Second)
+			if cur.next != nil {
+				c.FollowUplink(cur.next, cur.retired)
+			}
 			c.Stall = 3 * time.Second
 			d.workers.Go(func() { c.Connect(ctx, pipe{b}, target, nil) })
 			return a, nil

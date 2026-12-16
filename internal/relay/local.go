@@ -87,15 +87,16 @@ func LocalLink(c ClientConfig) (string, error) {
 	return uri, nil
 }
 
-func dialUDPLink(ctx context.Context, addr netip.AddrPort, cfg *tls.Config, device string) (*quic.Conn, error) {
+func dialUDPLink(ctx context.Context, addr netip.AddrPort, cfg *tls.Config, device string, index int) (*quic.Conn, error) {
 	opts := &quic.Config{EnableDatagrams: true, MaxIdleTimeout: udpIdle}
-	if device == "" {
-		return quic.DialAddr(ctx, addr.String(), cfg, opts)
-	}
 	d := new(net.Dialer)
-	if err := link.BindDevice(d, device); err != nil {
-		return nil, err
+	if device != "" {
+		if err := link.BindDeviceIndex(d, device, index); err != nil {
+			return nil, err
+		}
 	}
+	// A dual-stack wildcard can reuse an active IPv4 loopback port
+	// on Darwin and misdirect replies. Bind the destination family.
 	network, bind := "udp4", "0.0.0.0:0"
 	if addr.Addr().Unmap().Is6() {
 		network, bind = "udp6", "[::]:0"

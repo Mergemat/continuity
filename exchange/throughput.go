@@ -46,7 +46,7 @@ func (w *watchdog) compareThroughput(estimate time.Duration) {
 // download there can queue seconds of duplicates before cancellation
 // arrives. First send only a cumulative receipt for bytes already
 // delivered. A short round trip permits a comparison, never a handoff.
-func (w *watchdog) checkPeer(ctx context.Context, path int, pos uint64, window time.Duration) (uint64, bool) {
+func (w *watchdog) checkPeer(ctx context.Context, path int, pos uint64, window time.Duration, sent time.Time) (uint64, bool) {
 	c := w.client
 	budget := min(window/2, 720*time.Millisecond)
 	if window < time.Second {
@@ -58,14 +58,20 @@ func (w *watchdog) checkPeer(ctx context.Context, path int, pos uint64, window t
 	if err != nil || status != 204 || probe.Err() != nil {
 		return 0, false
 	}
+	rtt := time.Since(sent)
 	c.confirmCredit(pos)
 	// The foreground continued during the receipt. Start the payload
 	// race at its latest complete frame or skip it if it has recovered.
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	now := c.received.Load()
+	// After a loss, one window can arrive in a burst. If the receipt
+	// took at least half a window, let the negotiated preview measure
+	// a real lead. A faster recovery still avoids the extra GET.
+	progress := now - pos
+	slow := progress < paceWindow || (window < time.Second && progress == paceWindow && rtt >= window/2)
 	return now, !w.fired && !w.last.IsZero() && c.canMove(w.path) &&
-		probe.Err() == nil && now-pos < paceWindow
+		probe.Err() == nil && slow
 }
 
 // A cursor GET over HTTP/2 can take several flights to reach its steady

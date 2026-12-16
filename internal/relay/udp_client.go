@@ -80,7 +80,7 @@ func (p *udpPool) open(parent context.Context, cfg *tls.Config, remote, handle s
 	var err error
 	if p == nil {
 		path = &udpTransport{}
-		path.conn, path.h3, err = dialUDPPath(ctx, cfg, remote, device)
+		path.conn, path.h3, err = dialUDPPath(ctx, cfg, remote, device, 0)
 	} else {
 		if cfg != p.cfg || device != p.device {
 			return nil, ErrDenied
@@ -524,10 +524,36 @@ func (c *udpClient) run(ctx context.Context, l *udpLink, sent uint64) (stalled b
 	}
 }
 
+type udpResumeBudget struct{ recent []time.Time }
+
+// A managed publication replaces the checked pool for all active
+// flows. Following it once per attachment does not consume or reset the
+// allowance for failures on the same uplink. openSession checks the
+// publication again and keeps its two-attempt and six-second limits.
+func (b *udpResumeBudget) allow(attached *udpPool, config ClientConfig, now time.Time) bool {
+	if attached != nil && attached.current != nil {
+		n, err := attached.published(config)
+		if err != nil {
+			return false
+		}
+		if n.udp != attached {
+			return true
+		}
+	}
+	for len(b.recent) > 0 && now.Sub(b.recent[0]) > time.Minute {
+		b.recent = b.recent[1:]
+	}
+	if len(b.recent) >= 6 {
+		return false
+	}
+	b.recent = append(b.recent, now)
+	return true
+}
+
 // Both the local adapter and packet core reuse the same authenticated
 // attachment and recovery budget. Each flow owns its destination sockets.
 func (c *udpClient) maintain(ctx context.Context, config ClientConfig, link *udpLink, onReady func()) (resumes, stalls int, alternate bool) {
-	var recent []time.Time
+	var budget udpResumeBudget
 	for {
 		alternate = link.remote == config.AlternateRemote
 		baseline := c.sent.Load()
@@ -547,14 +573,9 @@ func (c *udpClient) maintain(ctx context.Context, config ClientConfig, link *udp
 		if link.handle == "" || ctx.Err() != nil {
 			break
 		}
-		now := time.Now()
-		for len(recent) > 0 && now.Sub(recent[0]) > time.Minute {
-			recent = recent[1:]
-		}
-		if len(recent) >= 6 {
+		if !budget.allow(link.pool, config, time.Now()) {
 			break
 		}
-		recent = append(recent, now)
 		next, err := c.pool.openSession(ctx, config, link, nil)
 		if err != nil {
 			break

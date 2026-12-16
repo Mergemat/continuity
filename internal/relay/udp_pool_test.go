@@ -245,3 +245,16 @@ func TestUDPSetupTime(t *testing.T) {
 		t.Logf("%s n=%d median=%v p95=%v", name, len(x), (x[19]+x[20])/2, x[37])
 	}
 }
+
+func TestUnboundUDPSocketFamily(t *testing.T) {
+	l, p, _, _ := startLab(t, "v4", 1)
+	for _, remote := range []string{l.client.Remote, l.client.AlternateRemote} {
+		path, err := p.acquire(t.Context(), remote)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := path.conn.LocalAddr().(*net.UDPAddr).IP.To4() != nil, path.conn.RemoteAddr().(*net.UDPAddr).IP.To4() != nil; got != want {
+			t.Fatal("QUIC wildcard disagrees with gateway family")
+		}
+	}
+}

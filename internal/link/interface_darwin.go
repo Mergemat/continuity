@@ -6,9 +6,16 @@ import (
 )
 
 func BindDevice(d *net.Dialer, name string) error {
+	return BindDeviceIndex(d, name, 0)
+}
+
+func BindDeviceIndex(d *net.Dialer, name string, index int) error {
 	dev, err := net.InterfaceByName(name)
 	if err != nil {
 		return err
+	}
+	if index != 0 && dev.Index != index {
+		return net.ErrClosed
 	}
 	d.Control = func(network, addr string, raw syscall.RawConn) error {
 		level, key := syscall.IPPROTO_IP, syscall.IP_BOUND_IF

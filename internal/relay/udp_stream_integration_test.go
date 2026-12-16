@@ -127,6 +127,7 @@ func TestNativeUDPStreamResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer native.Close()
+	disableUnpairedTCP(native.pool, c)
 	app, flow := net.Pipe()
 	done := make(chan struct{})
 	go func() {

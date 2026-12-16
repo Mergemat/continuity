@@ -196,3 +196,27 @@ func TestH2PipeBlocked(t *testing.T) {
 		})
 	}
 }
+
+// Retiring a managed pool can coincide with response delivery. A known
+// rejection stays final. A successful but retired pipe still needs to
+// resume elsewhere because it cannot carry records.
+func TestH2PipeRetireResponse(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusOK} {
+		lifetime, retire := context.WithCancel(t.Context())
+		req, _ := http.NewRequest(http.MethodPost, "https://example.invalid"+udpPath, nil)
+		tr := h2PipeTransport(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			retire()
+			return &http.Response{ProtoMajor: 2, StatusCode: status, Body: http.NoBody}, nil
+		})
+		p, res, err := openH2Pipe(t.Context(), lifetime, tr, req)
+		retire()
+		want := context.Canceled
+		if status == http.StatusForbidden {
+			want = ErrDenied
+		}
+		if p != nil || res == nil || res.StatusCode != status || !errors.Is(err, want) {
+			t.Errorf("response %d returned %v, want %v", status, err, want)
+		}
+	}
+}

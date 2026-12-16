@@ -29,6 +29,9 @@ func (p *udpPool) attachH2(ctx context.Context, remote, handle string, epoch uin
 	}
 	tr, _ := p.pinned.H2Transport(remote).(*http.Transport)
 	if tr == nil {
+		if err := p.ctx.Err(); err != nil {
+			return nil, err
+		}
 		return nil, ErrDenied
 	}
 	r, err := http.NewRequest(http.MethodPost, "https://"+remote+udpPath, nil)
@@ -78,7 +81,9 @@ func watchWarmOpen(parent context.Context, wait time.Duration, progressed func()
 // Only transport failures can try a second carrier. Never race two
 // attachments. Reuse an opening ID for the one permitted initial retry
 // and strictly increase the epoch for every attempt to resume.
-func (p *udpPool) openRecords(ctx context.Context, primary, other, handle string, epoch uint64, opening [2]string, previous *udpLink, stats *udpStats) (*udpLink, error) {
+func (p *udpPool) openRecords(ctx context.Context, cfg ClientConfig, handle string, epoch uint64, opening [2]string, previous *udpLink, stats *udpStats) (*udpLink, error) {
+	primary, other := cfg.Remote, cfg.AlternateRemote
+	fresh := previous == nil || p.current != nil && previous.pool != p
 	p.mu.Lock()
 	useH2 := p.preferH2
 	// A closed HTTP/2 socket can be the only working transport. If no
@@ -86,11 +91,11 @@ func (p *udpPool) openRecords(ctx context.Context, primary, other, handle string
 	// the same authenticated chance as on a silent HTTP/2 outage.
 	coldSingle := previous != nil && previous.h2 != nil && other == "" && !p.warm(primary)
 	var warm *udpTransport
-	if previous == nil && !useH2 && p.warm(primary) {
+	if fresh && !useH2 && p.warm(primary) {
 		warm = p.paths[primary]
 	}
 	p.mu.Unlock()
-	if previous != nil {
+	if !fresh {
 		// Move away from a failed carrier, preserving the socket at the
 		// gateway. A single-address profile can recover this way too.
 		useH2 = previous.h2 == nil
@@ -114,7 +119,24 @@ func (p *udpPool) openRecords(ctx context.Context, primary, other, handle string
 	}
 	var l *udpLink
 	var err error
+	var owner *Native
+	var missedDial bool
 	for i := range 2 {
+		// A commit can interrupt an attachment after admission, or a
+		// bodyless route check between attempts. Re-read the published
+		// pool just before dispatch, without restarting the attempt
+		// budget, opening ID, resume epoch or parent deadline.
+		if p.current != nil {
+			n, e := p.published(cfg)
+			if e != nil {
+				return nil, e
+			}
+			owner = n
+			if n.udp != p {
+				p = n.udp
+				primary, other, useH2 = p.initialRoute(n.config)
+			}
+		}
 		attempt, stop := context.WithTimeout(ctx, 3*time.Second)
 		if useH2 {
 			l, err = p.attachH2(attempt, primary, handle, epoch, opening[i])
@@ -122,7 +144,11 @@ func (p *udpPool) openRecords(ctx context.Context, primary, other, handle string
 			var path *udpTransport
 			var remote string
 			path, remote, err = p.choose(attempt, primary, other)
-			if err == nil {
+			if err != nil {
+				// No CONNECT was sent. Keep the unused attachment available
+				// only for a verified successor after both carriers fail.
+				missedDial = true
+			} else {
 				attach := attempt
 				var stopWatch context.CancelFunc
 				if i == 0 && path == warm {
@@ -145,8 +171,14 @@ func (p *udpPool) openRecords(ctx context.Context, primary, other, handle string
 			}
 		}
 		stop()
-		if err == nil || errors.Is(err, ErrDenied) || ctx.Err() != nil || i != 0 {
+		if err == nil || errors.Is(err, ErrDenied) || ctx.Err() != nil {
 			return l, err
+		}
+		if i != 0 {
+			if missedDial && previous != nil && previous.pool == p && owner != nil && owner.retired != nil && validHandle(handle) {
+				return owner.resumeCutUDP(ctx, cfg, handle, epoch+1)
+			}
+			return nil, err
 		}
 		if previous == nil {
 			if stats != nil {
@@ -157,7 +189,7 @@ func (p *udpPool) openRecords(ctx context.Context, primary, other, handle string
 			epoch++
 		}
 		useH2 = !useH2
-		if previous == nil && other != "" {
+		if previous == nil && other != "" && p.ctx.Err() == nil {
 			// A family can disappear between the packet grant and the
 			// first association. Check the pinned routes before spending
 			// the only remaining opening attempt. HEAD creates no session.
@@ -173,4 +205,33 @@ func (p *udpPool) openRecords(ctx context.Context, primary, other, handle string
 		}
 	}
 	return nil, err
+}
+
+// The old interface can fail before the controller observes a network
+// change. Wait without probing, using only the original recovery deadline.
+// A real attachment might have lost its response. Never reuse its epoch.
+func (n *Native) resumeCutUDP(ctx context.Context, cfg ClientConfig, handle string, epoch uint64) (*udpLink, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-n.retired:
+	}
+	next, err := n.udp.published(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if next.udp == n.udp {
+		return nil, context.Canceled // final controller shutdown
+	}
+	q := next.udp
+	primary, _, h2 := q.initialRoute(next.config)
+	if !h2 {
+		return q.open(ctx, next.tls, primary, handle, epoch, next.config.Interface)
+	}
+	attempt, stop := context.WithTimeout(ctx, 3*time.Second)
+	defer stop()
+	return q.attachH2(attempt, primary, handle, epoch, "")
 }

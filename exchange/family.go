@@ -46,7 +46,7 @@ func (c *Client) adoptFamily(j int) {
 // Charge its headers to the failed retry's remaining time. Only an
 // authenticated cursor response makes the path available for writes.
 func (c *Client) resumeFamily(ctx context.Context, j int, by time.Time, credit uint64) (*firstStream, error) {
-	p := c.paths[j]
+	p := c.route(j)
 	cursor, method := credit, http.MethodPost
 	if credit == 0 {
 		cursor, method = c.received.Load(), http.MethodGet

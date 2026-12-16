@@ -163,22 +163,26 @@ func (w *watchdog) fetch(ctx context.Context, cancel context.CancelFunc, path in
 	measured := estimate
 	if limit > 0 {
 		sent := time.Now()
-		cursor, ok := w.checkPeer(ctx, path, pos, measured)
+		cursor, ok := w.checkPeer(ctx, path, pos, measured, sent)
 		if !ok {
 			return
 		}
 		pos, start = cursor, time.Now()
-		if measured < time.Second {
-			// Let the foreground supply the next few flights while a new
-			// HTTP/2 stream ramps up. Charge only real delivery as credit.
-			shift = previewOffset(start.Sub(sent), measured)
-			estimate = 1500 * time.Millisecond
+		// A cold HTTP/2 stream can spend most of a slow window
+		// duplicating the foreground's progress. Keep using an advertised
+		// offset past one second if at least two pages would overlap.
+		const rampWindow = 1500 * time.Millisecond
+		gap := previewOffset(start.Sub(sent), measured)
+		if measured < time.Second || (measured < rampWindow && gap >= 2*pageSize &&
+			path%2 == 1 && c.canPreview[path].Load()) {
+			shift = gap
+			estimate = rampWindow
 			limit = 3 * estimate / 4
 		}
 		timeout = time.AfterFunc(limit, cancel)
 		defer timeout.Stop()
 	}
-	p := c.paths[path]
+	p := c.route(path)
 	req, err := http.NewRequestWithContext(ctx, "GET", "https://"+p.Address+"/"+c.id+"/flow"+partKey(pos), nil)
 	if err != nil {
 		return

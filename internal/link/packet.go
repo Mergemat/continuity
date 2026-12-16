@@ -104,30 +104,45 @@ func (p *Pool) RetirePacketH2(remote string, failed *http.Transport) {
 
 // CheckPacket asks the pinned gateway to confirm device permissions.
 func (p *Pool) CheckPacket(parent context.Context, udp, extended bool, datagrams http.RoundTripper) (ports.Grant, error) {
-	g, _, err := p.checkPacket(parent, udp, extended, "", datagrams, false)
+	g, _, err := p.checkPacket(parent, udp, extended, "", datagrams, basicCheck)
 	return g, err
 }
 
 // CheckStreamPacket requires a matching version on its negotiated
 // transport. A plain UDP grant cannot silently select ordered records.
 func (p *Pool) CheckStreamPacket(parent context.Context, extended bool, datagrams http.RoundTripper) (ports.Grant, PacketPath, error) {
-	return p.checkPacket(parent, true, extended, UDPDeliveryStream, datagrams, false)
+	return p.checkPacket(parent, true, extended, UDPDeliveryStream, datagrams, basicCheck)
 }
+
+type checkPurpose uint8
+
+const (
+	basicCheck checkPurpose = iota
+	managedCheck
+	replacementCheck
+)
 
 // CheckManagedPacket starts both capability checks immediately. The
 // stream transport shares the managed TCP pool and can serve the first
 // client connection as soon as it authenticates.
 func (p *Pool) CheckManagedPacket(parent context.Context, extended bool, datagrams http.RoundTripper) (ports.Grant, PacketPath, error) {
-	return p.checkPacket(parent, true, extended, UDPDeliveryStream, datagrams, true)
+	return p.checkPacket(parent, true, extended, UDPDeliveryStream, datagrams, managedCheck)
+}
+
+// CheckReplacementPacket allows the new route to settle before giving
+// up on a failed TCP dial. Use only during managed reauthentication.
+func (p *Pool) CheckReplacementPacket(parent context.Context, extended bool, datagrams http.RoundTripper) (ports.Grant, PacketPath, error) {
+	return p.checkPacket(parent, true, extended, UDPDeliveryStream, datagrams, replacementCheck)
 }
 
 // CheckRetryPacket accepts only an authenticated HTTP/3 grant with
 // an exact match for selective datagram recovery.
 func (p *Pool) CheckRetryPacket(parent context.Context, extended bool, datagrams http.RoundTripper) (ports.Grant, PacketPath, error) {
-	return p.checkPacket(parent, true, extended, UDPRepairRetry, datagrams, false)
+	return p.checkPacket(parent, true, extended, UDPRepairRetry, datagrams, basicCheck)
 }
 
-func (p *Pool) checkPacket(parent context.Context, udp, extended bool, mode string, datagrams http.RoundTripper, managed bool) (ports.Grant, PacketPath, error) {
+func (p *Pool) checkPacket(parent context.Context, udp, extended bool, mode string, datagrams http.RoundTripper, purpose checkPurpose) (ports.Grant, PacketPath, error) {
+	managed := purpose != basicCheck
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	type result struct {
@@ -136,15 +151,24 @@ func (p *Pool) checkPacket(parent context.Context, udp, extended bool, mode stri
 		response *http.Response
 		index    int
 	}
-	count := 2 * len(p.paths)
+	paths := p.paths
+	if purpose == replacementCheck && len(paths) > 1 {
+		// The controller explicitly chose this family. A fast reply on
+		// the old route cannot confirm reachability of the new one.
+		paths = paths[:1]
+	}
+	count := 2 * len(paths)
 	answers := make(chan result, count)
-	for address, pair := range p.paths {
+	for address, pair := range paths {
 		for i, path := range pair {
 			transport := path.Transport
 			if udp && i == 0 && datagrams != nil {
 				transport = datagrams
 			} else if mode == UDPDeliveryStream && i == 1 {
 				transport = p.H2Transport(path.Address)
+				if purpose == replacementCheck && transport != nil {
+					transport = replacementGrant{transport}
+				}
 			}
 			go func() {
 				if !managed && mode == UDPDeliveryStream && i == 1 {

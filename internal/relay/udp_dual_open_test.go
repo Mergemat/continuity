@@ -11,6 +11,16 @@ import (
 	"github.com/Mergemat/continuity/internal/link"
 )
 
+// These UDP-only fixtures do not own TCP ports with the same numbers.
+// Keep the genuine HTTP/2 fallback path, but fail before any TCP dial.
+func disableUnpairedTCP(paths *link.Pool, client ClientConfig) {
+	for _, addr := range []string{client.Remote, client.AlternateRemote} {
+		paths.H2Transport(addr).(*http.Transport).DialContext = func(context.Context, string, string) (net.Conn, error) {
+			return nil, io.ErrClosedPipe
+		}
+	}
+}
+
 // Lose the ordered opening response on the authenticated IPv6 connection.
 // The other family still has QUIC, but TCP is unavailable on both. One
 // gateway slot requires reopening the same ID rather than a second session.
@@ -24,11 +34,7 @@ func TestOrderedOpenAfterFamilyLoss(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer paths.Close()
-	for _, addr := range []string{client.Remote, client.AlternateRemote} {
-		paths.H2Transport(addr).(*http.Transport).DialContext = func(context.Context, string, string) (net.Conn, error) {
-			return nil, io.ErrClosedPipe
-		}
-	}
+	disableUnpairedTCP(paths, client)
 	p.pinned, p.ordered = paths, true
 	if _, err := p.acquire(ctx, client.Remote); err != nil {
 		t.Fatal(err)

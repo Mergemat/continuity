@@ -44,12 +44,14 @@ func openH2Pipe(attach, lifetime context.Context, transport http.RoundTripper, r
 	res, err := transport.RoundTrip(r)
 	stopAttach()
 	unblock()
-	if cause := attach.Err(); cause != nil {
+	// A known rejection must not become a retryable transport error
+	// when the controller retires this pool at the same instant.
+	if err == nil && (res == nil || res.ProtoMajor != 2 || res.StatusCode != http.StatusOK || res.Body == nil) {
+		err = ErrDenied
+	} else if cause := attach.Err(); cause != nil {
 		err = cause
 	} else if cause := ctx.Err(); cause != nil {
 		err = cause
-	} else if err == nil && (res == nil || res.ProtoMajor != 2 || res.StatusCode != http.StatusOK || res.Body == nil) {
-		err = ErrDenied
 	}
 	if err != nil {
 		cancel()
