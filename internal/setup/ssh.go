@@ -7,7 +7,6 @@ import (
 	"crypto/x509"
 	_ "embed"
 	"encoding/base64"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -52,15 +51,18 @@ func script(o options, cert []byte) (string, error) {
 			return "", err
 		}
 	}
-	block, rest := pem.Decode(cert)
-	if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 || len(rest) != 0 || !bytes.Equal(cert, pem.EncodeToMemory(block)) || len(cert) > 12000 {
-		return "", errors.New("expected one public device certificate")
+	if err := checkAlternate(o.address, o.alternate); err != nil {
+		return "", err
 	}
-	if _, err := x509.ParseCertificate(block.Bytes); err != nil {
-		return "", errors.New("invalid device certificate")
+	if len(cert) > 12000 {
+		return "", errors.New("device certificate too large")
 	}
-	// Managed gateways are issued for one IP. Bind both the address and
-	// public identity even when an SSH alias supplies no explicit address.
+	local, err := verifyLeaf(cert, x509.ExtKeyUsageClientAuth, "")
+	if err != nil || !bytes.Equal(cert, publicPEM(local)) {
+		return "", errors.New("expected one valid public device certificate")
+	}
+	// The pin binds the primary address and full certificate, including
+	// both IPs for dual-stack profiles. Keep the original wire format.
 	var pin string
 	if o.previous.IsValid() && (o.pinned == nil || o.previous.Addr().String() != o.address || int(o.previous.Port()) != o.port) {
 		return "", errors.New("retry requires the original gateway address and certificate")
@@ -69,18 +71,22 @@ func script(o options, cert []byte) (string, error) {
 		return "", errors.New("gateway upgrade requires a supported release and an existing pairing")
 	}
 	if o.pinned != nil {
-		if len(o.pinned.IPAddresses) != 1 || o.address != "" && o.pinned.VerifyHostname(o.address) != nil {
-			return "", errors.New("gateway address differs from the existing pairing")
+		gateway, err := verifyLeaf(publicPEM(o.pinned), x509.ExtKeyUsageServerAuth, o.address)
+		if err != nil || !o.matchesGateway(gateway) || bytes.Equal(gateway.RawSubjectPublicKeyInfo, local.RawSubjectPublicKeyInfo) {
+			return "", errors.New("gateway address or certificate differs from the existing pairing")
 		}
-		ip := o.pinned.IPAddresses[0].String()
+		ip := o.address
+		if ip == "" {
+			ip = gateway.IPAddresses[0].String()
+		}
 		pin = fmt.Sprintf("%x", sha256.Sum256(append([]byte(ip+"\n"), publicPEM(o.pinned)...)))
 	}
 	data := base64.StdEncoding.EncodeToString(cert)
 	return fmt.Sprintf("version='%s'\nsha_amd64='%s'\nsha_arm64='%s'\nbin_amd64='%s'\nbin_arm64='%s'\n"+
-		"port='%d'\naddress='%s'\ndevice_cert='%s'\ndevice='%s'\nall_ports='%t'\nclient_time='%d'\ngateway_pin='%s'\nupgrade_gateway='%t'\n",
+		"port='%d'\naddress='%s'\nalternate='%s'\ndevice_cert='%s'\ndevice='%s'\nall_ports='%t'\nclient_time='%d'\ngateway_pin='%s'\nupgrade_gateway='%t'\n",
 		buildinfo.Version, buildinfo.LinuxAMD64SHA256, buildinfo.LinuxARM64SHA256,
 		buildinfo.LinuxAMD64BinarySHA256, buildinfo.LinuxARM64BinarySHA256,
-		o.port, o.address, data, o.device, o.allPorts, time.Now().Unix(), pin, o.upgrade) + installer, nil
+		o.port, o.address, o.alternate, data, o.device, o.allPorts, time.Now().Unix(), pin, o.upgrade) + installer, nil
 }
 
 type endpoint struct {
@@ -105,7 +111,11 @@ func readEndpoint(o options, b []byte) (endpoint, error) {
 	if err != nil || len(cert) == 0 || len(cert) > 12000 {
 		return endpoint{}, invalid
 	}
-	if o.pinned != nil && (!bytes.Equal(publicPEM(o.pinned), cert) || o.pinned.VerifyHostname(ip.String()) != nil) {
+	gateway, err := verifyLeaf(cert, x509.ExtKeyUsageServerAuth, ip.String())
+	if err != nil || !o.matchesGateway(gateway) {
+		return endpoint{}, invalid
+	}
+	if o.pinned != nil && !bytes.Equal(publicPEM(o.pinned), cert) {
 		return endpoint{}, errors.New("gateway receipt does not match the existing pairing")
 	}
 	return endpoint{ip.String(), cert}, nil

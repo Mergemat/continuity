@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -37,7 +38,7 @@ func firstPairing(dir string, o *options) ([]byte, error) {
 		return nil, err
 	}
 	if cfg != nil {
-		addr, err := cfg.profile(o.name, o.device, profileQuery(o.allPorts))
+		addr, err := cfg.profile(o.name, o.device, o.profileQuery())
 		if err != nil {
 			return nil, err
 		}
@@ -48,6 +49,9 @@ func firstPairing(dir string, o *options) ([]byte, error) {
 	pub, pin, err := prepareDevice(dir, o.device)
 	if err != nil {
 		return nil, err
+	}
+	if pin != nil && !o.matchesGateway(pin) {
+		return nil, errors.New("gateway addresses differ from the existing pairing")
 	}
 	o.pinned = pin
 	return pub, nil
@@ -98,6 +102,24 @@ func SaveGateway(configDir, device, ip string, certPEM []byte) error {
 		return nil
 	}
 	return installPEM(dir, "gateway.pem", publicPEM(gateway))
+}
+
+// A managed pin must cover exactly the requested IPs, even after an
+// interrupted setup that wrote the pin before saving the profile.
+func (o options) matchesGateway(cert *x509.Certificate) bool {
+	if cert == nil {
+		return false
+	}
+	if o.alternate == "" {
+		return len(cert.IPAddresses) == 1 && (o.address == "" || cert.VerifyHostname(o.address) == nil)
+	}
+	if len(cert.IPAddresses) != 2 || len(cert.DNSNames)+len(cert.EmailAddresses)+len(cert.URIs) != 0 ||
+		checkAlternate(o.address, o.alternate) != nil {
+		return false
+	}
+	a, _ := netip.AddrFromSlice(cert.IPAddresses[0])
+	b, _ := netip.AddrFromSlice(cert.IPAddresses[1])
+	return a.String() == o.address && b.String() == o.alternate || b.String() == o.address && a.String() == o.alternate
 }
 
 func publicPEM(cert *x509.Certificate) []byte {

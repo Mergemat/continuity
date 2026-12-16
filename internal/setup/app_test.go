@@ -38,6 +38,9 @@ func TestAppEventsAreLocal(t *testing.T) {
 		reason error
 		code   string
 	}{
+		{fmt.Errorf("%w: %w", errSetupProbe, errNoIPv4Route), "no_ipv4_route"},
+		{fmt.Errorf("%w: %w", errSetupProbe, errNoIPv6Route), "no_ipv6_route"},
+		{fmt.Errorf("%w: %w", errSetupProbe, errNoRoute), "no_default_route"},
 		{errSSH, "ssh_failed"}, {errNeedsFullTunnel, "routing_required"}, {errSetupProbe, "probe_failed"},
 		{errAdmin, "admin_required"}, {errProfileTaken, "profile_taken"}, {errServiceOutdated, "service_outdated"},
 		{errUpdateCelare, "service_outdated"}, {errCelareConfig, "config_invalid"}, {errConfigFile, "config_invalid"},

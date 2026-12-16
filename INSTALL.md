@@ -46,6 +46,7 @@ Setup does not connect the system tunnel.
 | Profile name | `--name "Home"` |
 | Busy port | `--port 9443` and allow TCP and UDP 9443 |
 | SSH port | `--ssh-port 2222` or use a configured root SSH alias |
+| IPv4 and IPv6 | [Pair both addresses](#one-profile-for-ipv4-and-ipv6) with `--alternate` |
 | NAT | Use the public IP as your SSH host, or pass `--address PUBLIC_IP` for an alias. Forward both protocols to the same port on the VPS |
 | Traffic | Omit `--all-ports` to restrict the device to public TCP 80/443 and UDP 443 |
 | Separate routing | `--full-tunnel` ignores shared rules, including blocks, for this profile |
@@ -55,7 +56,31 @@ Setup does not connect the system tunnel.
 The gateway listens on one port. It does not forward ICMP or private destinations. Local direct routes work on the Mac.
 New pairings [adjust connection capacity](GATEWAY.md#connection-capacity) automatically
 with Continuity 0.2.1 or later. Existing device quotas stay in place.
-Use the [manual guide](MANUAL.md) for multiple devices, custom port lists or dual-stack failover.
+Use the [manual guide](MANUAL.md) for multiple devices or custom port lists.
+
+## One profile for IPv4 and IPv6
+
+For a **new gateway**, put the VPS’s public IPv4 in the first field and its public IPv6
+in **Advanced → Second IP**. Either order works. Use Celare 0.4.3 or later for these fields
+and Continuity 0.2.4 or later for setup.
+
+From Terminal, replace both example IPs with yours.
+
+```sh
+continuity setup root@192.0.2.10 --alternate 2001:db8::10 --all-ports
+```
+
+- Both addresses must be assigned directly to the VPS. The installer checks them with
+  `ip -j address show` from iproute2. Allow the same TCP and UDP port on both.
+- SSH must reach the first address directly. With an SSH alias, add `--address`
+  followed by the first IP. For a VPS behind NAT, use one public IP instead.
+- Setup signs one gateway certificate for both IPs and saves a single profile.
+  Reuse both addresses in the same order on retries and upgrades. Setup cannot
+  add an IP to an existing pairing or replace its certificate.
+
+If a network loses one route, the core can retry the other address on the current
+interface. Both IPs reach the same server. A handoff can still pause a stream or
+drop UDP packets. A failed VPS takes both addresses offline.
 
 ## Routing and DNS
 
@@ -104,7 +129,7 @@ A saved profile must still have its device identity, original gateway certificat
 and known SSH host key. If a file is missing, restore the original pairing from
 a trusted backup. Setup cannot reset the pin for a saved profile.
 
-Continuity 0.2.3 can recheck an existing 0.2.1 or 0.2.2 pairing. A normal retry
+Continuity 0.2.4 can recheck an existing 0.2.1, 0.2.2 or 0.2.3 pairing. A normal retry
 verifies the running gateway, executable, permissions and certificates. It
 leaves that server version installed.
 
@@ -133,7 +158,7 @@ moment. Confirm you can reach the original SSH host before upgrading.
 
 On the paired Mac, update the Homebrew formula and repeat your original setup
 command with `--upgrade-gateway`. Keep the same SSH destination, profile name,
-ports, public address and access policy. Omit `--full-tunnel`. This operation
+ports, public addresses and access policy. Omit `--full-tunnel`. This operation
 leaves your Mac core, profile, routes and certificates alone.
 
 ```sh
@@ -148,7 +173,7 @@ Keep both sets of pairing files intact.
 
 The installer checks both the Linux archive and its executable before
 restarting the service. It restores the original executable if the new process
-fails to bind both sockets. After an interrupted update, repeat the exact
+fails to bind TCP and UDP on each address. After an interrupted update, repeat the exact
 upgrade command. If it reports that the original version was restored, run it
 once more to install the update. Repeating a completed upgrade verifies it
 without another restart. This cannot renew an expired certificate.

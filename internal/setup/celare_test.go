@@ -177,6 +177,33 @@ func TestCelareExisting(t *testing.T) {
 	}
 }
 
+func TestSavedProfileRetryHint(t *testing.T) {
+	bin, dir := newCelareTest(t)
+	original := options{target: "box", name: "Home", port: 8443}
+	if err := original.destination(); err != nil {
+		t.Fatal(err)
+	}
+	c := celareCLI{bin, dir}
+	if err := c.addProfile(t.Context(), original, "192.0.2.1"); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "config.toml")
+	before := readCelareTestFile(t, path)
+	for _, args := range [][]string{{"--port", "9443"}, {"--all-ports"}, {"--ssh-port", "2200"}} {
+		o, err := parseOptions(append([]string{"box", "--name", "Home"}, args...))
+		if err != nil || o.destination() != nil {
+			t.Fatal("invalid test options")
+		}
+		_, err = c.check(t.Context(), o)
+		if !errors.Is(err, errProfileTaken) || !strings.Contains(err.Error(), "original SSH destination, ports and --all-ports") {
+			t.Fatalf("missing retry guidance for %v: %v", args, err)
+		}
+	}
+	if readCelareTestFile(t, path) != before {
+		t.Fatal("changed saved profile during retry")
+	}
+}
+
 func TestCelareConfigPreflight(t *testing.T) {
 	bin, dir := newCelareTest(t)
 	for _, config := range []string{"", celareDefaults, `dns = ["https://[2606:4700:4700::1111]:443/dns-query"]`, celareProfile} {
@@ -395,5 +422,35 @@ func TestFullTunnelCompatibility(t *testing.T) {
 	putCelareConfig(t, dir, celareStarter+celareProfile)
 	if err := ProbeProfile(t.Context(), bin, dir, "Home"); !errors.Is(err, errNeedsFullTunnel) {
 		t.Fatal("unmarked profile must obey global routing")
+	}
+}
+
+func TestCelareProbeRouteErrors(t *testing.T) {
+	bin, dir := newCelareTest(t)
+	putCelareConfig(t, dir, celareProfile)
+	for _, tc := range []struct {
+		row  string
+		want error
+	}{
+		{`{"node":"Home","ok":false,"reason":"no_ipv4_route","error":"SECRET"}`, errNoIPv4Route},
+		{`{"node":"Home","ok":false,"reason":"no_ipv6_route","error":"SECRET"}`, errNoIPv6Route},
+		{`{"node":"Home","ok":false,"reason":"no_default_route","error":"SECRET"}`, errNoRoute},
+		{`{"node":"Other","ok":false,"reason":"no_ipv4_route"}`, nil},
+		{`{"node":"Home","reason":"no_ipv4_route"}`, nil},
+		{`{"node":"Home","ok":true,"reason":"no_ipv6_route"}`, nil},
+		{`{"node":"Home","ok":false,"reason":"SECRET","error":"no_default_route"}`, nil},
+		{`{"node":"Home","ok":false,"error":"no_ipv4_route"}`, nil},
+	} {
+		t.Setenv("TEST_RESULT", `{"ok":true,"data":{"results":[`+tc.row+`]}}`)
+		err := ProbeProfile(t.Context(), bin, dir, "Home")
+		if err == nil || strings.Contains(err.Error(), "SECRET") {
+			t.Fatalf("unsafe result: %v", err)
+		}
+		if tc.want != nil && !errors.Is(err, tc.want) {
+			t.Errorf("wanted %v got %v", tc.want, err)
+		}
+		if tc.want == nil && (errors.Is(err, errNoIPv4Route) || errors.Is(err, errNoIPv6Route) || errors.Is(err, errNoRoute)) {
+			t.Error("incorrect route diagnosis")
+		}
 	}
 }

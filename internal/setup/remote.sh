@@ -4,7 +4,7 @@ umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 command -v python3 >/dev/null || { echo 'Continuity needs Python 3.8+ on the VPS.' >&2; exit 1; }
 exec python3 -I - "$version" "$sha_amd64" "$sha_arm64" "$bin_amd64" "$bin_arm64" \
-    "$port" "$address" "$device_cert" "$device" "${all_ports:-false}" "$client_time" "$gateway_pin" "${upgrade_gateway:-false}" <<'PY'
+    "$port" "$address" "$device_cert" "$device" "${all_ports:-false}" "$client_time" "$gateway_pin" "${upgrade_gateway:-false}" "${alternate:-}" <<'PY'
 import base64
 import fcntl
 import grp
@@ -46,11 +46,18 @@ release_022 = {
     'arm64': ('20e901b635eb5a1274b742ee31cc5b7d89cf9f2f7d79f335ac3d03c7ec450269',
               '5c5c0b3ad1fd9b315d1c1896c8b6225c65622af02dd8d8f17841a244de387b6d'),
 }
+release_023 = {
+    'amd64': ('d772cc645cff85b43ec7e15f0694a899fae97bf6adc2bfa66e4ba0bae19d0875',
+              '6c8f226f03213ec090214a3a53f45df3c86be0e1a1e9cc25ce1c66b7fc9136ed'),
+    'arm64': ('69b42d36358d69cf20c3c93f2b6d910dda8e750b44500fa686792953f65997fe',
+              'aece99b1c6d0c11ab70103dc22edebddd3214084a066ead98acb761e8bf21718'),
+}
 # Entries here share the exact unit, configuration and manifest schema.
 # Never infer compatible versions from untrusted files on the server.
-target_release = '0.2.3'
+target_release = '0.2.4'
 compatible = {'0.2.2': {'0.2.1': release_021},
-              target_release: {'0.2.1': release_021, '0.2.2': release_022}}
+              '0.2.3': {'0.2.1': release_021, '0.2.2': release_022},
+              target_release: {'0.2.1': release_021, '0.2.2': release_022, '0.2.3': release_023}}
 service = f"""# Managed by Continuity setup
 [Unit]
 Description=Continuity gateway
@@ -118,6 +125,46 @@ def literal(value):
     return ip
 
 
+# The original managed installers could only produce a single-address
+# manifest. Do not infer dual-stack support from an executable pin.
+single_only = ('0.2.1', '0.2.2', '0.2.3')
+
+
+def dual_addresses(ssh, address, alternate):
+    require(len(ssh) == 4 and address, 'Dual-stack setup needs a primary IP and a direct SSH connection.')
+    ips = (literal(address), literal(alternate))
+    require(tuple(map(str, ips)) == (address, alternate) and ips[0].version != ips[1].version,
+            'Use one canonical IPv4 and one IPv6 address, without mapped IPs.')
+    require(ipaddress.ip_address(ssh[2]) == ips[0],
+            'For dual-stack setup SSH must reach the primary IP directly, without NAT.')
+    # Match the Mac's native address policy across Python versions. In
+    # particular, never treat a translation prefix as a second public address.
+    v4, v6 = sorted(ips, key=lambda ip: ip.version)
+    reserved = ('0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16',
+                '172.16.0.0/12', '192.0.0.0/24', '192.88.99.0/24', '192.168.0.0/16',
+                '198.18.0.0/15', '224.0.0.0/4', '240.0.0.0/4')
+    require(not any(v4 in ipaddress.ip_network(net) for net in reserved)
+            and v6 in ipaddress.ip_network('2000::/3')
+            and not any(v6 in ipaddress.ip_network(net) for net in ('2001::/23', '2002::/16')),
+            'Dual-stack setup requires native public unicast addresses on the same VPS.')
+    # A bind alone can also succeed for nonlocal addresses or subnet broadcasts.
+    try:
+        result = subprocess.run(['ip', '-j', 'address', 'show'], check=True, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+        links = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise RuntimeError('Dual-stack setup needs iproute2 with ip -j address show.') from error
+    assigned, broadcasts = set(), set()
+    for link in links:
+        for item in link.get('addr_info', []):
+            if item.get('local') and not item.get('tentative') and not item.get('dadfailed'):
+                assigned.add(ipaddress.ip_address(item['local']))
+            if item.get('broadcast'):
+                broadcasts.add(ipaddress.ip_address(item['broadcast']))
+    require(set(ips) <= assigned - broadcasts, 'Both IPs must be assigned directly to this VPS.')
+    return ips
+
+
 def certificate(pem):
     # Never return or store extra PEM blocks, including a trailing private key.
     try:
@@ -157,42 +204,42 @@ def check_port(ip, port):
                 raise RuntimeError(f'Cannot bind {proto} port {port} on {ip}: {error}. Choose a free port.') from error
 
 
-def listening(pid, port, ip=None):
-    # A running process alone does not mean it has acquired both sockets.
-    proc = proc_root / pid
-    if ip is not None:
-        # /proc/net uses native-endian 32-bit words for both IP families.
+def listening(pid, port, ips):
+    # /proc/net uses native-endian 32-bit words for both IP families.
+    def endpoint(ip):
         raw = ip.packed
         addr = ''.join(f'{int.from_bytes(raw[i:i+4], sys.byteorder):08X}' for i in range(0, len(raw), 4))
+        return f'{addr}:{port:04X}'
+
+    proc = proc_root / pid
     try:
         sockets = {os.readlink(fd) for fd in (proc / 'fd').iterdir()}
         for proto in ['tcp', 'udp']:
-            found = False
+            missing = {endpoint(ip) for ip in ips}
             for table in (proc / 'net' / proto, proc / 'net' / (proto + '6')):
                 if not table.exists():
                     continue
                 for line in table.read_text().splitlines()[1:]:
                     row = line.split()
-                    if ip is not None and row[1] != f'{addr}:{port:04X}':
-                        continue
-                    if (row[1].endswith(f':{port:04X}') and f'socket:[{row[9]}]' in sockets
-                            and (proto == 'udp' or row[3] == '0A')):
-                        found = True
-            if not found:
+                    # A connected UDP socket does not accept arbitrary peers.
+                    if (row[1] in missing and f'socket:[{row[9]}]' in sockets
+                            and not row[2].strip('0:') and (proto == 'udp' or row[3] == '0A')):
+                        missing.remove(row[1])
+            if missing:
                 return False
         return True
     except FileNotFoundError:
         return False
 
 
-def start(port):
+def start(port, ips):
     systemctl('start', unit.name)
     for _ in range(30):
         current = status()
-        if current.get('ActiveState') == 'active' and listening(current['MainPID'], port):
+        if current.get('ActiveState') == 'active' and listening(current['MainPID'], port, ips):
             return
         time.sleep(0.2)
-    raise RuntimeError(f'Gateway failed to listen on TCP and UDP {port}. Check journalctl -u {unit.name}.')
+    raise RuntimeError(f'Gateway failed to listen on TCP and UDP {port} on every address. Check journalctl -u {unit.name}.')
 
 
 def regular(path):
@@ -233,7 +280,7 @@ def sync_dir(path):
         os.close(fd)
 
 
-def update(settings, arch, ip, port, sources, target, executable, saved, installed):
+def update(settings, arch, ips, port, sources, target, executable, saved, installed):
     # A hard link to the original executable is the durable undo record.
     # Its name commits to both complete manifests, including the device,
     # address, grants, original key hashes and release-specific pins.
@@ -279,7 +326,7 @@ def update(settings, arch, ip, port, sources, target, executable, saved, install
 
     def healthy():
         proc = process()
-        return proc and binary.samefile(proc / 'exe') and listening(proc.name, port, ip)
+        return proc and binary.samefile(proc / 'exe') and listening(proc.name, port, ips)
 
     def restart():
         systemctl('restart', unit.name)
@@ -371,12 +418,17 @@ def update(settings, arch, ip, port, sources, target, executable, saved, install
     finish()
 
 
-def provision(settings, pem, ip, port, arch, executable, pin, upgrade):
-    bind = f'[{ip}]:{port}' if ip.version == 6 else f'{ip}:{port}'
+def provision(settings, pem, ips, port, arch, executable, pin, upgrade):
+    def bind(ip):
+        return f'[{ip}]:{port}' if ip.version == 6 else f'{ip}:{port}'
+
     grant = dict(certificate='device.pem', web=True, udp=True, auto_limit=True)
     if settings['all_ports']:
         grant.update(tcp_ports='1-52,54-65535', udp_ports='1-52,54-65535')
-    config = json.dumps(dict(listen=bind, identity='gateway', devices=[grant])).encode()
+    server = dict(listen=bind(ips[0]), identity='gateway', devices=[grant])
+    if len(ips) == 2:
+        server['alternate_listen'] = bind(ips[1])
+    config = json.dumps(server).encode()
     for folder in (home.parent, unit.parent, enabled.parent):
         trusted_directory(folder)
     current = status()
@@ -405,13 +457,15 @@ def provision(settings, pem, ip, port, arch, executable, pin, upgrade):
         # current executable must be checked separately during crash recovery.
         sources = {}
         for version, pins in compatible.get(settings['version'], {}).items():
+            if 'alternate' in settings and version in single_only:
+                continue
             archive, previous = pins[arch]
             original = dict(expected, version=version, archive=archive, hashes=dict(expected['hashes'], continuity=previous))
             sources[encoded_manifest(original)] = previous
         if upgrade:
             verify_key()
             target = encoded_manifest(dict(expected, hashes=dict(expected['hashes'], continuity=executable)))
-            update(settings, arch, ip, port, sources, target, executable, saved, expected['hashes']['continuity'])
+            update(settings, arch, ips, port, sources, target, executable, saved, expected['hashes']['continuity'])
             return
         require(not any(p.name.startswith('.upgrade-') for p in state.iterdir()),
                 'Gateway upgrade interrupted. Retry with the same --upgrade-gateway command.')
@@ -424,12 +478,14 @@ def provision(settings, pem, ip, port, arch, executable, pin, upgrade):
         if pin:
             verify_key()
         if current.get('ActiveState') != 'active':
-            check_port(ip, port)
-            start(port)
+            for ip in ips:
+                check_port(ip, port)
+            start(port, ips)
         else:
             require(current.get('LoadState') == 'loaded' and binary.samefile(proc_root / current['MainPID'] / 'exe'),
                     'The gateway must already be running its original binary.')
-            require(listening(current['MainPID'], port), 'Existing gateway is not listening on both TCP and UDP.')
+            require(listening(current['MainPID'], port, ips),
+                    'Existing gateway is not listening on TCP and UDP on every address.')
         return
 
     require(not pin, 'Paired gateway is missing. Refusing to install a replacement.')
@@ -442,7 +498,8 @@ def provision(settings, pem, ip, port, arch, executable, pin, upgrade):
         except KeyError:
             continue
         raise RuntimeError(f'Existing account or group {unit.stem} conflicts with this setup.')
-    check_port(ip, port)
+    for ip in ips:
+        check_port(ip, port)
     contents = download(settings['version'], arch, settings['archive'])
     require(hashlib.sha256(contents).hexdigest() == executable, 'Linux binary checksum mismatch. No binary was run.')
     home.mkdir(mode=0o700)
@@ -453,7 +510,8 @@ def provision(settings, pem, ip, port, arch, executable, pin, upgrade):
         binary.chmod(0o755)
         (state / 'device.pem').write_bytes(pem)
         (state / 'server.json').write_bytes(config)
-        subprocess.run([str(binary), 'keygen', '-id', 'gateway', '-ips', settings['address'], '-days', '90'],
+        sans = ','.join(map(str, ips)) if len(ips) == 2 else settings['address']
+        subprocess.run([str(binary), 'keygen', '-id', 'gateway', '-ips', sans, '-days', '90'],
                        cwd=state, check=True, stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=15)
         certificate(regular(state / 'gateway.pem'))
         (state / 'managed.json').write_bytes(encoded_manifest(manifest(settings)))
@@ -470,7 +528,7 @@ def provision(settings, pem, ip, port, arch, executable, pin, upgrade):
         require(current.get('FragmentPath') == str(unit) and not current.get('DropInPaths'),
                 'A different gateway service or systemd override is loaded.')
         starting = True
-        start(port)
+        start(port, ips)
     except BaseException:
         if starting:
             systemctl('stop', unit.name)
@@ -484,7 +542,7 @@ def provision(settings, pem, ip, port, arch, executable, pin, upgrade):
         raise
 
 
-def main(version, amd64, arm64, bin_amd64, bin_arm64, port, address, encoded, device, all_ports, client_time, pin, upgrade):
+def main(version, amd64, arm64, bin_amd64, bin_arm64, port, address, encoded, device, all_ports, client_time, pin, upgrade, alternate):
     # Both freshly minted certificates must be usable immediately. Allow
     # less than their one-minute backdate for clock drift and SSH login.
     require(re.fullmatch(r'[0-9]{1,12}', client_time) and abs(time.time() - int(client_time)) < 50,
@@ -506,7 +564,9 @@ def main(version, amd64, arm64, bin_amd64, bin_arm64, port, address, encoded, de
     require(len(encoded) <= 16384, 'Device certificate is too large.')
     pem = certificate(base64.b64decode(encoded, validate=True))
     ssh = os.environ.get('SSH_CONNECTION', '').split()
-    ip = literal(ssh[2] if len(ssh) == 4 else address)
+    require(not alternate or version not in single_only, 'Dual-stack pairing requires Continuity 0.2.4 or later.')
+    ips = dual_addresses(ssh, address, alternate) if alternate else (literal(ssh[2] if len(ssh) == 4 else address),)
+    ip = ips[0]
     if not address and any(ip in ipaddress.ip_network(net) for net in
                            ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', 'fc00::/7')):
         raise RuntimeError('SSH reached a private address. Retry with --address and the IP reachable from your Mac.')
@@ -515,8 +575,10 @@ def main(version, amd64, arm64, bin_amd64, bin_arm64, port, address, encoded, de
     manager = re.match('[0-9]+', systemctl('show', '--property=Version', '--value'))
     require(manager and int(manager[0]) >= 247, 'The VPS needs systemd 247+ for protected credentials.')
     settings = dict(device=device, version=version, address=address, all_ports=all_ports == "true", archive=dict(amd64=amd64, arm64=arm64)[arch].lower())
+    if alternate:
+        settings['alternate'] = alternate
     executable = dict(amd64=bin_amd64, arm64=bin_arm64)[arch].lower()
-    provision(settings, pem, ip, int(port), arch, executable, pin, upgrade == 'true')
+    provision(settings, pem, ips, int(port), arch, executable, pin, upgrade == 'true')
     public = certificate(regular(state / 'gateway.pem'))
     print('CONTINUITY_READY', address, port, base64.b64encode(public).decode('ascii'))
 

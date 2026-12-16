@@ -98,8 +98,11 @@ func fixtureGateway(t *testing.T, addr string) (string, string) {
 		}
 		return string(pem.EncodeToMemory(cert)), string(pem.EncodeToMemory(key))
 	}
-	template := &x509.Certificate{SerialNumber: big.NewInt(1), IPAddresses: []net.IP{net.ParseIP(addr)},
+	template := &x509.Certificate{SerialNumber: big.NewInt(1),
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	for _, ip := range strings.Split(addr, ",") {
+		template.IPAddresses = append(template.IPAddresses, net.ParseIP(ip))
+	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -193,10 +196,14 @@ func TestRemoteSetup(t *testing.T) {
 			if err := os.Symlink(path(home+"/continuity"), path("proc/42/exe")); err != nil {
 				t.Fatal(err)
 			}
-			const socketTable = "header\n0: IP:20FB 0000:0000 0A - - - - - 100\n"
-			write("proc/42/net/tcp", socketTable)
+			address, suffix := "0500000A", "" // 10.0.0.5 in /proc/net
+			if scenario == "ipv6" {
+				address, suffix = "B80D0120000000000000000042000000", "6" // 2001:db8::42
+			}
+			socketTable := "header\n0: " + address + ":20FB 0000:0000 0A - - - - - 100\n"
+			write("proc/42/net/tcp"+suffix, socketTable)
 			if scenario != "udp" {
-				write("proc/42/net/udp", socketTable)
+				write("proc/42/net/udp"+suffix, socketTable)
 			}
 			bind, advertised, override, machine := "10.0.0.5", "198.51.100.7", "198.51.100.7", "aarch64"
 			amd, arm := strings.Repeat("0", 64), digest
@@ -359,7 +366,7 @@ func TestRemoteSetup(t *testing.T) {
 				if err := os.Chmod(path(managed), 0600); err != nil {
 					t.Fatal(err)
 				}
-				buildinfo.Version = "0.2.4"
+				buildinfo.Version = "0.2.5"
 				retry("differ")
 				buildinfo.Version = "0.2.2"
 				run(device, "another device")
@@ -463,4 +470,35 @@ func TestRemoteSetup(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRemoteDual(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("requires Python 3")
+	}
+	dir := t.TempDir()
+	write := func(name, data string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("installer", installer)
+	for name, ips := range map[string]string{
+		"device": "127.0.0.1", "single": "192.0.2.42",
+		"v4": "192.0.2.42,2001:db8::42", "v6": "2001:db8::42,192.0.2.42",
+	} {
+		public, private := fixtureGateway(t, ips)
+		write(name+".pem", public)
+		if name != "device" {
+			write(name+".key", private)
+		}
+	}
+	cmd := exec.CommandContext(t.Context(), "python3", "-I", "testdata/dual.py", dir)
+	cmd.Env = []string{"PATH=/usr/bin:/bin"}
+	raw, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatal(err, string(raw))
+	}
+	t.Log(string(raw))
 }

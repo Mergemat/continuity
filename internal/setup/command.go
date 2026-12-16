@@ -17,6 +17,8 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+
+	"github.com/Mergemat/continuity/internal/relay"
 )
 
 const help = `Set up a Linux VPS and add it to Celare on this Mac.
@@ -36,7 +38,11 @@ requires one public IP resolver over HTTPS for global DNS.
   --full-tunnel     Use separate routing for this profile (Celare 0.3.1+).
                     Ignore all global rules, including blocks. DNS via 1.1.1.1.
   --ssh-port N      Override the SSH port configured on your Mac
-  --address IP      Public gateway address if the server is behind NAT
+  --address IP      Public gateway address for SSH aliases or single-IP NAT
+  --alternate IP    Pair a new gateway using IPv4 and IPv6 on the same port.
+                    Both addresses must belong to the VPS, without NAT.
+                    Use a literal SSH host or give the primary with --address.
+                    Repeat both addresses on retries and upgrades.
   --upgrade-gateway Upgrade only a paired gateway. Restarts its service.
                     Use the original SSH destination, ports and profile name.
   --dry-run         Show the plan without connecting or making changes
@@ -44,12 +50,12 @@ requires one public IP resolver over HTTPS for global DNS.
 `
 
 type options struct {
-	target, address, name, device       string
-	port, sshPort                       int
-	yes, dry, allPorts, fullTunnel, app bool
-	upgrade                             bool
-	previous                            netip.AddrPort
-	pinned                              *x509.Certificate // local only, never a command-line flag
+	target, address, alternate, name, device string
+	port, sshPort                            int
+	yes, dry, allPorts, fullTunnel, app      bool
+	upgrade                                  bool
+	previous                                 netip.AddrPort
+	pinned                                   *x509.Certificate // local only, never a command-line flag
 }
 
 var (
@@ -65,6 +71,14 @@ func parseOptions(args []string) (options, error) {
 	fs.IntVar(&o.port, "port", 8443, "")
 	fs.IntVar(&o.sshPort, "ssh-port", 0, "")
 	fs.StringVar(&o.address, "address", "", "")
+	fs.Func("alternate", "", func(value string) error {
+		ip, err := gatewayIP(value)
+		if err != nil || o.alternate != "" {
+			return errors.New("provide one alternate IP")
+		}
+		o.alternate = ip.String()
+		return nil
+	})
 	fs.BoolVar(&o.dry, "dry-run", false, "")
 	fs.BoolVar(&o.allPorts, "all-ports", false, "")
 	fs.BoolVar(&o.fullTunnel, "full-tunnel", false, "")
@@ -123,6 +137,36 @@ func gatewayIP(text string) (netip.Addr, error) {
 	return ip, nil
 }
 
+// Dual-stack gateways bind both public addresses directly. Global unicast
+// alone includes private and carrier-grade NAT addresses.
+func checkAlternate(primary, alternate string) error {
+	if alternate == "" {
+		return nil
+	}
+	if primary == "" {
+		return errors.New("--alternate requires --address or a literal IP as the SSH host")
+	}
+	// Mirror the public destination policy in the installer. Documentation
+	// networks stay available for examples and isolated pairing tests.
+	valid := func(ip netip.Addr) bool {
+		if relay.ValidResolverIP(ip) {
+			return true
+		}
+		for _, prefix := range []string{"192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32", "3fff::/20"} {
+			if netip.MustParsePrefix(prefix).Contains(ip) {
+				return true
+			}
+		}
+		return false
+	}
+	a, err := gatewayIP(primary)
+	b, altErr := gatewayIP(alternate)
+	if err != nil || altErr != nil || a.Is4() == b.Is4() || !valid(a) || !valid(b) {
+		return errors.New("dual-stack setup requires one public IPv4 address and one public IPv6 address on the same VPS")
+	}
+	return nil
+}
+
 func (o *options) destination() error {
 	user, host, explicit := strings.Cut(o.target, "@")
 	if !explicit {
@@ -146,12 +190,17 @@ func (o *options) destination() error {
 		// supplied by the user can be on the other side of a NAT.
 		if o.address == "" {
 			o.address = host
+		} else if o.alternate != "" && o.address != host {
+			return errors.New("with --alternate, the SSH host IP must match the primary address")
 		}
 		if user == "" {
 			user = "root"
 		}
 	} else if !sshName.MatchString(host) {
 		return errors.New("enter an SSH alias, IP or root@hostname. Use --ssh-port for a custom port")
+	}
+	if err := checkAlternate(o.address, o.alternate); err != nil {
+		return err
 	}
 	o.target = host
 	if user != "" {
@@ -256,6 +305,9 @@ func setup(ctx context.Context, o options, stdin io.Reader, out io.Writer, progr
 	if o.address != "" && !strings.HasSuffix(o.target, "@"+o.address) {
 		fmt.Fprintf(out, "  Public IP %s\n", o.address)
 	}
+	if o.alternate != "" {
+		fmt.Fprintf(out, "  Alternate %s    TCP + UDP %d\n", o.alternate, o.port)
+	}
 	if o.upgrade {
 		fmt.Fprintln(out, "\nUpgrade only the matching managed gateway. Restarting it interrupts current sessions.")
 		fmt.Fprintln(out, "Use an independent SSH connection. Certificates, routing and the Mac core stay unchanged.")
@@ -346,6 +398,9 @@ func setup(ctx context.Context, o options, stdin io.Reader, out io.Writer, progr
 	if err = c.probe(ctx, o.name, &o.fullTunnel); err != nil {
 		if errors.Is(err, errRoutingMismatch) {
 			return err
+		}
+		if errors.Is(err, errNoIPv4Route) || errors.Is(err, errNoIPv6Route) || errors.Is(err, errNoRoute) {
+			return fmt.Errorf("%w: %w\nYour profile is saved. After reconnecting run celare nodes test -- %q", errSetupProbe, err, o.name)
 		}
 		return fmt.Errorf("%w: %w\nThe profile is saved. Check TCP and UDP port %d on your VPS and provider firewall, then run celare nodes test %q", errSetupProbe, err, o.port, o.name)
 	}

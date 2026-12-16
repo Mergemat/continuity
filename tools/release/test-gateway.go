@@ -34,10 +34,14 @@ func main() {
 		log.Fatal(err)
 	}
 	for _, addr := range addrs {
-		if addr.String() == address+"/32" && address == "192.0.2.241" {
+		if address == "192.0.2.241" && addr.String() == address+"/32" ||
+			address == "2001:db8::241" && addr.String() == address+"/128" {
 			check(dir, address, os.Args[3] == "true")
 			return
 		}
+	}
+	if address == "2001:db8::241" {
+		log.Fatal("expected the test IPv6 alias on lo")
 	}
 	log.Fatal("expected the test IPv4 alias on lo")
 }
@@ -47,6 +51,7 @@ func check(dir, address string, allPorts bool) {
 	if err != nil {
 		log.Fatal(err)
 	}
+	tlsConfig.ServerName = address
 	h2 := &http2.Transport{TLSClientConfig: tlsConfig.Clone()}
 	defer h2.CloseIdleConnections()
 	h3 := &http3.Transport{TLSClientConfig: tlsConfig.Clone()}
@@ -62,7 +67,7 @@ func check(dir, address string, allPorts bool) {
 		proto    int
 		delivery string
 	}{{h2, 2, link.UDPDeliveryH2}, {h3, 3, link.UDPDeliveryStream}} {
-		req, err := http.NewRequestWithContext(ctx, http.MethodHead, "https://"+address+":18443/packet", nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodHead, "https://"+net.JoinHostPort(address, "18443")+"/packet", nil)
 		if err != nil {
 			log.Fatal(err)
 		}

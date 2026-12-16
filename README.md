@@ -17,6 +17,7 @@ Allow TCP and UDP on port 8443. Celare can install Continuity through Homebrew.
 Your private keys stay on their own machines. Pairing leaves your current VPN connected.
 
 In **Advanced**, choose **All public ports** for apps beyond web browsing.
+If your new VPS has both IPv4 and IPv6, you can [pair both addresses](INSTALL.md#one-profile-for-ipv4-and-ipv6).
 Your [Celare rules](INSTALL.md#routing-and-dns) apply by default. Choose **My rules** in Celare 0.4.1 or later to keep blocks and direct routes.
 
 Prefer Terminal? Replace `YOUR_VPS` with your SSH host.

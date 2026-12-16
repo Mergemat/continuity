@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
@@ -28,11 +29,14 @@ import (
 var (
 	errCelareConfig    = errors.New("check config.toml with celare config check and fix the reported problems before setup")
 	errConfigFile      = errors.New("check ownership and permissions for the Celare directory (0700) and config.toml (0600). Use a regular file without symlinks")
-	errProfileTaken    = errors.New("a different Celare profile already uses this name. Review celare nodes list and choose another --name")
+	errProfileTaken    = errors.New("this Celare profile name is in use. For the same VPS, match the original SSH destination, ports and --all-ports setting, including --alternate if used. Choose another --name only for a different VPS")
 	errRoutingMismatch = errors.New("the existing Celare profile uses a different routing mode")
 	errNeedsFullTunnel = errors.New("your Celare routing settings cannot be used for this profile. Run setup interactively or choose --full-tunnel to ignore global rules, including blocks, only for this profile")
 	errUpdateCelare    = errors.New("setup requires Celare 0.3.0+, full-tunnel profiles need 0.3.1+ and shared rules need 0.4.0+. When a brief VPN interruption is safe, run brew upgrade --cask mergemat/tap/celare")
 	errNoService       = errors.New("the Celare service is unreachable")
+	errNoIPv4Route     = errors.New("this Mac has no IPv4 route to the gateway. Try a network with IPv4")
+	errNoIPv6Route     = errors.New("this Mac has no IPv6 route to the gateway. Try a network with IPv6")
+	errNoRoute         = errors.New("this Mac has no default route outside Celare. Reconnect to the network")
 	celareVersion      = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$`)
 )
 
@@ -279,11 +283,24 @@ func (cfg *celareConfig) profile(name, device, query string) (netip.AddrPort, er
 			return netip.AddrPort{}, errProfileTaken
 		}
 		q, err := url.ParseQuery(u.RawQuery)
-		if _, password := u.User.Password(); password || err != nil || (q.Encode() != orderedUDP && q.Encode() != allPortsUDP) || query != "" && q.Encode() != query {
+		if _, password := u.User.Password(); password || err != nil || query != "" && q.Encode() != query {
 			return netip.AddrPort{}, errProfileTaken
 		}
 		endpoint, err = netip.ParseAddrPort(u.Host)
 		if err != nil || endpoint.Port() == 0 {
+			return netip.AddrPort{}, errProfileTaken
+		}
+		// A standalone probe has no requested query to compare against.
+		// Apply the same two-address and port constraints in that case.
+		if q.Has("alt") {
+			alt, err := netip.ParseAddrPort(q.Get("alt"))
+			if err != nil || len(q["alt"]) != 1 || alt.Port() != endpoint.Port() || alt.String() != q.Get("alt") ||
+				checkAlternate(endpoint.Addr().String(), alt.Addr().String()) != nil {
+				return netip.AddrPort{}, errProfileTaken
+			}
+			q.Del("alt")
+		}
+		if base := q.Encode(); base != orderedUDP && base != allPortsUDP {
 			return netip.AddrPort{}, errProfileTaken
 		}
 	}
@@ -301,6 +318,9 @@ type profileState struct {
 // several minutes waiting for SSH and the gateway.
 func (c celareCLI) check(ctx context.Context, o options) (profileState, error) {
 	var state profileState
+	if err := checkAlternate(o.address, o.alternate); err != nil {
+		return state, err
+	}
 	if !localDeviceName.MatchString(o.device) || strings.TrimSpace(o.name) == "" || strings.Contains(o.name, "/") ||
 		strings.IndexFunc(o.name, unicode.IsControl) >= 0 || !utf8.ValidString(o.name) {
 		return state, errors.New("choose a valid Celare device and a non-empty profile name without slashes or control characters")
@@ -320,7 +340,7 @@ func (c celareCLI) check(ctx context.Context, o options) (profileState, error) {
 		if err := c.run(ctx, nil, errCelareConfig, "config", "check"); err != nil {
 			return state, err
 		}
-		state.previous, err = cfg.profile(o.name, o.device, profileQuery(o.allPorts))
+		state.previous, err = cfg.profile(o.name, o.device, o.profileQuery())
 		if err != nil {
 			return state, err
 		}
@@ -343,11 +363,15 @@ func (c celareCLI) check(ctx context.Context, o options) (profileState, error) {
 	return state, nil
 }
 
-func profileQuery(allPorts bool) string {
-	if allPorts {
-		return allPortsUDP
+func (o options) profileQuery() string {
+	q := url.Values{"stream": {"1"}, "udp": {"1"}}
+	if o.allPorts {
+		q.Set("ports", "1")
 	}
-	return orderedUDP
+	if o.alternate != "" {
+		q.Set("alt", net.JoinHostPort(o.alternate, strconv.Itoa(o.port)))
+	}
+	return q.Encode()
 }
 
 // Add only a new manual entry. A matching retry leaves the original file
@@ -358,9 +382,15 @@ func (c celareCLI) addProfile(ctx context.Context, o options, ip string) error {
 		return errors.New("a Celare gateway needs a literal unicast IP and port from 1 to 65535")
 	}
 	want := netip.AddrPortFrom(addr, uint16(o.port))
+	if o.alternate != "" && addr.String() != o.address {
+		return errProfileTaken
+	}
 	state, err := c.check(ctx, o)
 	if err != nil {
 		return err
+	}
+	if o.previous.IsValid() && state.previous != o.previous {
+		return errProfileTaken
 	}
 	if state.previous.IsValid() {
 		if state.previous != want {
@@ -377,7 +407,7 @@ func (c celareCLI) addProfile(ctx context.Context, o options, ip string) error {
 			return err
 		}
 	}
-	query := profileQuery(o.allPorts)
+	query := o.profileQuery()
 	link := url.URL{Scheme: "continuity", User: url.User(o.device), Host: want.String(), RawQuery: query, Fragment: o.name}
 	args := []string{"nodes", "add", "--name", o.name}
 	if state.fullTunnel {
@@ -432,16 +462,34 @@ func (c celareCLI) probe(ctx context.Context, name string, requested *bool) erro
 	}
 	var data struct {
 		Results []struct {
-			Node string
-			OK   bool
+			Node   string
+			OK     *bool
+			Reason string
 		}
 	}
 	failed := errors.New("Celare could not verify the new profile. Check the core installation and gateway connectivity, then retry celare nodes test for this profile")
 	if err := c.run(ctx, &data, failed, "nodes", "test", "--timeout", "15s", "--", name); err != nil {
 		return err
 	}
-	if len(data.Results) != 1 || data.Results[0].Node != name || !data.Results[0].OK {
+	if len(data.Results) != 1 || data.Results[0].Node != name || data.Results[0].OK == nil {
 		return failed
 	}
-	return nil
+	r := data.Results[0]
+	if *r.OK {
+		if r.Reason != "" {
+			return failed
+		}
+		return nil
+	}
+	// Only a structured local route error on the requested profile is
+	// actionable. Keep arbitrary output and target errors private.
+	switch r.Reason {
+	case "no_ipv4_route":
+		return errNoIPv4Route
+	case "no_ipv6_route":
+		return errNoIPv6Route
+	case "no_default_route":
+		return errNoRoute
+	}
+	return failed
 }

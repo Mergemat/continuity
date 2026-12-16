@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,11 +31,13 @@ func TestCelareCLIIntegration(t *testing.T) {
 	if st, err := os.Stat(binary); err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 {
 		t.Fatal("CONTINUITY_CELARE_BINARY must point to an executable file")
 	}
-	for _, tc := range []struct{ initial, ip, name string }{
-		{"fresh", "192.0.2.1", "My VPS"},
-		{"empty", "2001:db8::1", "Mac 2"},
-		{"starter", "192.0.2.3", "家庭 VPS"},
-		{"custom", "192.0.2.4", "My VPS"},
+	for _, tc := range []struct{ initial, ip, name, alternate string }{
+		{"fresh", "192.0.2.1", "My VPS", ""},
+		{"empty", "2001:db8::1", "Mac 2", ""},
+		{"starter", "192.0.2.3", "家庭 VPS", ""},
+		{"custom", "192.0.2.4", "My VPS", ""},
+		{"dual4", "192.0.2.1", "Dual 4", "2001:db8::1"},
+		{"dual6", "2001:db8::1", "Dual 6", "192.0.2.1"},
 	} {
 		t.Run(tc.initial, func(t *testing.T) {
 			home := t.TempDir()
@@ -44,7 +48,7 @@ func TestCelareCLIIntegration(t *testing.T) {
 			t.Setenv("CELARE_SOCKET", filepath.Join(home, "absent.sock"))
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
-			o := options{target: tc.ip, name: tc.name, port: 8443, allPorts: tc.initial == "empty" || tc.initial == "custom"}
+			o := options{target: tc.ip, name: tc.name, port: 8443, alternate: tc.alternate, allPorts: tc.initial == "dual6" || tc.initial == "empty" || tc.initial == "custom"}
 			if err := o.destination(); err != nil {
 				t.Fatal(err)
 			}
@@ -79,7 +83,7 @@ func TestCelareCLIIntegration(t *testing.T) {
 			var original []byte
 			wantRules := 0
 			switch tc.initial {
-			case "fresh":
+			case "fresh", "dual4", "dual6":
 				if support == celareSharedRules {
 					wantRules = 1
 				}
@@ -128,7 +132,12 @@ func TestCelareCLIIntegration(t *testing.T) {
 			if _, err := PrepareDevice(dir, o.device); err != nil {
 				t.Fatal(err)
 			}
-			gateway, _, err := identity.NewPair(tc.ip, 90)
+			ips, wantAlt := tc.ip, ""
+			if tc.alternate != "" {
+				ips += "," + tc.alternate
+				wantAlt = net.JoinHostPort(tc.alternate, "8443")
+			}
+			gateway, _, err := identity.NewPair(ips, 90)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -149,19 +158,29 @@ func TestCelareCLIIntegration(t *testing.T) {
 				Node       struct {
 					Protocol, Address string
 					Port              int
-					Packet            struct{ UDP, UDPStream, Extended bool }
+					Packet            struct {
+						UDP, UDPStream, Extended bool
+						Alternate                string
+					}
 				}
 			}
 			if err := json.Unmarshal(cli("nodes", "show", o.name), &shown); err != nil {
 				t.Fatal(err)
 			}
 			n := shown.Node
-			if shown.Name != o.name || n.Protocol != "continuity" || n.Address != tc.ip || n.Port != o.port || !n.Packet.UDP || !n.Packet.UDPStream || n.Packet.Extended != o.allPorts || shown.FullTunnel != o.fullTunnel {
+			if shown.Name != o.name || n.Protocol != "continuity" || n.Address != tc.ip || n.Port != o.port || n.Packet.Alternate != wantAlt || !n.Packet.UDP || !n.Packet.UDPStream || n.Packet.Extended != o.allPorts || shown.FullTunnel != o.fullTunnel {
 				t.Fatal("Celare did not parse the expected ordered UDP profile")
 			}
 			cfg, err := readCelare(dir)
 			if err != nil || cfg == nil || len(cfg.Nodes) != 1 || len(cfg.Rules) != wantRules || cfg.fullTunnel(o.name) != o.fullTunnel || !bytes.HasPrefix(read(file), bytes.TrimRight(original, "\n")) {
 				t.Fatal("expected one node and the original routing policy", err)
+			}
+			u, err := url.Parse(cfg.Nodes[0].Link)
+			if err != nil || u.RawQuery != o.profileQuery() || u.Query().Get("alt") != wantAlt {
+				t.Fatal("unexpected serialized profile query")
+			}
+			if _, err := existingPairing(dir, &o); err != nil {
+				t.Fatal("saved profile cannot be reused", err)
 			}
 			before := read(file)
 			if o.fullTunnel {

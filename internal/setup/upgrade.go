@@ -12,7 +12,7 @@ import (
 )
 
 // Extend only alongside the explicit remote compatibility table.
-const upgradeRelease = "0.2.3"
+const upgradeRelease = "0.2.4"
 
 // Require the saved profile and both verified identities. This path never
 // creates, re-pins, edits, activates or upgrades anything on the Mac.
@@ -21,14 +21,17 @@ func existingPairing(dir string, o *options) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkAlternate(o.address, o.alternate); err != nil {
+		return nil, err
+	}
 	if cfg == nil {
 		return nil, errors.New("no saved Celare configuration")
 	}
-	endpoint, err := cfg.profile(o.name, o.device, profileQuery(o.allPorts))
+	endpoint, err := cfg.profile(o.name, o.device, o.profileQuery())
 	if err != nil || !endpoint.IsValid() || int(endpoint.Port()) != o.port ||
 		o.previous.IsValid() && o.previous != endpoint ||
 		o.address != "" && o.address != endpoint.Addr().String() {
-		return nil, errors.New("use the original name, SSH destination, address, ports and destination policy")
+		return nil, errors.New("use the original name, SSH destination, addresses (including --alternate if used), ports and destination policy")
 	}
 	fd, err := openDeviceDir(dir, o.device, false)
 	if err != nil {
@@ -39,10 +42,11 @@ func existingPairing(dir string, o *options) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if gateway == nil || len(gateway.IPAddresses) != 1 || gateway.VerifyHostname(endpoint.Addr().String()) != nil {
-		return nil, errors.New("the original pinned gateway certificate must match the saved address")
+	o.address = endpoint.Addr().String()
+	if !o.matchesGateway(gateway) {
+		return nil, errors.New("the original pinned gateway certificate must match the saved addresses")
 	}
-	o.address, o.pinned = endpoint.Addr().String(), gateway
+	o.pinned = gateway
 	return publicPEM(device), nil
 }
 

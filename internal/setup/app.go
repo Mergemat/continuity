@@ -35,6 +35,12 @@ func appRun(out io.Writer, run func(func(int, string)) error) error {
 		code = "routing_required"
 	case errors.Is(err, errRoutingMismatch):
 		code = "routing_mismatch"
+	case errors.Is(err, errNoIPv4Route):
+		code = "no_ipv4_route"
+	case errors.Is(err, errNoIPv6Route):
+		code = "no_ipv6_route"
+	case errors.Is(err, errNoRoute):
+		code = "no_default_route"
 	case errors.Is(err, errSetupProbe):
 		code = "probe_failed"
 	case errors.Is(err, errAdmin):
