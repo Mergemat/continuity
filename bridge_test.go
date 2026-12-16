@@ -33,9 +33,20 @@ func endpoints(t *testing.T) (*net.TCPConn, *net.TCPConn) {
 
 func bridgePair(t *testing.T, a, b Pair) (*net.TCPConn, *net.TCPConn, chan error) {
 	t.Helper()
+	return bridgePairWithin(t, a, b, 6*time.Second)
+}
+
+func bridgePairWithin(t *testing.T, a, b Pair, limit time.Duration) (*net.TCPConn, *net.TCPConn, chan error) {
+	t.Helper()
 	left, client := endpoints(t)
 	right, server := endpoints(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 7*time.Second)
+	end := time.Now().Add(limit)
+	for _, c := range []*net.TCPConn{left, right} {
+		if err := c.SetDeadline(end); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithDeadline(t.Context(), end.Add(time.Second))
 	t.Cleanup(cancel)
 	done := make(chan error, 2)
 	go func() { done <- a.Bridge(ctx, client) }()
@@ -113,49 +124,59 @@ func TestInteractive(t *testing.T) {
 
 }
 func TestSimultaneousTransfer(t *testing.T) {
+	// Keep allocation and entropy collection outside all socket deadlines.
+	input := [2][]byte{make([]byte, 4<<20), make([]byte, 3<<20)}
+	var output [2][]byte
+	for i, buf := range input {
+		rand.Read(buf)
+		// One extra byte distinguishes an exact half-close from a duplicate.
+		output[i] = make([]byte, len(buf)+1)
+	}
 	a, b := links(t)
-	left, right, done := bridgePair(t, a, b)
+	// This guard bounds the entire 7 MiB test under the race detector.
+	// Each path still has 500 ms to make progress. TestBridgePacedDuplex
+	// also checks the exact time to fail when both paths stop.
+	left, right, done := bridgePairWithin(t, a, b, 30*time.Second)
 	transfer(t, left, right, "start")
 	transfer(t, right, left, "ok")
 	a.Primary.NetConn().(*wire).cut.Store(true)
 	b.Primary.NetConn().(*wire).cut.Store(true)
-	input := [2][]byte{make([]byte, 4<<20), make([]byte, 3<<20)}
-	for _, buf := range input {
-		rand.Read(buf)
-	}
-	conns := []*net.TCPConn{left, right}
-	sent := make(chan error, 2)
+
 	type result struct {
-		index int
-		data  []byte
-		err   error
+		index, n int
+		err      error
 	}
-	received := make(chan result, 2)
-	for i, c := range conns {
+	sent, received := make(chan result, 2), make(chan result, 2)
+	start := time.Now()
+	for i, c := range []*net.TCPConn{left, right} {
 		go func() {
-			_, err := c.Write(input[i])
+			n, err := c.Write(input[i])
 			if err == nil {
 				err = c.CloseWrite()
 			}
-			sent <- err
+			sent <- result{i, n, err}
 		}()
 		go func() {
-			buf, err := io.ReadAll(c)
-			received <- result{1 - i, buf, err}
+			j := 1 - i
+			n, err := io.ReadFull(c, output[j])
+			received <- result{j, n, err}
 		}()
 	}
+	// Report both bridge results even when a socket closes first. An
+	// endpoint error alone can hide a failure inside the transport.
 	for range 2 {
-		if err := <-sent; err != nil {
-			t.Fatal(err)
+		w := <-sent
+		if w.err != nil || w.n != len(input[w.index]) {
+			t.Errorf("sent %d/%d bytes on %d after %v: %v", w.n, len(input[w.index]), w.index, time.Since(start), w.err)
 		}
 		r := <-received
-		if r.err != nil || !bytes.Equal(input[r.index], r.data) {
-			t.Fatalf("direction %d: %d bytes, error %v", r.index, len(r.data), r.err)
+		if r.err != io.ErrUnexpectedEOF || !bytes.Equal(input[r.index], output[r.index][:r.n]) {
+			t.Errorf("received %d/%d bytes on %d after %v: %v", r.n, len(input[r.index]), r.index, time.Since(start), r.err)
 		}
 	}
 	for range 2 {
 		if err := <-done; err != nil {
-			t.Fatal(err)
+			t.Errorf("bridge after %v: %v", time.Since(start), err)
 		}
 	}
 }
