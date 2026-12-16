@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Mergemat/continuity/internal/capacity"
 	"github.com/Mergemat/continuity/internal/identity"
 	"github.com/Mergemat/continuity/internal/link"
 )
@@ -59,7 +60,7 @@ func connect(ctx context.Context, config ClientConfig, l *net.TCPListener) error
 	if config.Limit == 0 {
 		config.Limit = 12
 	}
-	if config.Limit < 1 || config.Limit > 64 {
+	if config.Limit < 1 || config.Limit > capacity.Max {
 		return errors.New("invalid connection limit")
 	}
 	cfg, _, err := identity.Load(config.Identity, []string{config.ServerCertificate}, false)

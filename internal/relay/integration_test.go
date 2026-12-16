@@ -37,9 +37,22 @@ func listener(t *testing.T) *net.TCPListener {
 // conflicts on the matching UDP port, before starting any clients.
 func pairedListener(t *testing.T) (*net.TCPListener, net.PacketConn) {
 	t.Helper()
+	return pairedListenerAt(t, "127.0.0.1:0")
+}
+
+func pairedListenerAt(t *testing.T, address string) (*net.TCPListener, net.PacketConn) {
+	t.Helper()
+	addr, err := net.ResolveTCPAddr("tcp", address)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for range 16 {
-		tcp := listener(t)
-		udp, err := net.ListenPacket("udp4", tcp.Addr().String())
+		tcp, err := net.ListenTCP("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { tcp.Close() })
+		udp, err := net.ListenPacket("udp", tcp.Addr().String())
 		if err == nil {
 			return tcp, udp
 		}
@@ -144,7 +157,7 @@ func TestWebPolicy(t *testing.T) {
 	if !validName("example.org") || !public(netip.MustParseAddr("1.1.1.1")) {
 		t.Fatal("unexpected denial")
 	}
-	for _, d := range []Device{{}, {Upstream: "localhost:10"}, {Web: true, Upstream: "127.0.0.1:8"}, {Web: true, Limit: 65}} {
+	for _, d := range []Device{{}, {Upstream: "localhost:10"}, {Web: true, Upstream: "127.0.0.1:8"}, {Web: true, Limit: 1025}, {Web: true, AutoLimit: true, Limit: 2}} {
 		if _, err := d.policy(); err == nil {
 			t.Error("invalid device policy accepted")
 		}

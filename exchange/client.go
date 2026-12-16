@@ -32,6 +32,7 @@ type Client struct {
 	samples          [4]bulkSample // download worker hands this to connect through done
 	slowSwitches     atomic.Uint64
 	negotiated       [4]atomic.Bool
+	canAbort         [4]atomic.Bool
 	streaming        atomic.Bool
 	received         atomic.Uint64
 	confirmed        atomic.Uint64 // cumulative download credit verified by the gateway
@@ -175,6 +176,7 @@ func (c *Client) request(parent context.Context, i int, method, key string, b []
 		if c.target != "" && res.Header.Get("Exchange-Connected") != "1" {
 			return nil, status, errRejected
 		}
+		c.canAbort[i].Store(res.Header.Get("Exchange-Abort") == "1")
 		c.negotiated[i].Store(res.Header.Get(flowHeader) == flowVersion)
 		if c.negotiated[i].Load() && res.Header.Get(startHeader) == startVersion {
 			c.rememberStart(i)
@@ -503,6 +505,19 @@ func (c *Client) Connect(parent context.Context, ep Endpoint, target string, rea
 	return c.connect(parent, ep, target, ready, nil)
 }
 
+// A local reset can leave an incomplete exchange on the gateway for its
+// entire idle timeout. Send one bounded release on the authenticated path.
+// Never reopen the session, hide the original error or outlive its owner.
+func (c *Client) abort(parent context.Context) {
+	i := c.Active()
+	if parent.Err() != nil || !c.canAbort[i].Load() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, 500*time.Millisecond)
+	defer cancel()
+	_, _, _ = c.request(ctx, i, http.MethodPost, "/abort", nil, false)
+}
+
 func (c *Client) connect(parent context.Context, ep Endpoint, target string, ready func(error) error, prefix []byte) error {
 	if !c.once.CompareAndSwap(false, true) {
 		return errors.New("client already used")
@@ -513,10 +528,15 @@ func (c *Client) connect(parent context.Context, ep Endpoint, target string, rea
 	defer func() { cancel(nil); stop(); closeEP() }()
 	c.target = target
 	err := c.open(ctx, prefix)
+	opened := err == nil
 	if ready != nil {
 		err = errors.Join(err, ready(err))
 	}
 	if err != nil {
+		if opened {
+			cancel(err)
+			c.abort(parent)
+		}
 		return err
 	}
 	done := make(chan error, 2)
@@ -547,6 +567,7 @@ func (c *Client) connect(parent context.Context, ep Endpoint, target string, rea
 		}
 	}
 	if failure != nil {
+		c.abort(parent)
 		return failure
 	}
 	_, _, err = c.do(ctx, "DELETE", "", nil)

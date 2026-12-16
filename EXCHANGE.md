@@ -63,6 +63,19 @@ carry application bytes directly. There is no embedded v1 connection.
    uncertain. Restarting a process discards the replay window. This is
    not a transaction protocol for external side effects.
 
+## Interrupted exchanges
+
+An authenticated opening response can advertise `Exchange-Abort: 1`.
+After a failed exchange, the client can send one empty `POST /{id}/abort`
+on a path that advertised support. It waits at most 500 ms and keeps the
+original error. Canceling the parent stops the request.
+
+The gateway looks up the session under the verified device certificate.
+It cancels a matching session and acknowledges a repeated abort while its
+closed ID remains in memory. An abort cannot open a connection, certify
+delivery, or undo data already sent. An unreachable gateway still uses its
+idle timeout. Older peers continue to use their existing cleanup behavior.
+
 ## Upload pacing
 
 The pool starts with 64 KiB of unacknowledged bodies, shared across

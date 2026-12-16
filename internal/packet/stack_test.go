@@ -37,12 +37,12 @@ func (m *mockDevice) Read(b []byte) (int, error) {
 func (m *mockDevice) Write([]byte) (int, error) { return 0, errors.New("unexpected write") }
 
 func TestDeviceOwnership(t *testing.T) {
-	for _, limit := range []int{0, 65, 1, 64} {
+	for _, limit := range []int{0, 1025, 1, 64, 65, 1024} {
 		ctx, cancel := context.WithCancel(t.Context())
 		dev := &mockDevice{started: make(chan struct{}), closed: make(chan struct{})}
 		done := make(chan error, 1)
 		go func() { done <- Serve(ctx, dev, deny{}, limit) }()
-		valid := limit >= 1 && limit <= 64
+		valid := limit >= 1 && limit <= 1024
 		select {
 		case <-dev.started:
 			if !valid {

@@ -15,7 +15,7 @@ import (
 // accumulate unbounded workers, even across a single peer socket.
 func TestUDPReplyDisplacementBound(t *testing.T) {
 	target := localUDP(t)
-	g := NewGateway(t.Context(), nil)
+	g := NewGateway(t.Context(), map[identity.Pin]Policy{{1}: {Limit: 1}})
 	defer g.Close()
 	hold, release := context.WithTimeout(t.Context(), 5*time.Second)
 	defer release()
@@ -89,7 +89,7 @@ func TestUDPReplyDisplacementBound(t *testing.T) {
 // Even with no destination socket, an attachment can own two retry
 // workers. Model their delayed shutdown by holding detach until release.
 func TestUDPReplyRetryHandlerLimit(t *testing.T) {
-	g := NewGateway(t.Context(), nil)
+	g := NewGateway(t.Context(), map[identity.Pin]Policy{{1}: {Limit: 1}})
 	defer g.Close()
 	var held []*udpAttachment
 	var u *udpSession

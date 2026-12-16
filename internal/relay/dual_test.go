@@ -87,32 +87,22 @@ func TestDualAddress(t *testing.T) {
 			close(ready)
 			first := make(chan net.Conn, 1)
 			for i, addr := range []string{"127.0.0.1:0", "[::1]:0"} {
-				l, err := net.Listen("tcp", addr)
-				if err != nil {
-					t.Fatal(err)
-				}
+				tcp, pc := pairedListenerAt(t, addr)
+				var l net.Listener = tcp
 				addresses[i] = l.Addr().String()
-				udp := addresses[i]
 				if !all {
 					// Both advertised UDP ports remain silent, even with no
 					// connection refused notifications from the operating system.
-					silent, err := net.ListenPacket("udp", udp)
+					defer pc.Close()
+					pc, err = net.ListenPacket("udp", addr)
 					if err != nil {
-						l.Close()
 						t.Fatal(err)
 					}
-					defer silent.Close()
-					udp = addr
 					if (i == 0) == (scenario == "ipv4") {
 						l = &gatedListener{l, ready, first, ctx}
 					} else {
 						l = &gatedListener{l, gate, nil, ctx}
 					}
-				}
-				pc, err := net.ListenPacket("udp", udp)
-				if err != nil {
-					l.Close()
-					t.Fatal(err)
 				}
 				b = append(b, link.Binding{TCP: l, UDP: pc})
 			}

@@ -53,11 +53,13 @@ Setup does not connect the system tunnel.
 
 `--all-ports` grants this device access to public TCP and UDP destinations except port 53.
 The gateway listens on one port. It does not forward ICMP or private destinations. Local direct routes work on the Mac.
+New pairings [adjust connection capacity](GATEWAY.md#connection-capacity) automatically
+with Continuity 0.2.1 or later. Existing device quotas stay in place.
 Use the [manual guide](MANUAL.md) for multiple devices, custom port lists or dual-stack failover.
 
 ## Routing and DNS
 
-**Celare 0.4.0 and Continuity 0.2.0 use your existing rules by default.**
+**Celare 0.4.0 and Continuity 0.2.0 or later use your existing rules by default.**
 Celare applies its ordered rules, including IP and domain lists, before sending
 proxy traffic to Continuity. Direct traffic uses your network. Blocked traffic
 stops on the Mac. A failed proxy connection has no automatic direct retry.

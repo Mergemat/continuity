@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Mergemat/continuity/internal/capacity"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
@@ -190,7 +191,7 @@ func Serve(parent context.Context, dev Device, h Handler, limit int) error {
 func ServeReady(parent context.Context, dev Device, h Handler, limit int, ready func()) error {
 	closeDevice := sync.OnceFunc(func() { dev.Close() })
 	defer closeDevice()
-	if limit < 1 || limit > 64 || h == nil {
+	if limit < 1 || limit > capacity.Max || h == nil {
 		return errors.New("invalid packet handler or limit")
 	}
 	ctx, cancel := context.WithCancel(parent)

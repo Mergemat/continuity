@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Mergemat/continuity/internal/capacity"
 	"golang.org/x/sys/unix"
 )
 
@@ -110,11 +111,48 @@ func acknowledge(c *net.UnixConn, status byte) bool {
 	return err == nil && n == 1 && c.SetWriteDeadline(time.Time{}) == nil
 }
 
+// Darwin can return ENOBUFS immediately when Celare's receive queue fills.
+// Give the router a short chance to drain a burst. Only a wholly unsent
+// datagram is safe to repeat, and a stuck reader must not hold up the flow.
+type udpReplies struct {
+	net.Conn
+	ctx context.Context
+}
+
+const replyBudget = 48 * time.Millisecond
+
+func (c udpReplies) Write(b []byte) (int, error) {
+	var retry *time.Ticker
+	var until time.Time
+	for {
+		if err := c.ctx.Err(); err != nil {
+			return 0, err
+		}
+		n, err := c.Conn.Write(b)
+		if n != 0 || !errors.Is(err, unix.ENOBUFS) {
+			return n, err
+		}
+		if retry == nil {
+			until = time.Now().Add(replyBudget)
+			retry = time.NewTicker(time.Millisecond)
+			defer retry.Stop()
+		}
+		select {
+		case <-c.ctx.Done():
+			return 0, c.ctx.Err()
+		case <-retry.C:
+			if !time.Now().Before(until) {
+				return 0, err
+			}
+		}
+	}
+}
+
 // ServeReady owns control and all descriptors received from it. Limit covers
 // TCP and UDP together, including sockets waiting for the admission byte.
 func ServeReady(parent context.Context, control *net.UnixConn, h Handler, limit int, ready func()) error {
 	defer control.Close()
-	if limit < 1 || limit > 64 || h == nil {
+	if limit < 1 || limit > capacity.Max || h == nil {
 		return errors.New("invalid flow handler or limit")
 	}
 	ctx, cancel := context.WithCancel(parent)
@@ -169,7 +207,7 @@ func ServeReady(parent context.Context, control *net.UnixConn, h Handler, limit 
 				return
 			}
 			if udp {
-				h.UDP(ctx, c, dst)
+				h.UDP(ctx, udpReplies{Conn: c, ctx: ctx}, dst)
 			} else {
 				h.TCP(ctx, c, dst)
 			}

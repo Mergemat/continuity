@@ -35,6 +35,17 @@ func TestGatewayAdmission(t *testing.T) {
 		g.ServeHTTP(w, r)
 		return w.Code
 	}
+	if open("A", "a", "first") != 200 {
+		t.Fatal("initial open")
+	}
+	g.resize(1)
+	if open("A", "a", "first") != 200 || open("B", "a", "first") != 429 {
+		t.Fatal("memory pressure must keep existing sessions and reject new ones")
+	}
+	g.resize(1024)
+	if g.IncomingStreams() != 2*len(ps)+128 {
+		t.Fatal("stream allowance must cover sessions, uploads and cleanup")
+	}
 	for _, tc := range []struct {
 		device, id, target string
 		want               int
@@ -115,6 +126,84 @@ func TestPacketCapability(t *testing.T) {
 		g.Close()
 		if w.Code != tc.want || (w.Header().Get("Continuity-Packet") == "1") != (tc.want == 204) || len(g.active) != 0 || len(g.udp) != 0 {
 			t.Errorf("bad admission %+v, got %d", tc, w.Code)
+		}
+	}
+}
+
+func TestGatewayAbortReclaimsOnlyOwnedSlot(t *testing.T) {
+	dest := listener(t)
+	var dials atomic.Int32
+	dial := func(ctx context.Context, _ string) (exchange.Endpoint, error) {
+		dials.Add(1)
+		return dialTCP(ctx, dest.Addr().String())
+	}
+	a, b := sha256.Sum256([]byte("A")), sha256.Sum256([]byte("B"))
+	g := NewGateway(t.Context(), map[identity.Pin]Policy{a: {Dial: dial, Limit: 1}, b: {Dial: dial, Limit: 1}})
+	defer g.Close()
+	request := func(who, method, id, suffix, body string) int {
+		req := httptest.NewRequest(method, "https://localhost/"+strings.Repeat(id, 32)+suffix, strings.NewReader(body))
+		cert := &x509.Certificate{Raw: []byte(who)}
+		req.ProtoMajor = 3
+		if body == "unknown" {
+			req.ContentLength = -1
+		}
+		req.TLS = &tls.ConnectionState{Version: tls.VersionTLS13, VerifiedChains: [][]*x509.Certificate{{cert}}, PeerCertificates: []*x509.Certificate{cert}}
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, req)
+		if method == "HEAD" && w.Code == 200 && w.Header().Get("Exchange-Abort") != "1" {
+			t.Fatal("missing capability")
+		}
+		return w.Code
+	}
+	for _, tc := range []struct {
+		who, method, id, suffix, body string
+		status                        int
+	}{
+		{"A", "HEAD", "a", "", "", 200},
+		{"A", "DELETE", "a", "", "", 409},
+		{"B", "POST", "a", "/abort", "", 404},
+		{"C", "POST", "a", "/abort", "", 403},
+		{"A", "POST", "a", "/abort", "unexpected", 400},
+		{"A", "POST", "a", "/abort", "unknown", 400},
+		{"A", "POST", "a", "/abort?x=1", "", 400},
+		{"A", "HEAD", "b", "", "", 429},
+		{"A", "POST", "a", "/abort", "", 204},
+	} {
+		if got := request(tc.who, tc.method, tc.id, tc.suffix, tc.body); got != tc.status {
+			t.Fatalf("%+v: %d", tc, got)
+		}
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		g.mu.Lock()
+		empty := len(g.active) == 0 && g.counts[a] == 0
+		g.mu.Unlock()
+		if empty {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("aborted flow still owns the slot")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if request("A", "POST", "a", "/abort", "") != 204 || request("A", "HEAD", "a", "", "") != 410 ||
+		request("A", "HEAD", "b", "", "") != 200 || dials.Load() != 2 {
+		t.Fatal("aborted session reopened or quota not reusable")
+	}
+}
+
+func TestDeviceCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		device Device
+		want   int
+	}{
+		{Device{Web: true}, 12},
+		{Device{Web: true, Limit: 67}, 67},
+		{Device{Web: true, AutoLimit: true}, 1024},
+	} {
+		policy, err := tc.device.policy()
+		if err != nil || policy.Limit != tc.want {
+			t.Fatalf("policy limit %d, want %d, err %v", policy.Limit, tc.want, err)
 		}
 	}
 }

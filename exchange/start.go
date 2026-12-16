@@ -98,6 +98,7 @@ func (c *Client) start(ctx context.Context, i int, data []byte) error {
 		res.Body.Close()
 		return errRejected
 	}
+	c.canAbort[i].Store(res.Header.Get("Exchange-Abort") == "1")
 	c.first = &firstStream{i, res, cancel}
 	c.ready[i].Store(true)
 	c.negotiated[i].Store(true)

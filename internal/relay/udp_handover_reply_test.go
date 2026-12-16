@@ -42,7 +42,7 @@ func TestUDPReplyHandover(t *testing.T) {
 
 func testUDPReplyHandover(t *testing.T, detach bool, stats *GatewayUDPStats) {
 	target := localUDP(t)
-	g := NewGateway(t.Context(), nil)
+	g := NewGateway(t.Context(), map[identity.Pin]Policy{{1}: {Limit: 1}})
 	defer g.Close()
 	// A watchdog also releases the old sender if replacement itself blocks.
 	hold, release := context.WithTimeout(t.Context(), 4*time.Second)

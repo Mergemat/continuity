@@ -187,7 +187,7 @@ def manifest(settings):
 
 def provision(settings, pem, ip, port, arch):
     bind = f'[{ip}]:{port}' if ip.version == 6 else f'{ip}:{port}'
-    grant = dict(certificate='device.pem', web=True, udp=True, limit=12)
+    grant = dict(certificate='device.pem', web=True, udp=True, auto_limit=True)
     if settings['all_ports']:
         grant.update(tcp_ports='1-52,54-65535', udp_ports='1-52,54-65535')
     config = json.dumps(dict(listen=bind, identity='gateway', devices=[grant])).encode()

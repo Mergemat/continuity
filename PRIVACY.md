@@ -32,6 +32,10 @@ The protocol uses real HTTPS, and its handshake and traffic patterns can differ 
 browser's. [TLS 1.3 has limits against traffic analysis](https://www.rfc-editor.org/rfc/rfc8446.html#appendix-E.3).
 The experimental padding in the legacy checker does not apply to a paired VPN.
 
+The gateway suppresses per-connection HTTP library logs, which can contain
+peer addresses and handshake details. Service failures still reach the operator.
+The VPS host, operating system and network can record their own traffic metadata.
+
 ## DNS and disconnects
 
 With shared rules, Celare handles system DNS and routes queries according to

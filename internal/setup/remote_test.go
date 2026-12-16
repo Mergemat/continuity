@@ -235,6 +235,9 @@ func TestRemoteSetup(t *testing.T) {
 				run(device, "")
 				run(device, "")
 				run(fresh("127.0.0.1"), "another device")
+				if !strings.Contains(read(home+"/state/server.json"), `"auto_limit": true`) {
+					t.Fatal("expected a paired gateway to use automatic capacity")
+				}
 				if strings.Contains(read(home+"/state/server.json"), "_ports") {
 					t.Fatal("unexpected additional grant")
 				}

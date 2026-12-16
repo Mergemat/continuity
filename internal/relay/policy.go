@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Mergemat/continuity/exchange"
+	"github.com/Mergemat/continuity/internal/capacity"
 	"github.com/Mergemat/continuity/internal/ports"
 )
 
@@ -22,14 +23,22 @@ type Device struct {
 	UDP         bool   `json:"udp,omitempty"`
 	Web         bool   `json:"web,omitempty"`
 	Limit       int    `json:"limit,omitempty"`
+	AutoLimit   bool   `json:"auto_limit,omitempty"`
 }
 
 func (d Device) policy() (Policy, error) {
+	if d.AutoLimit {
+		if d.Limit != 0 {
+			return Policy{}, errors.New("choose either auto_limit or a device limit")
+		}
+		// The shared gateway budget is re-evaluated while the service runs.
+		d.Limit = capacity.Max
+	}
 	if d.Limit == 0 {
 		d.Limit = 12
 	}
-	if d.Limit < 1 || d.Limit > 64 || d.Web == (d.Upstream != "") {
-		return Policy{}, errors.New("choose one of upstream or web, with limit 1..64")
+	if d.Limit < 1 || d.Limit > capacity.Max || d.Web == (d.Upstream != "") {
+		return Policy{}, errors.New("choose one of upstream or web, with limit 1..1024")
 	}
 	if !d.Web && (d.TCPPorts != "" || d.UDPPorts != "") || !d.UDP && d.UDPPorts != "" {
 		return Policy{}, errors.New("additional ports require web access and the corresponding transport")

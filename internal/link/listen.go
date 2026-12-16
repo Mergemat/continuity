@@ -4,11 +4,15 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
+	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"sync"
 	"time"
 
+	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 )
 
@@ -60,8 +64,13 @@ func (b Bindings) Serve(ctx context.Context, cfg *tls.Config, handler http.Handl
 	var servers []service
 	done := make(chan error, 2*len(b)+1)
 	for _, s := range b {
-		h2 := &http.Server{TLSConfig: cfg.Clone(), Handler: handler, Protocols: http2Only(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 45 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 8192}
-		h3 := &http3.Server{EnableDatagrams: datagrams, TLSConfig: cfg.Clone(), Handler: handler, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 8192}
+		// Default per-connection logs can include a peer address or untrusted
+		// handshake data. Serve errors still reach the caller through done.
+		h2 := &http.Server{ErrorLog: log.New(io.Discard, "", 0), TLSConfig: cfg.Clone(), Handler: handler, Protocols: http2Only(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 45 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 8192}
+		h3 := &http3.Server{ReadHeaderTimeout: 5 * time.Second, Logger: slog.New(slog.DiscardHandler), EnableDatagrams: datagrams, TLSConfig: cfg.Clone(), Handler: handler, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 8192}
+		if sized, ok := handler.(interface{ IncomingStreams() int }); ok {
+			h3.QUICConfig = &quic.Config{MaxIncomingStreams: int64(sized.IncomingStreams())}
+		}
 		servers = append(servers, h2, h3)
 		go func() { done <- h2.ServeTLS(s.TCP, "", "") }()
 		go func() { done <- h3.Serve(s.UDP) }()

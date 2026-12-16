@@ -12,7 +12,7 @@ uses TLS and HTTP/2 or HTTP/3. There is no local proxy listener.
 With shared rules, Celare 0.4.0 owns the TUN and applies the same rule table
 it uses for its other profiles. Only proxy flows reach `continuity-core --managed-flows`.
 The core runs as the device owner, checks the authenticated gateway grant and
-keeps the normal flow limit. It has no direct fallback.
+sizes its connection budget at startup. It has no direct fallback.
 
 The parent sends the same JSON line and lifetime commands as `--managed`.
 Descriptor 3 is a private connected Unix datagram socket pair. Each request
@@ -64,8 +64,10 @@ is configured. A single address cannot survive loss of that address.
 The core [selects a reachable address](GATEWAY.md#udp-startup) before
 opening a session and remembers successful attachments within this pool.
 Packets sent during an interruption can be lost.
-The shared admission limit is 1–64 flows, default 12. Budget gateway slots
-for DNS too. Unsupported destinations have no direct forwarding path.
+The two managed modes size the flow budget from the Mac at startup.
+Standalone configurations still default to 12. An explicit `limit` of 1 to
+1,024 overrides this choice. The gateway [checks its own budget](GATEWAY.md#connection-capacity)
+for TCP, UDP and proxied DNS. Unsupported destinations have no direct forwarding path.
 The host can still send traffic outside the device if routing is incomplete.
 
 `queue_start` opts into the combined initial upload on a verified warm

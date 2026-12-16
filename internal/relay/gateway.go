@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Mergemat/continuity/exchange"
+	"github.com/Mergemat/continuity/internal/capacity"
 	"github.com/Mergemat/continuity/internal/identity"
 	"github.com/Mergemat/continuity/internal/ports"
 )
@@ -49,6 +50,8 @@ type Gateway struct {
 	policies map[identity.Pin]Policy
 	closed   map[key]time.Time
 	workers  sync.WaitGroup
+	ceiling  int // combined device limits, also used to size the HTTP/3 stream window
+	budget   int // protected by mu, admission only, never evicts an active session
 }
 
 var ErrDenied = errors.New("destination denied")
@@ -56,6 +59,10 @@ var ErrDenied = errors.New("destination denied")
 func NewGateway(parent context.Context, policies map[identity.Pin]Policy) *Gateway {
 	ctx, cancel := context.WithCancel(parent)
 	g := &Gateway{ctx: ctx, cancel: cancel, policies: policies, udp: make(map[key]*udpSession), active: make(map[key]*entry), counts: make(map[identity.Pin]int), closed: make(map[key]time.Time)}
+	for _, policy := range policies {
+		g.ceiling = min(capacity.Max, g.ceiling+min(max(policy.Limit, 0), capacity.Max))
+	}
+	g.resize(capacity.Current())
 	g.workers.Go(func() {
 		tick := time.NewTicker(10 * time.Second)
 		defer tick.Stop()
@@ -64,11 +71,30 @@ func NewGateway(parent context.Context, policies map[identity.Pin]Policy) *Gatew
 			case <-ctx.Done():
 				return
 			case now := <-tick.C:
+				g.resize(capacity.Current())
 				g.expire(now)
 			}
 		}
 	})
 	return g
+}
+
+// A long-lived download must not consume the last stream needed by
+// its own upload, acknowledgements or shutdown. Existing QUIC connections
+// keep this ceiling even when the available memory changes.
+func (g *Gateway) IncomingStreams() int {
+	return 2*g.ceiling + 128
+}
+
+func (g *Gateway) resize(available int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.budget = min(g.ceiling, max(1, available))
+}
+
+// Called with mu held after checking for an existing session.
+func (g *Gateway) full(device identity.Pin, policy Policy) bool {
+	return g.counts[device] >= policy.Limit || len(g.active)+len(g.udp) >= g.budget
 }
 
 func (g *Gateway) Close() {
@@ -170,13 +196,20 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.serveUDP(w, r, device, policy)
 		return
 	}
-	id, _, part := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	id, suffix, part := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
 	if len(id) != 32 {
 		w.WriteHeader(400)
 		return
 	}
 	if _, err := hex.DecodeString(id); err != nil {
 		w.WriteHeader(400)
+		return
+	}
+	// Only the authenticated owner of an existing ID may abandon it. An
+	// abort can never create an entry or count as successful completion.
+	abort := part && suffix == "abort" && r.Method == http.MethodPost
+	if abort && (r.ContentLength != 0 || r.URL.RawQuery != "") {
+		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 	opening := !part && (r.Method == "HEAD" || exchange.IsStart(r))
@@ -194,13 +227,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		code = 503
 	case !g.closed[k].IsZero():
 		code = 410
-		if !part && r.Method == "DELETE" {
+		if abort || !part && r.Method == "DELETE" {
 			code = 204
 		}
 	case v == nil && !opening:
 		code = 404
 	case v == nil:
-		if g.counts[device] >= policy.Limit || len(g.active)+len(g.udp) >= 128 || len(g.closed) >= 16384 {
+		if g.full(device, policy) || len(g.closed) >= 16384 {
 			code = 429
 			break
 		}
@@ -209,6 +242,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.active[k] = v
 		g.counts[device]++
 		g.workers.Go(func() { g.start(k, v, policy, ctx) })
+	case abort:
+		g.mu.Unlock()
+		v.cancel()
+		w.WriteHeader(http.StatusNoContent)
+		return
 	case opening && target != v.target:
 		code = 409
 	case v.requests >= 40:
@@ -232,8 +270,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
-	if opening && target != "" {
-		w.Header().Set("Exchange-Connected", "1")
+	if opening {
+		w.Header().Set("Exchange-Abort", "1")
+		if target != "" {
+			w.Header().Set("Exchange-Connected", "1")
+		}
 	}
 	v.session.ServeHTTP(w, r)
 }

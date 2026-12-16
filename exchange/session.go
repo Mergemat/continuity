@@ -187,6 +187,18 @@ func (s *Session) produce() {
 	}
 }
 
+func readUpload(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, error) {
+	// HTTP/2 already has a request read timeout. Only bound the finite
+	// HTTP/3 upload, since a successful POST can stream its reply for hours.
+	if r.ProtoMajor == 3 {
+		rc := http.NewResponseController(w)
+		if rc.SetReadDeadline(time.Now().Add(45*time.Second)) == nil {
+			defer rc.SetReadDeadline(time.Time{})
+		}
+	}
+	return io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
+}
+
 func (s *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if r.TLS == nil || r.TLS.Version != tls.VersionTLS13 || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.PeerCertificates) == 0 || (r.ProtoMajor != 2 && r.ProtoMajor != 3) {
@@ -232,7 +244,7 @@ func (s *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(400)
 				return
 			}
-			b, err := io.ReadAll(io.LimitReader(r.Body, MaxPrefix+1))
+			b, err := readUpload(w, r, MaxPrefix)
 			if err != nil || int64(len(b)) != r.ContentLength {
 				w.WriteHeader(400)
 				return
@@ -271,7 +283,7 @@ func (s *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case "PUT":
 		arrived := time.Now()
-		data, err := io.ReadAll(io.LimitReader(r.Body, chunk+1))
+		data, err := readUpload(w, r, chunk)
 		if err != nil || len(data) > chunk {
 			w.WriteHeader(400)
 			return

@@ -619,9 +619,27 @@ successful response must acknowledge the upstream connection before
 the client reports SOCKS success. The service keeps closed session IDs
 in memory for 90 seconds to reject late reopens.
 
-Per-device and local connection limits default to 12 and accept 1 to 64.
-The server allows up to 128 active streams in total. Unattended sessions
-expire after 90 seconds without requests, checked every ten seconds.
+### Connection capacity
+
+New pairings use `"auto_limit": true`. The gateway shares a single budget
+across devices, TCP, UDP and proxied DNS. It checks available memory and
+the open-file limit at startup and every ten seconds. When capacity drops,
+existing sessions continue. The gateway can accept new sessions again as
+resources recover. Direct and blocked traffic in Celare uses no gateway slots.
+
+The estimate allows 8 MiB and eight file descriptors per session, leaving
+64 descriptors for other work. These are planning allowances. Actual use varies
+with buffering and retries. Linux also checks visible cgroup v2 limits and
+the Go memory limit. The gateway accepts up to 1,024 active sessions in total.
+HTTP/3 reserves room for uploads and cleanup alongside long-running downloads.
+
+For a fixed device quota, replace `auto_limit` with `"limit": 64` or another
+value from 1 to 1,024. The shared budget still applies. Omitting both options
+keeps the manual default of 12. Older configurations keep their explicit limits.
+
+A compatible client [releases interrupted exchanges](EXCHANGE.md#interrupted-exchanges)
+when possible. Unattended TCP sessions expire after 90 seconds without requests,
+checked every ten seconds.
 Local connections have a four-minute inactivity deadline. The gateway
 uses a 12-second request deadline for discrete requests and a progress
 deadline for continuous downloads. If another path has authenticated,

@@ -133,7 +133,7 @@ func (g *Gateway) bindUDP(device identity.Pin, p Policy, h http.Header, a *udpAt
 		return u.replace(id, epoch, a)
 	}
 	if opening != "" {
-		// There are at most 128 live associations. Look up before quota
+		// The shared budget bounds this scan. Look up before quota
 		// checks so a lost response can be retried even at a limit of one.
 		for k, u := range g.udp {
 			if k.device == device && u.opening == opening {
@@ -154,7 +154,7 @@ func (g *Gateway) bindUDP(device identity.Pin, p Policy, h http.Header, a *udpAt
 		}
 	}
 	defer g.mu.Unlock()
-	if g.counts[device] >= p.Limit || len(g.active)+len(g.udp) >= 128 {
+	if g.full(device, p) {
 		return nil, "", http.StatusTooManyRequests
 	}
 	var raw [16]byte

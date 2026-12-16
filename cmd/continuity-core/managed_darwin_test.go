@@ -25,7 +25,7 @@ func TestManagedFlowsStartup(t *testing.T) {
 	}{
 		{"", unix.SOCK_DGRAM, "missing managed configuration"},
 		{"{\"unknown_field\":true}", unix.SOCK_DGRAM, "unknown field"},
-		{"{\"limit\":65}", unix.SOCK_DGRAM, "invalid flow limit"},
+		{"{\"limit\":1025}", unix.SOCK_DGRAM, "invalid flow limit"},
 		{"{}", unix.SOCK_STREAM, "expected a managed datagram control socket"},
 		{"{}", unix.SOCK_DGRAM, "requires a bound uplink"},
 	} {

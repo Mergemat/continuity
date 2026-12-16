@@ -16,7 +16,10 @@ func TestUDPJoinedHandshake(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			l, p, cfg, _ := startLab(t, "v4", 1)
 			client := l.client
-			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			// Observe the injected dial within two seconds. Once released, the
+			// real QUIC exchange must fit openSession's six-second budget. A
+			// shorter parent deadline can cancel the three-second redial.
+			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			members := []string{client.Remote}
 			if kind == "dual" {
@@ -40,6 +43,8 @@ func TestUDPJoinedHandshake(t *testing.T) {
 				defer close(done)
 				link, err = stats.open(ctx, cfg, client, p)
 			}()
+			observe := time.NewTimer(2 * time.Second)
+			defer observe.Stop()
 			for {
 				p.mu.Lock()
 				ready := true
@@ -67,7 +72,7 @@ func TestUDPJoinedHandshake(t *testing.T) {
 				select {
 				case <-done:
 					t.Fatal("did not join the queued dial", err)
-				case <-ctx.Done():
+				case <-observe.C:
 					t.Fatal("dial was not observed")
 				case <-time.After(time.Millisecond):
 				}
@@ -87,7 +92,7 @@ func TestUDPJoinedHandshake(t *testing.T) {
 				return
 			}
 			if err != nil {
-				t.Fatal("cold path did not get a fresh handshake", err)
+				t.Fatalf("cold path failed after %v, redial=%v, cause=%q, failure=%q: %v", time.Since(stats.started), stats.openRetry, stats.retryCause, stats.setupFailure, err)
 			}
 			if !stats.openRetry || stats.retryCause != "timeout" || stats.setupFailure != "" || stats.initialAlternate != (kind == "dual") {
 				t.Fatal("wrong recovery diagnostics")

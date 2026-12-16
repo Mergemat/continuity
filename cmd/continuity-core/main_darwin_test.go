@@ -167,6 +167,12 @@ func testPacketProcess(t *testing.T, extended, failover bool) {
 	defer wire.Close()
 	child := os.NewFile(uintptr(fds[1]), "child")
 	defer child.Close()
+	// Darwin's default 4 KiB Unix datagram queue holds just two MTU packets.
+	// Give the simulated app room to send one 128 KiB TCP window plus framing
+	// while the child is descheduled. Keep the core's output path unchanged.
+	if err := unix.SetsockoptInt(fds[1], unix.SOL_SOCKET, unix.SO_RCVBUF, 256<<10); err != nil {
+		t.Fatal("child receive buffer:", err)
+	}
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCoreChild$")
 	if path := os.Getenv("CONTINUITY_CORE_BINARY"); path != "" {
 		cmd = exec.CommandContext(ctx, path, file)

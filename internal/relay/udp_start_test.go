@@ -183,7 +183,7 @@ func TestUDPOpeningPolicy(t *testing.T) {
 			t.Fatal("accepted opening on legacy or resume")
 		}
 	}
-	g := NewGateway(t.Context(), nil)
+	g := NewGateway(t.Context(), map[identity.Pin]Policy{{1}: {Limit: 1}, {2}: {Limit: 1}})
 	defer g.Close()
 	bind := func(device byte, attempt string, want int) (*udpSession, string) {
 		t.Helper()

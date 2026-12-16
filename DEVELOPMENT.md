@@ -192,7 +192,7 @@ See [the wire format and failure model](PROTOCOL.md) for details.
 
 Use Go 1.27.5 and the macOS command-line tools. Download and verify
 modules with `go mod download` and `go mod verify`. Run `make test`,
-`make release VERSION=0.1.1` and `sh tools/release/verify.sh 0.1.1 dist`.
+`make release VERSION=0.2.1` and `sh tools/release/verify.sh 0.2.1 dist`.
 Each executable reports the release version and exact commit with
 `--version`. To refresh dependency notices after a dependency update,
 run `python3 tools/release/notices.py > THIRD_PARTY_NOTICES`.
@@ -216,7 +216,7 @@ before publishing them with SHA-256 checksums. To update the Homebrew formula,
 check out the tag and use the actual published archives.
 
 ```sh
-version=0.1.1
+version=0.2.1
 out=$(mktemp -d)
 gh release download "v$version" --repo Mergemat/continuity --dir "$out" &&
   sh tools/release/verify.sh "$version" "$out" &&

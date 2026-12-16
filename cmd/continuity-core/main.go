@@ -16,6 +16,7 @@ import (
 	"syscall"
 
 	"github.com/Mergemat/continuity/internal/buildinfo"
+	"github.com/Mergemat/continuity/internal/capacity"
 	"github.com/Mergemat/continuity/internal/flowbridge"
 	"github.com/Mergemat/continuity/internal/packet"
 	"github.com/Mergemat/continuity/internal/relay"
@@ -31,6 +32,21 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+// Celare-managed sessions size themselves from the Mac. A manually
+// configured limit still takes precedence over automatic sizing.
+func flowLimit(configured int, managed bool) (int, error) {
+	if configured == 0 {
+		if managed {
+			return capacity.Current(), nil
+		}
+		return 12, nil
+	}
+	if configured < 1 || configured > capacity.Max {
+		return 0, errors.New("invalid flow limit")
+	}
+	return configured, nil
 }
 
 func run(ctx context.Context, args []string) error {
@@ -64,11 +80,9 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if cfg.Limit == 0 {
-		cfg.Limit = 12
-	}
-	if cfg.Limit < 1 || cfg.Limit > 64 {
-		return errors.New("invalid flow limit")
+	cfg.Limit, err = flowLimit(cfg.Limit, control != nil)
+	if err != nil {
+		return err
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
