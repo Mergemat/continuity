@@ -4,8 +4,9 @@ umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 command -v python3 >/dev/null || { echo 'Continuity needs Python 3.8+ on the VPS.' >&2; exit 1; }
 exec python3 -I - "$version" "$sha_amd64" "$sha_arm64" "$bin_amd64" "$bin_arm64" \
-    "$port" "$address" "$device_cert" "$device" "${all_ports:-false}" "$client_time" "$gateway_pin" <<'PY'
+    "$port" "$address" "$device_cert" "$device" "${all_ports:-false}" "$client_time" "$gateway_pin" "${upgrade_gateway:-false}" <<'PY'
 import base64
+import fcntl
 import grp
 import hashlib
 import io
@@ -39,6 +40,17 @@ release_021 = {
     'arm64': ('2b5752362efdace94ccb42470fa97d89cd03eafff527dab7c37bf8a4d654d62f',
               'e1adb867c491273b26832c7de13e42191a268e3f56d4795de0d0fa13b510a670'),
 }
+release_022 = {
+    'amd64': ('834fe95ee3993ebba52faf72a9be469c24ac5a9408da5a0a6218316b4158dd24',
+              '49f45439de4ab7f6ac93d48bf8decda273a40a357ec82b31f6070481e9b93132'),
+    'arm64': ('20e901b635eb5a1274b742ee31cc5b7d89cf9f2f7d79f335ac3d03c7ec450269',
+              '5c5c0b3ad1fd9b315d1c1896c8b6225c65622af02dd8d8f17841a244de387b6d'),
+}
+# Entries here share the exact unit, configuration and manifest schema.
+# Never infer compatible versions from untrusted files on the server.
+target_release = '0.2.3'
+compatible = {'0.2.2': {'0.2.1': release_021},
+              target_release: {'0.2.1': release_021, '0.2.2': release_022}}
 service = f"""# Managed by Continuity setup
 [Unit]
 Description=Continuity gateway
@@ -91,7 +103,7 @@ def systemctl(*args):
 
 
 def status():
-    fields = 'LoadState,FragmentPath,DropInPaths,ActiveState,MainPID'
+    fields = 'LoadState,FragmentPath,DropInPaths,ActiveState,SubState,MainPID,NeedDaemonReload,DynamicUser,User'
     output = systemctl('show', '--property=' + fields, unit.name)
     return dict(line.split('=', 1) for line in output.splitlines())
 
@@ -145,9 +157,13 @@ def check_port(ip, port):
                 raise RuntimeError(f'Cannot bind {proto} port {port} on {ip}: {error}. Choose a free port.') from error
 
 
-def listening(pid, port):
+def listening(pid, port, ip=None):
     # A running process alone does not mean it has acquired both sockets.
     proc = proc_root / pid
+    if ip is not None:
+        # /proc/net uses native-endian 32-bit words for both IP families.
+        raw = ip.packed
+        addr = ''.join(f'{int.from_bytes(raw[i:i+4], sys.byteorder):08X}' for i in range(0, len(raw), 4))
     try:
         sockets = {os.readlink(fd) for fd in (proc / 'fd').iterdir()}
         for proto in ['tcp', 'udp']:
@@ -157,6 +173,8 @@ def listening(pid, port):
                     continue
                 for line in table.read_text().splitlines()[1:]:
                     row = line.split()
+                    if ip is not None and row[1] != f'{addr}:{port:04X}':
+                        continue
                     if (row[1].endswith(f':{port:04X}') and f'socket:[{row[9]}]' in sockets
                             and (proto == 'udp' or row[3] == '0A')):
                         found = True
@@ -199,7 +217,161 @@ def encoded_manifest(data):
     return json.dumps(data, sort_keys=True).encode()
 
 
-def provision(settings, pem, ip, port, arch, executable, pin):
+def verify_key():
+    try:
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(
+            state / 'gateway.pem', state / 'gateway.key', password=b'')
+    except ssl.SSLError as error:
+        raise RuntimeError('Unable to verify the paired gateway key and certificate.') from error
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def update(settings, arch, ip, port, sources, target, executable, saved, installed):
+    # A hard link to the original executable is the durable undo record.
+    # Its name commits to both complete manifests, including the device,
+    # address, grants, original key hashes and release-specific pins.
+    managed = state / 'managed.json'
+    stage = state / '.upgrade-stage'
+    records = {state / ('.upgrade-' + hashlib.sha256(old + target).hexdigest()): old for old in sources}
+    pending = [path for path in records if os.path.lexists(path)]
+    drift = 'Unrecognized or modified managed gateway. Refusing to upgrade.'
+    credentials = [state / name for name in ('gateway.pem', 'gateway.key', 'device.pem', 'server.json')]
+    require(len(pending) <= 1 and set(home.iterdir()) == {binary, state}
+            and set(state.iterdir()) == set(credentials + [managed] + pending +
+                ([stage] if pending and os.path.lexists(stage) else [])), drift)
+    require(home.stat().st_mode & 0o7777 == 0o755 and state.stat().st_mode & 0o7777 == 0o700
+            and enabled.lstat().st_uid == os.geteuid() and binary.stat().st_dev == state.stat().st_dev, drift)
+    for path in credentials + [managed, unit]:
+        require(path.stat().st_nlink == 1 and path.stat().st_mode & 0o7777 ==
+                (0o644 if path == unit else 0o600), drift)
+    require(binary.stat().st_mode & 0o7777 == 0o755, drift)
+
+    def process(recover=False):
+        current = status()
+        require(current.get('LoadState') == 'loaded' and current.get('FragmentPath') == str(unit)
+                and current.get('NeedDaemonReload') == 'no' and not current.get('DropInPaths')
+                and current.get('DynamicUser') == 'yes' and current.get('User') == unit.stem
+                and not os.path.lexists(str(unit) + '.d')
+                and regular(unit) == service.encode() and os.readlink(enabled) == str(unit), drift)
+        if current.get('ActiveState') != 'active':
+            if (recover and current.get('ActiveState') == 'activating' and current.get('SubState') == 'auto-restart'
+                    and current.get('MainPID') == '0'):
+                systemctl('stop', unit.name)
+                return None
+            require(current.get('ActiveState') in ('failed', 'inactive') and current.get('MainPID') == '0', drift)
+            return None
+        pid = current['MainPID']
+        require(re.fullmatch('[1-9][0-9]*', pid), drift)
+        proc = proc_root / pid
+        attrs = dict(line.split(':', 1) for line in (proc / 'status').read_text().splitlines() if ':' in line)
+        require(min(map(int, attrs['Uid'].split())) > 0 and int(attrs['CapEff'], 16) == 0
+                and int(attrs['NoNewPrivs']) == 1, drift)
+        for path in credentials:
+            require((proc / 'cwd' / path.name).read_bytes() == regular(path), drift)
+        return proc
+
+    def healthy():
+        proc = process()
+        return proc and binary.samefile(proc / 'exe') and listening(proc.name, port, ip)
+
+    def restart():
+        systemctl('restart', unit.name)
+        for _ in range(30):
+            if healthy():
+                return
+            time.sleep(0.2)
+        raise RuntimeError('The new process did not acquire both gateway listeners.')
+
+    def publish(dest, data, mode):
+        with stage.open('xb') as f:
+            f.write(data)
+            f.flush()
+            os.fchmod(f.fileno(), mode)
+            os.fsync(f.fileno())
+        os.replace(stage, dest)
+        sync_dir(dest.parent)
+
+    def finish():
+        backup.unlink()
+        sync_dir(state)
+
+    def restore():
+        # Never consume the only backup until the original is running.
+        require(regular(managed) == old and hashlib.sha256(regular(backup)).hexdigest() == sources[old], drift)
+        if os.path.lexists(stage):
+            require(not stage.is_symlink() and stage.is_file() and stage.stat().st_uid == os.geteuid()
+                    and (stage.stat().st_nlink == 1 and stage.stat().st_mode & 0o7777 in (0o600, 0o755)
+                         or stage.samefile(backup)), drift)
+        proc = process(recover=True)
+        if proc and not backup.samefile(proc / 'exe'):
+            require(binary.samefile(proc / 'exe') and hashlib.sha256(regular(binary)).hexdigest() == executable, drift)
+            systemctl('stop', unit.name)
+        if os.path.lexists(stage):
+            stage.unlink()
+        if not backup.samefile(binary):
+            os.link(backup, stage)
+            os.replace(stage, binary)
+            sync_dir(home)
+        if not healthy():
+            restart()
+        finish()
+
+    if pending:
+        backup = pending[0]
+        old = records[backup]
+        require(hashlib.sha256(regular(backup)).hexdigest() == sources[old]
+                and backup.stat().st_mode & 0o7777 == 0o755 and saved in (old, target)
+                and installed == (sources[old] if backup.samefile(binary) else executable)
+                and binary.stat().st_nlink == 1 + backup.samefile(binary)
+                and backup.stat().st_nlink == 1 + backup.samefile(binary)
+                    + (os.path.lexists(stage) and not stage.is_symlink() and stage.samefile(backup)), drift)
+        if saved == target:
+            require(installed == executable and not os.path.lexists(stage) and healthy(), drift)
+            finish()
+            return
+        restore()
+        raise RuntimeError('Recovered the original gateway. Repeat --upgrade-gateway to try the upgrade again.')
+
+    require(binary.stat().st_nlink == 1 and (installed == executable if saved == target
+            else sources.get(saved) == installed) and healthy(), drift)
+    if saved == target:
+        return
+    old = saved
+    backup = next(path for path in records if records[path] == old)
+    def snapshot():
+        return [(p.lstat().st_ino, p.lstat().st_ctime_ns) for p in
+                [home, state, binary, managed, unit, enabled] + credentials]
+    before = snapshot()
+    contents = download(settings['version'], arch, settings['archive'])
+    require(hashlib.sha256(contents).hexdigest() == executable, 'Linux binary checksum mismatch. No binary was run.')
+    require(snapshot() == before and regular(managed) == old and hashlib.sha256(regular(binary)).hexdigest() == sources[old]
+            and healthy(), drift)
+    os.link(binary, backup)
+    try:
+        sync_dir(state)
+        publish(binary, contents, 0o755)
+        require(hashlib.sha256(regular(binary)).hexdigest() == executable, drift)
+        restart()
+        # The manifest is the commit point. No config, unit or key changes.
+        publish(managed, target, 0o600)
+    except BaseException:
+        if regular(managed) == old:
+            try:
+                restore()
+            except BaseException as error:
+                raise RuntimeError('Rollback incomplete. Retry the exact same --upgrade-gateway command.') from error
+        raise
+    finish()
+
+
+def provision(settings, pem, ip, port, arch, executable, pin, upgrade):
     bind = f'[{ip}]:{port}' if ip.version == 6 else f'{ip}:{port}'
     grant = dict(certificate='device.pem', web=True, udp=True, auto_limit=True)
     if settings['all_ports']:
@@ -213,6 +385,11 @@ def provision(settings, pem, ip, port, arch, executable, pin):
     if os.path.lexists(home):
         for folder in (home, state):
             trusted_directory(folder)
+        # Serialize all retries and upgrades without creating a lock file.
+        lock = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        current = status()
+        require(not current.get('DropInPaths'), 'Existing systemd overrides conflict with Continuity setup.')
         require(current.get('FragmentPath') == str(unit) and regular(unit) == service.encode()
                 and enabled.is_symlink() and os.readlink(enabled) == str(unit),
                 'Existing gateway service differs. Refusing to replace it.')
@@ -224,23 +401,28 @@ def provision(settings, pem, ip, port, arch, executable, pin):
         if pin:
             bound = (settings['address'] + '\n').encode() + regular(state / 'gateway.pem')
             require(hashlib.sha256(bound).hexdigest() == pin, 'Gateway identity differs from the existing pairing.')
+        # Reconstruct each complete release manifest independently. The
+        # current executable must be checked separately during crash recovery.
+        sources = {}
+        for version, pins in compatible.get(settings['version'], {}).items():
+            archive, previous = pins[arch]
+            original = dict(expected, version=version, archive=archive, hashes=dict(expected['hashes'], continuity=previous))
+            sources[encoded_manifest(original)] = previous
+        if upgrade:
+            verify_key()
+            target = encoded_manifest(dict(expected, hashes=dict(expected['hashes'], continuity=executable)))
+            update(settings, arch, ip, port, sources, target, executable, saved, expected['hashes']['continuity'])
+            return
+        require(not any(p.name.startswith('.upgrade-') for p in state.iterdir()),
+                'Gateway upgrade interrupted. Retry with the same --upgrade-gateway command.')
         if saved == encoded_manifest(expected):
             require(expected['hashes']['continuity'] == executable, 'Installed Linux binary checksum mismatch.')
         else:
-            # The sole cross-version retry is read-only. Reconstruct the
-            # complete expected manifest without taking any fields from it.
-            require(pin and settings['version'] == '0.2.2', mismatch)
-            archive, previous = release_021[arch]
-            expected.update(version='0.2.1', archive=archive)
-            require(expected['hashes']['continuity'] == previous and saved == encoded_manifest(expected), mismatch)
+            require(pin and sources.get(saved) == expected['hashes']['continuity'], mismatch)
             require(current.get('ActiveState') == 'active',
-                    'The paired 0.2.1 gateway must already be running its original binary.')
+                    'The paired gateway must already be running its original binary.')
         if pin:
-            try:
-                ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(
-                    state / 'gateway.pem', state / 'gateway.key', password=b'')
-            except ssl.SSLError as error:
-                raise RuntimeError('Unable to verify the paired gateway key and certificate.') from error
+            verify_key()
         if current.get('ActiveState') != 'active':
             check_port(ip, port)
             start(port)
@@ -302,7 +484,7 @@ def provision(settings, pem, ip, port, arch, executable, pin):
         raise
 
 
-def main(version, amd64, arm64, bin_amd64, bin_arm64, port, address, encoded, device, all_ports, client_time, pin):
+def main(version, amd64, arm64, bin_amd64, bin_arm64, port, address, encoded, device, all_ports, client_time, pin, upgrade):
     # Both freshly minted certificates must be usable immediately. Allow
     # less than their one-minute backdate for clock drift and SSH login.
     require(re.fullmatch(r'[0-9]{1,12}', client_time) and abs(time.time() - int(client_time)) < 50,
@@ -317,6 +499,8 @@ def main(version, amd64, arm64, bin_amd64, bin_arm64, port, address, encoded, de
     require(all(re.fullmatch('[0-9a-fA-F]{64}', h) for h in (amd64, arm64)), 'Invalid archive checksum.')
     require(all(re.fullmatch('[0-9a-fA-F]{64}', h) for h in (bin_amd64, bin_arm64)), 'Invalid binary checksum.')
     require(not pin or re.fullmatch('[0-9a-f]{64}', pin), 'Invalid gateway pin.')
+    require(upgrade == 'false' or upgrade == 'true' and version == target_release and pin and address,
+            'Gateway upgrade requires a paired device, a pinned address and a supported release.')
     require(re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}', device), 'Invalid device identifier.')
     require(re.fullmatch('[1-9][0-9]{3,4}', port) and 1024 <= int(port) <= 65535, 'Choose a port from 1024 to 65535.')
     require(len(encoded) <= 16384, 'Device certificate is too large.')
@@ -332,7 +516,7 @@ def main(version, amd64, arm64, bin_amd64, bin_arm64, port, address, encoded, de
     require(manager and int(manager[0]) >= 247, 'The VPS needs systemd 247+ for protected credentials.')
     settings = dict(device=device, version=version, address=address, all_ports=all_ports == "true", archive=dict(amd64=amd64, arm64=arm64)[arch].lower())
     executable = dict(amd64=bin_amd64, arm64=bin_arm64)[arch].lower()
-    provision(settings, pem, ip, int(port), arch, executable, pin)
+    provision(settings, pem, ip, int(port), arch, executable, pin, upgrade == 'true')
     public = certificate(regular(state / 'gateway.pem'))
     print('CONTINUITY_READY', address, port, base64.b64encode(public).decode('ascii'))
 

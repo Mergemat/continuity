@@ -101,9 +101,37 @@ Retry with the same command, options and SSH destination. A matching install reu
 Setup refuses to change a saved routing mode, replace a different gateway or overwrite an existing profile.
 If the saved routing differs, check the profile before choosing its mode again.
 
-A 0.2.2 Mac can recheck a running, paired 0.2.1 gateway using the original SSH destination
-and options. It verifies the released binary, running service, grants and existing certificates.
-The VPS stays on 0.2.1. This check cannot upgrade the server or renew the pairing.
+Continuity 0.2.3 can recheck an existing 0.2.1 or 0.2.2 pairing. A normal retry
+verifies the running gateway, executable, permissions and certificates. It
+leaves that server version installed.
+
+## Upgrade a paired gateway
+
+The installer updates only a matching, managed gateway. **A restart ends open
+Continuity sessions.** Use an independent SSH connection and choose a quiet
+moment. Confirm you can reach the original SSH host before upgrading.
+
+On the paired Mac, update the Homebrew formula and repeat your original setup
+command with `--upgrade-gateway`. Keep the same SSH destination, profile name,
+ports, public address and access policy. Omit `--full-tunnel`. This operation
+leaves your Mac core, profile, routes and certificates alone.
+
+```sh
+brew upgrade mergemat/tap/continuity
+continuity setup root@YOUR_VPS --all-ports --upgrade-gateway
+celare nodes test "My VPS" --timeout 15s
+```
+
+Use `--all-ports` only if you originally chose **All public ports**. If the
+installer reports a mismatch, check the original command and SSH host key.
+Keep both sets of pairing files intact.
+
+The installer checks both the Linux archive and its executable before
+restarting the service. It restores the original executable if the new process
+fails to bind both sockets. After an interrupted update, repeat the exact
+upgrade command. If it reports that the original version was restored, run it
+once more to install the update. Repeating a completed upgrade verifies it
+without another restart. This cannot renew an expired certificate.
 
 ## Maintenance and removal
 

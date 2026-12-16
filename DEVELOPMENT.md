@@ -31,6 +31,19 @@ routing. A process restart ends its sessions. This release has no kill
 switch, traffic concealment guarantee or independent security review.
 Keep a separate recovery path during live testing.
 
+## Managed upgrade tests
+
+`go test -race ./internal/setup` covers the installer and interrupted upgrades
+with simulated services. On the two hosted Ubuntu runners,
+`tools/release/test-gateway.sh` runs systemd on an isolated loopback address.
+It tests a candidate without listeners, rollback, a working upgrade and a retry.
+It verifies both authenticated transports across the transitions. The source
+fixtures are local builds with version labels and test-only pins. For tests
+with actual earlier release bytes, set `CONTINUITY_TEST_RELEASES` to a directory
+containing `download-ct21` and `download-ct22` with the corresponding Linux
+release archives. Set `CONTINUITY_TEST_TARGETS` to the folder containing
+`continuity-linux-amd64` and `continuity-linux-arm64` for the new candidate.
+
 ## Try it locally
 
 Use the Go version in `go.mod`. From this repository run

@@ -37,6 +37,8 @@ requires one public IP resolver over HTTPS for global DNS.
                     Ignore all global rules, including blocks. DNS via 1.1.1.1.
   --ssh-port N      Override the SSH port configured on your Mac
   --address IP      Public gateway address if the server is behind NAT
+  --upgrade-gateway Upgrade only a paired gateway. Restarts its service.
+                    Use the original SSH destination, ports and profile name.
   --dry-run         Show the plan without connecting or making changes
   --yes             Skip confirmation. Full tunnel still needs --full-tunnel.
 `
@@ -45,6 +47,7 @@ type options struct {
 	target, address, name, device       string
 	port, sshPort                       int
 	yes, dry, allPorts, fullTunnel, app bool
+	upgrade                             bool
 	pinned                              *x509.Certificate // local only, never a command-line flag
 }
 
@@ -66,6 +69,7 @@ func parseOptions(args []string) (options, error) {
 	fs.BoolVar(&o.fullTunnel, "full-tunnel", false, "")
 	fs.BoolVar(&o.yes, "yes", false, "")
 	fs.BoolVar(&o.app, "app", false, "")
+	fs.BoolVar(&o.upgrade, "upgrade-gateway", false, "")
 	// Accept flags on either side of the single SSH destination.
 	for {
 		if err := fs.Parse(args); err != nil {
@@ -84,6 +88,9 @@ func parseOptions(args []string) (options, error) {
 	}
 	if o.app && (!o.yes || o.dry || o.target == "") {
 		return o, errors.New("the Celare app must provide a confirmed setup and an SSH destination")
+	}
+	if o.upgrade && (o.app || o.fullTunnel) {
+		return o, errors.New("--upgrade-gateway is a Terminal-only operation that preserves the saved routing mode")
 	}
 	badSSH := false
 	fs.Visit(func(f *flag.Flag) {
@@ -247,10 +254,15 @@ func setup(ctx context.Context, o options, stdin io.Reader, out io.Writer, progr
 	if o.address != "" && !strings.HasSuffix(o.target, "@"+o.address) {
 		fmt.Fprintf(out, "  Public IP %s\n", o.address)
 	}
-	fmt.Fprintln(out, "\nInstall the Mac core and a systemd service on the VPS, then test the profile.")
-	fmt.Fprintln(out, "Your active VPN, SSH settings and firewall rules stay unchanged.")
+	if o.upgrade {
+		fmt.Fprintln(out, "\nUpgrade only the matching managed gateway. Restarting it interrupts current sessions.")
+		fmt.Fprintln(out, "Use an independent SSH connection. Certificates, routing and the Mac core stay unchanged.")
+	} else {
+		fmt.Fprintln(out, "\nInstall the Mac core and a systemd service on the VPS, then test the profile.")
+		fmt.Fprintln(out, "Your active VPN, SSH settings and firewall rules stay unchanged.")
+	}
 	if o.dry {
-		if !o.fullTunnel {
+		if !o.fullTunnel && !o.upgrade {
 			fmt.Fprintln(out, "Celare 0.4.0+ shares existing routing rules by default. A separate full tunnel requires your consent.")
 		}
 		fmt.Fprintln(out, "\nDry run. No files changed and no connection made.")
@@ -272,6 +284,9 @@ func setup(ctx context.Context, o options, stdin io.Reader, out io.Writer, progr
 	dir := filepath.Join(home, ".config", "celare")
 	if override := os.Getenv("CELARE_CONFIG_DIR"); override != "" && filepath.Clean(override) != dir {
 		return errors.New("unset CELARE_CONFIG_DIR so setup uses the same profiles as the Celare service")
+	}
+	if o.upgrade {
+		return upgradeGateway(ctx, dir, o, in, out)
 	}
 	binary, err := exec.LookPath("celare")
 	if err != nil {

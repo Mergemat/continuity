@@ -359,7 +359,7 @@ func TestRemoteSetup(t *testing.T) {
 				if err := os.Chmod(path(managed), 0600); err != nil {
 					t.Fatal(err)
 				}
-				buildinfo.Version = "0.2.3"
+				buildinfo.Version = "0.2.4"
 				retry("differ")
 				buildinfo.Version = "0.2.2"
 				run(device, "another device")

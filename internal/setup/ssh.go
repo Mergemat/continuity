@@ -62,7 +62,10 @@ func script(o options, cert []byte) (string, error) {
 	// Managed gateways are issued for one IP. Bind both the address and
 	// public identity even when an SSH alias supplies no explicit address.
 	var pin string
-	if o.pinned != nil && buildinfo.Version == "0.2.2" {
+	if o.upgrade && (buildinfo.Version != upgradeRelease || o.pinned == nil || o.address == "") {
+		return "", errors.New("gateway upgrade requires a supported release and an existing pairing")
+	}
+	if o.pinned != nil {
 		if len(o.pinned.IPAddresses) != 1 || o.address != "" && o.pinned.VerifyHostname(o.address) != nil {
 			return "", errors.New("gateway address differs from the existing pairing")
 		}
@@ -71,10 +74,10 @@ func script(o options, cert []byte) (string, error) {
 	}
 	data := base64.StdEncoding.EncodeToString(cert)
 	return fmt.Sprintf("version='%s'\nsha_amd64='%s'\nsha_arm64='%s'\nbin_amd64='%s'\nbin_arm64='%s'\n"+
-		"port='%d'\naddress='%s'\ndevice_cert='%s'\ndevice='%s'\nall_ports='%t'\nclient_time='%d'\ngateway_pin='%s'\n",
+		"port='%d'\naddress='%s'\ndevice_cert='%s'\ndevice='%s'\nall_ports='%t'\nclient_time='%d'\ngateway_pin='%s'\nupgrade_gateway='%t'\n",
 		buildinfo.Version, buildinfo.LinuxAMD64SHA256, buildinfo.LinuxARM64SHA256,
 		buildinfo.LinuxAMD64BinarySHA256, buildinfo.LinuxARM64BinarySHA256,
-		o.port, o.address, data, o.device, o.allPorts, time.Now().Unix(), pin) + installer, nil
+		o.port, o.address, data, o.device, o.allPorts, time.Now().Unix(), pin, o.upgrade) + installer, nil
 }
 
 type endpoint struct {
@@ -125,6 +128,8 @@ func sshArgs(o options) []string {
 		// The app must never accept a new host key or read an SSH password.
 		// Use the interactive terminal flow for those operations.
 		args = append(args, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes")
+	} else if o.upgrade {
+		args = append(args, "-o", "StrictHostKeyChecking=yes")
 	}
 	if o.sshPort != 0 {
 		args = append(args, "-p", strconv.Itoa(o.sshPort))
