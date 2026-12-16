@@ -18,6 +18,7 @@ func TestPlan(t *testing.T) {
 		args []string
 		want []string
 	}{
+		{[]string{"root@192.0.2.10", "--dry-run", "--full-tunnel"}, []string{"Full tunnel", "blocks", "1.1.1.1", "Other profiles"}},
 		{[]string{"192.0.2.10", "--dry-run"}, []string{"root@192.0.2.10", "8443", "Web only", "My VPS"}},
 		{[]string{"--dry-run", "--all-ports", "--name", "Дом", "--port=9876", "--address", "2001:db8::3", "example"}, []string{"example", "Дом", "9876", "2001:db8::3", "All public"}},
 		{[]string{"root@[2001:db8::1]", "--dry-run", "--ssh-port", "2022"}, []string{"root@2001:db8::1", "2022"}},

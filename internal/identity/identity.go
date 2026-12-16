@@ -105,6 +105,23 @@ func Load(id string, files []string, server bool) (*tls.Config, []Pin, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	// Reissuing a certificate changes its pin, but anyone with the same
+	// private key can still authenticate as either identity.
+	keys := make(map[Pin]bool)
+	addIdentity := func(leaf *x509.Certificate) error {
+		if leaf.IsCA || leaf.KeyUsage != 0 && leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
+			return errors.New("expected a TLS signing leaf certificate")
+		}
+		key := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+		if keys[key] {
+			return errors.New("gateway and devices must have distinct keys")
+		}
+		keys[key] = true
+		return nil
+	}
+	if err := addIdentity(cert.Leaf); err != nil {
+		return nil, nil, err
+	}
 	roots := x509.NewCertPool()
 	trusted := make(map[Pin]bool)
 	var pins []Pin
@@ -121,13 +138,13 @@ func Load(id string, files []string, server bool) (*tls.Config, []Pin, error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		pin := sha256.Sum256(leaf.Raw)
-		if leaf.IsCA || trusted[pin] || bytes.Equal(leaf.Raw, cert.Certificate[0]) {
-			return nil, nil, errors.New("expected a distinct peer leaf certificate")
+		if err := addIdentity(leaf); err != nil {
+			return nil, nil, err
 		}
 		if !server && len(leaf.IPAddresses) == 0 {
 			return nil, nil, errors.New("server certificate requires IP SANs")
 		}
+		pin := sha256.Sum256(leaf.Raw)
 		roots.AddCert(leaf)
 		pins = append(pins, pin)
 		trusted[pin] = true

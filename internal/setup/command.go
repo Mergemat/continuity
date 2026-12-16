@@ -3,7 +3,6 @@ package setup
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -17,7 +16,6 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
-	"time"
 )
 
 const help = `Set up a Linux VPS and add it to Celare on this Mac.
@@ -32,16 +30,18 @@ The final probe leaves your active connection in place.
   --name NAME       Profile in Celare (default My VPS)
   --port N          Gateway TCP and UDP port (default 8443)
   --all-ports       Allow all public TCP/UDP destinations except DNS port 53
+  --full-tunnel     Use separate routing for this profile (Celare 0.3.1+).
+                    Ignore all global rules, including blocks. DNS via 1.1.1.1.
   --ssh-port N      Override the SSH port configured on your Mac
   --address IP      Public gateway address if the server is behind NAT
   --dry-run         Show the plan without connecting or making changes
-  --yes             Skip plan confirmation. Never remove rules automatically.
+  --yes             Skip confirmation. Full tunnel still needs --full-tunnel.
 `
 
 type options struct {
-	target, address, name, device string
-	port, sshPort                 int
-	yes, dry, allPorts            bool
+	target, address, name, device       string
+	port, sshPort                       int
+	yes, dry, allPorts, fullTunnel, app bool
 }
 
 var (
@@ -59,7 +59,9 @@ func parseOptions(args []string) (options, error) {
 	fs.StringVar(&o.address, "address", "", "")
 	fs.BoolVar(&o.dry, "dry-run", false, "")
 	fs.BoolVar(&o.allPorts, "all-ports", false, "")
+	fs.BoolVar(&o.fullTunnel, "full-tunnel", false, "")
 	fs.BoolVar(&o.yes, "yes", false, "")
+	fs.BoolVar(&o.app, "app", false, "")
 	// Accept flags on either side of the single SSH destination.
 	for {
 		if err := fs.Parse(args); err != nil {
@@ -75,6 +77,9 @@ func parseOptions(args []string) (options, error) {
 			return o, errors.New("provide one SSH destination, for example root@YOUR_VPS")
 		}
 		o.target, args = fs.Arg(0), fs.Args()[1:]
+	}
+	if o.app && (!o.yes || o.dry || o.target == "") {
+		return o, errors.New("the Celare app must provide a confirmed setup and an SSH destination")
 	}
 	badSSH := false
 	fs.Visit(func(f *flag.Flag) {
@@ -168,6 +173,31 @@ func confirm(in *bufio.Reader, out io.Writer, prompt string) error {
 	}
 }
 
+const fullTunnelNotice = "Full tunnel for this profile only. Global rules, including blocks and direct routes, will not apply. DNS uses 1.1.1.1 over HTTPS through the tunnel. Other profiles keep their settings."
+
+// An affirmative plan answer or --yes alone never authorizes skipping
+// global rules. Keep this decision ahead of sudo, key generation and SSH.
+func chooseRouting(ctx context.Context, c celareCLI, o *options, in *bufio.Reader, out io.Writer) error {
+	state, err := c.check(ctx, *o)
+	if errors.Is(err, errNeedsFullTunnel) && !o.yes {
+		fmt.Fprintln(out, "\nYour shared Celare settings include routing or DNS options that Continuity cannot use.")
+		fmt.Fprintln(out, fullTunnelNotice)
+		if err := confirm(in, out, fmt.Sprintf("Create %q with its own full tunnel?", o.name)); err != nil {
+			return err
+		}
+		o.fullTunnel = true
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if state.fullTunnel && !o.fullTunnel {
+		fmt.Fprintln(out, fullTunnelNotice)
+		o.fullTunnel = true
+	}
+	return nil
+}
+
 // Run performs explicit first-time setup. It never connects the system tunnel.
 func Run(ctx context.Context, args []string, stdin io.Reader, out io.Writer) error {
 	o, err := parseOptions(args)
@@ -178,6 +208,20 @@ func Run(ctx context.Context, args []string, stdin io.Reader, out io.Writer) err
 	if err != nil {
 		return err
 	}
+	if o.app {
+		// The application consumes only fixed, local events. Even hostile
+		// remote stderr cannot forge progress or a successful health check.
+		return appRun(out, func(progress func(int, string)) error {
+			return setup(ctx, o, strings.NewReader(""), io.Discard, progress)
+		})
+	}
+	return setup(ctx, o, stdin, out, func(i int, label string) {
+		fmt.Fprintf(out, "[%d/4] %s\n", i, label)
+	})
+}
+
+func setup(ctx context.Context, o options, stdin io.Reader, out io.Writer, progress func(int, string)) error {
+	var err error
 	in := bufio.NewReader(stdin)
 	if o.target == "" {
 		if o.yes || o.dry {
@@ -197,6 +241,9 @@ func Run(ctx context.Context, args []string, stdin io.Reader, out io.Writer) err
 	} else {
 		fmt.Fprintln(out, "  Access    Web only (TCP 80/443, UDP 443). Add --all-ports for other apps.")
 	}
+	if o.fullTunnel {
+		fmt.Fprintln(out, "\n"+fullTunnelNotice)
+	}
 	if o.sshPort != 0 {
 		fmt.Fprintf(out, "  SSH port  %d\n", o.sshPort)
 	}
@@ -206,6 +253,9 @@ func Run(ctx context.Context, args []string, stdin io.Reader, out io.Writer) err
 	fmt.Fprintln(out, "\nInstall the Mac core and a systemd service on the VPS, then test the profile.")
 	fmt.Fprintln(out, "Your active VPN, SSH settings and firewall rules stay unchanged.")
 	if o.dry {
+		if !o.fullTunnel {
+			fmt.Fprintln(out, "If your rules conflict, setup will ask about a separate full tunnel before making changes.")
+		}
 		fmt.Fprintln(out, "\nDry run. No files changed and no connection made.")
 		return nil
 	}
@@ -237,9 +287,8 @@ func Run(ctx context.Context, args []string, stdin io.Reader, out io.Writer) err
 	if err != nil {
 		return err
 	}
-	err = CheckCelare(ctx, binary, dir, o.name, o.device, o.allPorts)
-	starter := errors.Is(err, ErrStarterRule)
-	if err != nil && (!starter || o.yes) {
+	c := celareCLI{binary, dir}
+	if err = chooseRouting(ctx, c, &o, in, out); err != nil {
 		return err
 	}
 	if !o.yes {
@@ -247,44 +296,33 @@ func Run(ctx context.Context, args []string, stdin io.Reader, out io.Writer) err
 			return err
 		}
 	}
-	if starter {
-		fmt.Fprintln(out, "\nCelare's starter rule bypasses the VPN for local networks. Continuity needs a configuration without split rules. Removing it changes LAN routing for ALL profiles.")
-		if err = confirm(in, out, "Back up config.toml and remove only the default local rule?"); err != nil {
-			return err
-		}
-	}
-	fmt.Fprintln(out, "\n[1/4] Preparing the core and a device identity on this Mac")
-	if err = ensureCore(ctx, core); err != nil {
+	fmt.Fprintln(out)
+	progress(1, "Preparing the core and a device identity on this Mac")
+	if err = ensureCore(ctx, core, o.app); err != nil {
 		return err
 	}
 	deviceCert, err := PrepareDevice(dir, o.device)
 	if err != nil {
 		return fmt.Errorf("device identity: %w", err)
 	}
-	fmt.Fprintln(out, "[2/4] Installing or checking the gateway over SSH")
+	progress(2, "Installing or checking the gateway over SSH")
 	gateway, err := provision(ctx, o, deviceCert, out)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(out, "[3/4] Verifying the gateway certificate and saving the Celare profile")
+	progress(3, "Verifying the gateway certificate and saving the Celare profile")
 	if err = SaveGateway(dir, o.device, gateway.ip, gateway.pem); err != nil {
 		return fmt.Errorf("gateway identity: %w", err)
 	}
-	if starter {
-		if err = removeStarter(ctx, binary, dir, o, out); err != nil {
-			return err
-		}
-	}
-	if err = AddProfile(ctx, binary, dir, o.name, o.device, gateway.ip, o.port, o.allPorts); err != nil {
+	if err = c.addProfile(ctx, o, gateway.ip); err != nil {
 		return err
 	}
-	fmt.Fprintln(out, "[4/4] Testing the profile without switching your VPN")
+	progress(4, "Testing the profile without switching your VPN")
 	if err = ProbeProfile(ctx, binary, dir, o.name); err != nil {
-		return fmt.Errorf("%w\nThe profile is saved. Check TCP and UDP port %d on your VPS and provider firewall, then run celare nodes test %q", err, o.port, o.name)
+		return fmt.Errorf("%w: %w\nThe profile is saved. Check TCP and UDP port %d on your VPS and provider firewall, then run celare nodes test %q", errSetupProbe, err, o.port, o.name)
 	}
 	fmt.Fprintln(out, "\nThe HTTPS check passed. Certificates are valid for up to 90 days.")
 	var service struct{ Installed, Running, Reachable bool }
-	c := celareCLI{binary, dir}
 	if err := c.run(ctx, &service, errors.New("unable to read Celare service status"), "service", "status"); err != nil || !service.Installed || !service.Running || !service.Reachable {
 		fmt.Fprintln(out, "Before connecting, run celare service install. Replacing an existing service may interrupt an active VPN.")
 	}
@@ -292,38 +330,4 @@ func Run(ctx context.Context, args []string, stdin io.Reader, out io.Writer) err
 	fmt.Fprintf(out, "To try it with rollback, run celare connect %q --confirm 60s\n", o.name)
 	fmt.Fprintln(out, "Run celare confirm with the returned ID to keep the connection.")
 	return nil
-}
-
-func removeStarter(ctx context.Context, cli, dir string, o options, out io.Writer) error {
-	// Only the exact starter rule is eligible. Never edit custom split rules.
-	if !errors.Is(CheckCelare(ctx, cli, dir, o.name, o.device, o.allPorts), ErrStarterRule) {
-		return errors.New("Celare settings changed during setup. Review them and retry")
-	}
-	cfg, err := readSettingsFile(dir)
-	if err != nil {
-		return err
-	}
-	backup, err := os.CreateTemp(dir, "config.before-continuity-*.toml")
-	if err != nil {
-		return err
-	}
-	_, writeErr := backup.Write(cfg)
-	if err = errors.Join(writeErr, backup.Close()); err != nil {
-		return err
-	}
-	fmt.Fprintln(out, "Backup saved in the Celare config directory as", filepath.Base(backup.Name()))
-	if !errors.Is(CheckCelare(ctx, cli, dir, o.name, o.device, o.allPorts), ErrStarterRule) {
-		return errors.New("Celare settings changed. Check your rules before retrying")
-	}
-	if current, err := readSettingsFile(dir); err != nil || !bytes.Equal(current, cfg) {
-		return errors.New("Celare settings changed. Retry to back up the new configuration")
-	}
-	bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(bounded, cli, "rules", "remove", "local", "--json")
-	cmd.Env = append(os.Environ(), "CELARE_CONFIG_DIR="+dir)
-	if cmd.Run() != nil {
-		return errors.New("unable to remove the starter rule. Check celare rules list")
-	}
-	return CheckCelare(ctx, cli, dir, o.name, o.device, o.allPorts)
 }

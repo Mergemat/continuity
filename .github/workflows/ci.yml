@@ -38,6 +38,9 @@ jobs:
           cat "$RUNNER_TEMP/gofmt"
           test ! -s "$RUNNER_TEMP/gofmt"
           python3 tools/release/notices.py | diff -u THIRD_PARTY_NOTICES -
+      - name: Check Go dependencies for known vulnerabilities
+        if: matrix.runner != 'ubuntu-24.04-arm'
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - name: Smoke test native commands
         run: |
           make build
@@ -55,7 +58,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Mergemat/celare
-          ref: 61a4443af530b35dd39b67da9a40860bd82cc9e1
+          ref: 1f2cf6c0d335d609c64027ac56784ba1ec97218c
           persist-credentials: false
           path: .integration/celare
       - name: Test managed sessions, device grants and failover with Celare
@@ -65,7 +68,7 @@ jobs:
       - name: Pair an isolated Mac profile with the Celare CLI
         if: runner.os == 'macOS'
         run: |
-          (cd .integration/celare && go build -ldflags="-X github.com/Mergemat/celare/internal/cli.Version=0.3.0" -o "$RUNNER_TEMP/celare" ./cmd/celare)
+          (cd .integration/celare && go build -ldflags="-X github.com/Mergemat/celare/internal/cli.Version=0.3.1" -o "$RUNNER_TEMP/celare" ./cmd/celare)
           CONTINUITY_CELARE_BINARY="$RUNNER_TEMP/celare" go test -race -count=1 -run '^TestCelareCLIIntegration$' ./internal/setup
       - name: Exercise the archive build before tagging
         if: runner.os == 'macOS' && github.ref_type != 'tag'

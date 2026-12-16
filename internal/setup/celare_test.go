@@ -1,6 +1,8 @@
 package setup
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -52,8 +54,14 @@ case "$1" in
     esac;;
   nodes)
     case "$2" in
-      add) test "$#" -eq 5; test "$3" = "--name"; test -f "$cfg"
-        printf "\n[[node]]\nname = '%s'\nlink = '%s'\n" "$4" "$5" >> "$cfg";;
+      add) test "$3" = "--name"; test -f "$cfg"
+        case "$#" in
+          5) link="$5";;
+          6) test "$5" = "--full-tunnel"; link="$6";;
+          *) exit 1;;
+        esac
+        printf "\n[[node]]\nname = '%s'\nlink = '%s'\n" "$4" "$link" >> "$cfg"
+        if [ "$#" = 6 ]; then echo 'full_tunnel = true' >> "$cfg"; fi;;
       test) test "$#" -eq 6; test "$3 $4 $5" = "--timeout 15s --"; test "$6" = "$TEST_NAME"
         printf '%s\n' "$TEST_RESULT"; exit 0;;
       *) exit 1;;
@@ -70,7 +78,7 @@ func newCelareTest(t *testing.T) (string, string) {
 	bin := filepath.Join(root, "fake celare")
 	log := filepath.Join(root, "actions")
 	t.Setenv("CELARE_CONFIG_DIR", filepath.Join(root, "wrong"))
-	t.Setenv("TEST_VERSION", `{"ok":true,"data":{"version":"0.3.0"}}`)
+	t.Setenv("TEST_VERSION", `{"ok":true,"data":{"version":"0.3.1"}}`)
 	t.Setenv("TEST_NAME", "Home")
 	t.Setenv("TEST_RESULT", `{"ok":true,"data":{"results":[{"node":"Home","ok":true}]}}`)
 	t.Setenv("TEST_DEFAULTS", celareDefaults)
@@ -107,7 +115,7 @@ func readCelareTestFile(t *testing.T, path string) string {
 func TestCelareSetup(t *testing.T) {
 	bin, dir := newCelareTest(t)
 	const name = "Home #1 東京"
-	if err := CheckCelare(t.Context(), bin, dir, name, "my-mac", false); err != nil {
+	if _, err := (celareCLI{bin, dir}).check(t.Context(), options{name: name, device: "my-mac"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
@@ -117,7 +125,7 @@ func TestCelareSetup(t *testing.T) {
 		t.Fatal(log)
 	}
 	for _, ip := range []string{"2001:db8::1", "2001:db8:0:0:0:0:0:1"} {
-		if err := AddProfile(t.Context(), bin, dir, name, "my-mac", ip, 443, false); err != nil {
+		if err := (celareCLI{bin, dir}).addProfile(t.Context(), options{name: name, device: "my-mac", port: 443}, ip); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -136,7 +144,7 @@ func TestCelareExisting(t *testing.T) {
 	bin, dir := newCelareTest(t)
 	const config = "# preserve this\n" + celareProfile
 	file := putCelareConfig(t, dir, config)
-	if err := AddProfile(t.Context(), bin, dir, "Home", "mac", "192.0.2.1", 443, false); err != nil {
+	if err := (celareCLI{bin, dir}).addProfile(t.Context(), options{name: "Home", device: "mac", port: 443}, "192.0.2.1"); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -149,14 +157,14 @@ func TestCelareExisting(t *testing.T) {
 		{"New", "dev", "fe80::1%en0", 443}, {"New", "dev", "0.0.0.0", 443},
 		{"New", "../mac", "192.0.2.1", 443}, {"sub/name", "dev", "192.0.2.1", 443},
 	} {
-		if err := AddProfile(t.Context(), bin, dir, tc.name, tc.device, tc.ip, tc.port, false); err == nil {
+		if err := (celareCLI{bin, dir}).addProfile(t.Context(), options{name: tc.name, device: tc.device, port: tc.port}, tc.ip); err == nil {
 			t.Fatalf("accepted %+v", tc)
 		}
 	}
 	if got := readCelareTestFile(t, file); got != config {
 		t.Fatal(got)
 	}
-	if err := AddProfile(t.Context(), bin, dir, "New", "new", "192.0.2.1", 443, false); err != nil {
+	if err := (celareCLI{bin, dir}).addProfile(t.Context(), options{name: "New", device: "new", port: 443}, "192.0.2.1"); err != nil {
 		t.Fatal(err)
 	}
 	got := readCelareTestFile(t, file)
@@ -169,12 +177,12 @@ func TestCelareConfigPreflight(t *testing.T) {
 	bin, dir := newCelareTest(t)
 	for _, config := range []string{"", celareDefaults, `dns = ["https://[2606:4700:4700::1111]:443/dns-query"]`, celareProfile} {
 		putCelareConfig(t, dir, config)
-		if err := CheckCelare(t.Context(), bin, dir, "Home", "mac", false); err != nil {
+		if _, err := (celareCLI{bin, dir}).check(t.Context(), options{name: "Home", device: "mac"}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	putCelareConfig(t, dir, celareStarter)
-	if err := CheckCelare(t.Context(), bin, dir, "Home", "mac", false); !errors.Is(err, ErrStarterRule) {
+	if _, err := (celareCLI{bin, dir}).check(t.Context(), options{name: "Home", device: "mac"}); !errors.Is(err, errNeedsFullTunnel) {
 		t.Fatalf("stock rule: %v", err)
 	}
 	for _, config := range []string{
@@ -188,8 +196,8 @@ func TestCelareConfigPreflight(t *testing.T) {
 		strings.ReplaceAll(celareProfile, "continuity://", "vless://"),
 	} {
 		file := putCelareConfig(t, dir, config)
-		err := CheckCelare(t.Context(), bin, dir, "Home", "mac", false)
-		if err == nil || errors.Is(err, ErrStarterRule) || strings.Contains(err.Error(), "SECRET") {
+		_, err := (celareCLI{bin, dir}).check(t.Context(), options{name: "Home", device: "mac"})
+		if err == nil || strings.Contains(err.Error(), "SECRET") {
 			t.Errorf("%q: %v", config, err)
 		}
 		if readCelareTestFile(t, file) != config {
@@ -198,7 +206,7 @@ func TestCelareConfigPreflight(t *testing.T) {
 	}
 	putCelareConfig(t, dir, celareStarter)
 	t.Setenv("TEST_FAIL", "config check")
-	if err := CheckCelare(t.Context(), bin, dir, "Home", "mac", false); !errors.Is(err, errCelareConfig) {
+	if _, err := (celareCLI{bin, dir}).check(t.Context(), options{name: "Home", device: "mac"}); !errors.Is(err, errCelareConfig) {
 		t.Fatal(err)
 	}
 }
@@ -234,7 +242,7 @@ func TestCelareRejectUnsafeFiles(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := CheckCelare(t.Context(), bin, dir, "Home", "mac", false); err == nil {
+			if _, err := (celareCLI{bin, dir}).check(t.Context(), options{name: "Home", device: "mac"}); err == nil {
 				t.Fatal("accepted unsafe file")
 			}
 			if log := readCelareTestFile(t, os.Getenv("TEST_LOG")); log != "version\n" {
@@ -248,11 +256,11 @@ func TestCelareRetryAfterInterruptedAdd(t *testing.T) {
 	bin, dir := newCelareTest(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := CheckCelare(ctx, bin, dir, "Home", "mac", false); !errors.Is(err, context.Canceled) {
+	if _, err := (celareCLI{bin, dir}).check(ctx, options{name: "Home", device: "mac"}); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	t.Setenv("TEST_FAIL", "nodes add")
-	err := AddProfile(t.Context(), bin, dir, "Home", "mac", "192.0.2.1", 443, false)
+	err := (celareCLI{bin, dir}).addProfile(t.Context(), options{name: "Home", device: "mac", port: 443}, "192.0.2.1")
 	if err == nil || strings.Contains(err.Error(), "SECRET") {
 		t.Fatal(err)
 	}
@@ -260,7 +268,7 @@ func TestCelareRetryAfterInterruptedAdd(t *testing.T) {
 		t.Fatal(got)
 	}
 	t.Setenv("TEST_FAIL", "")
-	if err := AddProfile(t.Context(), bin, dir, "Home", "mac", "192.0.2.1", 443, false); err != nil {
+	if err := (celareCLI{bin, dir}).addProfile(t.Context(), options{name: "Home", device: "mac", port: 443}, "192.0.2.1"); err != nil {
 		t.Fatal(err)
 	}
 	if log := readCelareTestFile(t, os.Getenv("TEST_LOG")); strings.Count(log, "config init") != 1 {
@@ -270,24 +278,24 @@ func TestCelareRetryAfterInterruptedAdd(t *testing.T) {
 
 func TestCelareVersion(t *testing.T) {
 	for _, v := range []string{"0.3.0", "v0.3.0+build", "0.3.1", "0.13.0", "1.0.0"} {
-		if !supportedCelare(v) {
+		if !supportsCelare(v, 0) {
 			t.Errorf("rejected %s", v)
 		}
 	}
 	for _, v := range []string{"dev", "0.2.99", "0.3.0-rc.1", "0.3", "bad.4.0", "0.3.00"} {
-		if supportedCelare(v) {
+		if supportsCelare(v, 0) {
 			t.Errorf("accepted %s", v)
 		}
 	}
 	bin, dir := newCelareTest(t)
 	for _, output := range []string{`{"ok":true,"data":{"version":"0.2.1"}}`, "SECRET", `{"ok":false,"error":"SECRET"}`} {
 		t.Setenv("TEST_VERSION", output)
-		if err := CheckCelare(t.Context(), bin, dir, "Home", "mac", false); err == nil || strings.Contains(err.Error(), "SECRET") {
+		if _, err := (celareCLI{bin, dir}).check(t.Context(), options{name: "Home", device: "mac"}); err == nil || strings.Contains(err.Error(), "SECRET") {
 			t.Fatal(err)
 		}
 	}
 	t.Setenv("TEST_VERSION", `{"ok":true,"data":{"version":"0.3.0"},"next":["celare service install"]}`)
-	if err := CheckCelare(t.Context(), bin, dir, "Home", "mac", false); err == nil || !strings.Contains(err.Error(), "celare service install") {
+	if _, err := (celareCLI{bin, dir}).check(t.Context(), options{name: "Home", device: "mac"}); err == nil || !strings.Contains(err.Error(), "celare service install") {
 		t.Fatal(err)
 	}
 }
@@ -307,5 +315,76 @@ func TestCelareProbe(t *testing.T) {
 		if err := ProbeProfile(t.Context(), bin, dir, "Home"); err == nil || strings.Contains(err.Error(), "SECRET") {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestFullTunnelConsent(t *testing.T) {
+	for _, tc := range []struct {
+		name, input         string
+		yes, explicit, want bool
+	}{
+		{"empty", "\n", false, false, false},
+		{"declined", "n\n", false, false, false},
+		{"unattended", "y\n", true, false, false},
+		{"interactive", "y\n", false, false, true},
+		{"requested", "", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin, dir := newCelareTest(t)
+			c := celareCLI{bin, dir}
+			rules := celareStarter + "\n[[rule]]\naction = 'block'\ndomains = ['example.org']\n"
+			file := putCelareConfig(t, dir, rules)
+			o := options{name: "Home", device: "mac", port: 443, fullTunnel: tc.explicit, yes: tc.yes}
+			var out bytes.Buffer
+			err := chooseRouting(t.Context(), c, &o, bufio.NewReader(strings.NewReader(tc.input)), &out)
+			if (err == nil) != tc.want || o.fullTunnel != tc.want || readCelareTestFile(t, file) != rules {
+				t.Fatalf("routing choice %v, error %v", o.fullTunnel, err)
+			}
+			if !tc.yes && (!strings.Contains(out.String(), "blocks and direct") || !strings.Contains(out.String(), "1.1.1.1")) {
+				t.Fatal("prompt omitted routing or DNS impact")
+			}
+			if !tc.want {
+				if err := c.addProfile(t.Context(), o, "192.0.2.1"); !errors.Is(err, errNeedsFullTunnel) || readCelareTestFile(t, file) != rules {
+					t.Fatal("unapproved profile accepted")
+				}
+				return
+			}
+			if err := c.addProfile(t.Context(), o, "192.0.2.1"); err != nil {
+				t.Fatal(err)
+			}
+			saved := readCelareTestFile(t, file)
+			if !strings.HasPrefix(saved, rules) || strings.Count(saved, "full_tunnel = true") != 1 || strings.Contains(saved, "?full") {
+				t.Fatal("profile changed global rules or exported local settings")
+			}
+			o.fullTunnel = false
+			if err := c.addProfile(t.Context(), o, "192.0.2.1"); err != nil || readCelareTestFile(t, file) != saved {
+				t.Fatal("retry changed routing", err)
+			}
+			if err := ProbeProfile(t.Context(), bin, dir, "Home"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestFullTunnelCompatibility(t *testing.T) {
+	bin, dir := newCelareTest(t)
+	c := celareCLI{bin, dir}
+	o := options{name: "Home", device: "mac", port: 443, fullTunnel: true}
+	file := putCelareConfig(t, dir, celareStarter)
+	for _, v := range []string{"0.3.0", "0.3.1-rc.1"} {
+		t.Setenv("TEST_VERSION", `{"ok":true,"data":{"version":"`+v+`"}}`)
+		if err := c.addProfile(t.Context(), o, "192.0.2.1"); !errors.Is(err, errUpdateCelare) || readCelareTestFile(t, file) != celareStarter {
+			t.Fatal("incompatible CLI", v, err)
+		}
+	}
+	t.Setenv("TEST_VERSION", `{"ok":true,"data":{"version":"0.3.1"}}`)
+	putCelareConfig(t, dir, celareProfile)
+	if err := c.addProfile(t.Context(), o, "192.0.2.1"); err == nil || readCelareTestFile(t, file) != celareProfile {
+		t.Fatal("changed an existing profile's routing")
+	}
+	putCelareConfig(t, dir, celareStarter+celareProfile)
+	if err := ProbeProfile(t.Context(), bin, dir, "Home"); !errors.Is(err, errNeedsFullTunnel) {
+		t.Fatal("unmarked profile must obey global routing")
 	}
 }

@@ -1,13 +1,27 @@
 # Pair a Mac with your VPS
 
-Run the commands on your **Mac**. You need macOS 14+, Celare 0.3.0+ and an administrator account.
+You need macOS 14+, Celare 0.3.1+ and an administrator account.
 The gateway runs on Linux x86_64 or arm64 with systemd 247+, Python 3.8+, trusted CA certificates
 and HTTPS access to GitHub releases. Ubuntu 24.04 is a good starting point.
 
-## Install and pair
+## From Celare
 
 Check that `ssh root@YOUR_VPS` works and verify the server's host key. Allow inbound **8443 on both TCP and UDP**
 in the host and provider firewalls. Use your existing SSH login. Setup doesn't edit SSH or firewall settings.
+
+1. Open Celare → **+** → **Set up Continuity**. Enter the IP or SSH alias and choose a name.
+2. Under **Advanced**, keep **Web only** for public TCP 80/443 and UDP 443, or select
+   **All public ports** for other apps. Review [separate routing](#routing-and-dns) if you use rules.
+3. Click **Pair VPS** and approve the macOS prompt. Celare can install or update the
+   Continuity helper through Homebrew. With an existing SSH key and verified host the
+   rest is automatic. For password authentication or a new host key, choose **Continue in Terminal**.
+4. Look for the profile in the menu. Selecting it while connected immediately changes your VPN.
+   To test with a deadline, use [timed rollback](#try-it-with-rollback).
+
+If the app and the background service have different versions, update the service
+in Celare first. Replacing it can briefly interrupt an active connection.
+
+## From Terminal
 
 ```sh
 brew install --cask mergemat/tap/celare
@@ -15,7 +29,7 @@ brew install mergemat/tap/continuity
 continuity setup root@YOUR_VPS --all-ports
 ```
 
-Already have Celare? Check `celare version`. If it is older than 0.3.0, upgrade with
+Already have Celare? Check `celare version`. If it is older than 0.3.1, upgrade with
 `brew upgrade --cask mergemat/tap/celare` when a brief VPN interruption is safe.
 For direct downloads, use the [manual guide](MANUAL.md#1-verify-the-downloads).
 Run `./continuity setup root@YOUR_VPS --all-ports` beside the extracted `continuity-core`.
@@ -34,11 +48,24 @@ Setup does not connect the system tunnel.
 | SSH port | `--ssh-port 2222` or use a configured root SSH alias |
 | NAT | Use the public IP as your SSH host, or pass `--address PUBLIC_IP` for an alias. Forward both protocols to the same port on the VPS |
 | Traffic | Omit `--all-ports` to restrict the device to public TCP 80/443 and UDP 443 |
+| Separate routing | `--full-tunnel` ignores shared rules, including blocks, for this profile |
 | Preview | `--dry-run` prints the plan and exits before login or file changes |
 
 `--all-ports` grants this device access to public TCP and UDP destinations except port 53.
 DNS uses the tunnel. The gateway still listens on one port. ICMP and private destinations are unsupported.
 Use the [manual guide](MANUAL.md) for multiple devices, custom port lists or dual-stack failover.
+
+## Routing and DNS
+
+**Use separate routing** creates a full tunnel for just the new profile.
+While it is selected, your global rules **including blocks and direct routes** do not run.
+It sends DNS over HTTPS to 1.1.1.1 through the tunnel. It never rewrites the global rules
+or changes routing for another profile. If you depend on a block, leave the option off.
+
+Without separate routing, setup requires the proxy default, no split rules and one
+public IP-based DNS-over-HTTPS server. When settings conflict, setup waits for you to
+opt in. In Terminal you can choose `--full-tunnel` explicitly. Using `--yes` alone never
+allows a rule override. To check the saved choice, run `celare nodes list`.
 
 ## Try it with rollback
 
@@ -56,7 +83,7 @@ There is no kill switch.
 
 - **SSH failed.** Check the same destination with `ssh` first. The installer needs an existing root session. An SSH alias can point to a custom key and port.
 - **Clock check failed.** Retry after a slow SSH prompt. If it repeats, synchronize the clocks on both machines before pairing.
-- **Split rules.** Run `celare rules list`. Rules affect every profile. Setup can back up `config.toml` and remove just the original `local` rule with separate approval. Decline if you rely on direct LAN access. Custom rules stop setup. A new config starts without split rules.
+- **Split rules.** Review [routing and DNS](#routing-and-dns) and use `celare rules list` to see which rules you would skip.
 - **Service unavailable.** Check `celare service status`. If needed, `celare service install` installs or updates the Mac helper and may interrupt a running VPN.
 - **Profile saved but probe failed.** Run `celare nodes test "My VPS" --timeout 15s`. The check uses Google's HTTPS connectivity endpoint. To try a different site, add `--url https://example.com/`. A successful probe verifies a request through the profile. It doesn't verify every UDP path or system-wide routing.
 - **Gateway unavailable.** On the VPS run `systemctl status continuity-gateway` and `journalctl -u continuity-gateway -n 40 --no-pager`. Check firewall rules for both transports.

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,6 +33,7 @@ func TestCelareCLIIntegration(t *testing.T) {
 		{"fresh", "192.0.2.1", "My VPS"},
 		{"empty", "2001:db8::1", "Mac 2"},
 		{"starter", "192.0.2.3", "家庭 VPS"},
+		{"custom", "192.0.2.4", "My VPS"},
 	} {
 		t.Run(tc.initial, func(t *testing.T) {
 			home := t.TempDir()
@@ -44,7 +44,7 @@ func TestCelareCLIIntegration(t *testing.T) {
 			t.Setenv("CELARE_SOCKET", filepath.Join(home, "absent.sock"))
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
-			o := options{target: tc.ip, name: tc.name, port: 8443, allPorts: tc.initial == "empty"}
+			o := options{target: tc.ip, name: tc.name, port: 8443, allPorts: tc.initial == "empty" || tc.initial == "custom"}
 			if err := o.destination(); err != nil {
 				t.Fatal(err)
 			}
@@ -70,6 +70,9 @@ func TestCelareCLIIntegration(t *testing.T) {
 				}
 				return data
 			}
+			c := celareCLI{binary, dir}
+			var original []byte
+			wantRules := 0
 			switch tc.initial {
 			case "empty":
 				if err := os.MkdirAll(dir, 0700); err != nil {
@@ -78,27 +81,24 @@ func TestCelareCLIIntegration(t *testing.T) {
 				if err := os.WriteFile(file, nil, 0600); err != nil {
 					t.Fatal(err)
 				}
-			case "starter":
+			case "starter", "custom":
 				cli("config", "init")
-				before := read(file)
-				if err := CheckCelare(ctx, binary, dir, o.name, o.device, o.allPorts); !errors.Is(err, ErrStarterRule) {
-					t.Fatalf("expected the default local rule, got %v", err)
+				wantRules = 1
+				if tc.initial == "custom" {
+					cli("rules", "add", "block", "example.org")
+					cli("rules", "add", "direct", "--port", "22")
+					wantRules += 2
 				}
-				if err := AddProfile(ctx, binary, dir, o.name, o.device, tc.ip, o.port, o.allPorts); !errors.Is(err, ErrStarterRule) || !bytes.Equal(before, read(file)) {
-					t.Fatal("setup must leave the original rule untouched until explicitly removed")
+				original = read(file)
+				if _, err := c.check(ctx, o); !errors.Is(err, errNeedsFullTunnel) {
+					t.Fatal("expected routing decision", err)
 				}
-				if err := removeStarter(ctx, binary, dir, o, io.Discard); err != nil {
-					t.Fatal(err)
+				if err := c.addProfile(ctx, o, tc.ip); !errors.Is(err, errNeedsFullTunnel) || !bytes.Equal(original, read(file)) {
+					t.Fatal("rules changed before opt-in")
 				}
-				backups, err := filepath.Glob(filepath.Join(dir, "config.before-continuity-*.toml"))
-				if err != nil || len(backups) != 1 || !bytes.Equal(before, read(backups[0])) {
-					t.Fatal("missing or incorrect starter backup")
-				}
-				if st, err := os.Stat(backups[0]); err != nil || st.Mode().Perm() != 0600 {
-					t.Fatal("starter backup must be private")
-				}
+				o.fullTunnel = true
 			}
-			if err := CheckCelare(ctx, binary, dir, o.name, o.device, o.allPorts); err != nil {
+			if _, err := c.check(ctx, o); err != nil {
 				t.Fatal(err)
 			}
 			if tc.initial == "fresh" {
@@ -120,15 +120,16 @@ func TestCelareCLIIntegration(t *testing.T) {
 			}
 			add := func() {
 				t.Helper()
-				if err := AddProfile(ctx, binary, dir, o.name, o.device, tc.ip, o.port, o.allPorts); err != nil {
+				if err := c.addProfile(ctx, o, tc.ip); err != nil {
 					t.Fatal(err)
 				}
 			}
 			add()
 			cli("config", "check")
 			var shown struct {
-				Name string
-				Node struct {
+				FullTunnel bool
+				Name       string
+				Node       struct {
 					Protocol, Address string
 					Port              int
 					Packet            struct{ UDP, UDPStream, Extended bool }
@@ -138,14 +139,15 @@ func TestCelareCLIIntegration(t *testing.T) {
 				t.Fatal(err)
 			}
 			n := shown.Node
-			if shown.Name != o.name || n.Protocol != "continuity" || n.Address != tc.ip || n.Port != o.port || !n.Packet.UDP || !n.Packet.UDPStream || n.Packet.Extended != (tc.initial == "empty") {
+			if shown.Name != o.name || n.Protocol != "continuity" || n.Address != tc.ip || n.Port != o.port || !n.Packet.UDP || !n.Packet.UDPStream || n.Packet.Extended != o.allPorts || shown.FullTunnel != o.fullTunnel {
 				t.Fatal("Celare did not parse the expected ordered UDP profile")
 			}
 			cfg, err := readCelare(dir)
-			if err != nil || cfg == nil || len(cfg.Nodes) != 1 || len(cfg.Rules) != 0 {
-				t.Fatal("expected one node and no split rules", err)
+			if err != nil || cfg == nil || len(cfg.Nodes) != 1 || len(cfg.Rules) != wantRules || cfg.fullTunnel(o.name) != o.fullTunnel || !bytes.HasPrefix(read(file), bytes.TrimRight(original, "\n")) {
+				t.Fatal("expected one node and the original routing policy", err)
 			}
 			before := read(file)
+			o.fullTunnel = false // Retry with the same command after the interactive choice.
 			add()
 			cli("config", "check")
 			if !bytes.Equal(before, read(file)) {

@@ -2,11 +2,11 @@ Third-party notices for Continuity
 
 ========================================================================
 Go 1.27.5 (LICENSE)
-golang.org/x/crypto v0.59.0 (LICENSE)
+golang.org/x/crypto v0.62.0 (LICENSE)
 golang.org/x/exp v0.0.0-20250711185948-6ae5c78190dc (LICENSE)
-golang.org/x/net v0.63.0 (LICENSE)
-golang.org/x/sys v0.50.0 (LICENSE)
-golang.org/x/text v0.44.0 (LICENSE)
+golang.org/x/net v0.65.0 (LICENSE)
+golang.org/x/sys v0.51.0 (LICENSE)
+golang.org/x/text v0.45.0 (LICENSE)
 golang.org/x/time v0.15.0 (LICENSE)
 
 Copyright 2009 The Go Authors.
@@ -39,11 +39,11 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ========================================================================
 Go 1.27.5 (PATENTS)
-golang.org/x/crypto v0.59.0 (PATENTS)
+golang.org/x/crypto v0.62.0 (PATENTS)
 golang.org/x/exp v0.0.0-20250711185948-6ae5c78190dc (PATENTS)
-golang.org/x/net v0.63.0 (PATENTS)
-golang.org/x/sys v0.50.0 (PATENTS)
-golang.org/x/text v0.44.0 (PATENTS)
+golang.org/x/net v0.65.0 (PATENTS)
+golang.org/x/sys v0.51.0 (PATENTS)
+golang.org/x/text v0.45.0 (PATENTS)
 golang.org/x/time v0.15.0 (PATENTS)
 
 Additional IP Rights Grant (Patents)

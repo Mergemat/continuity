@@ -192,7 +192,7 @@ See [the wire format and failure model](PROTOCOL.md) for details.
 
 Use Go 1.27.5 and the macOS command-line tools. Download and verify
 modules with `go mod download` and `go mod verify`. Run `make test`,
-`make release VERSION=0.1.0` and `sh tools/release/verify.sh 0.1.0 dist`.
+`make release VERSION=0.1.1` and `sh tools/release/verify.sh 0.1.1 dist`.
 Each executable reports the release version and exact commit with
 `--version`. To refresh dependency notices after a dependency update,
 run `python3 tools/release/notices.py > THIRD_PARTY_NOTICES`.
@@ -201,7 +201,7 @@ CI runs the race detector on macOS and on Linux amd64 and arm64.
 On disposable Ubuntu runners it builds a local archive, provisions an isolated
 systemd service on loopback, checks both HTTP transports and retries the pairing.
 The Mac job exercises a pinned Celare revision. To run the profile tests locally,
-set `CONTINUITY_CELARE_BINARY` to the absolute path of a trusted Celare 0.3.0+
+set `CONTINUITY_CELARE_BINARY` to the absolute path of a trusted Celare 0.3.1+
 executable and run `go test -count=1 -run TestCelareCLIIntegration ./internal/setup`.
 Tests use a temporary home and a separate socket.
 
@@ -216,7 +216,7 @@ before publishing them with SHA-256 checksums. To update the Homebrew formula,
 check out the tag and use the actual published archives.
 
 ```sh
-version=0.1.0
+version=0.1.1
 out=$(mktemp -d)
 gh release download "v$version" --repo Mergemat/continuity --dir "$out" &&
   sh tools/release/verify.sh "$version" "$out" &&

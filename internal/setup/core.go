@@ -65,21 +65,28 @@ func safeRootFile(info os.FileInfo) bool {
 	return ok && st.Uid == 0 && info.Mode()&(os.ModeSymlink|os.ModeSetuid|os.ModeSetgid|0022) == 0
 }
 
-func runInstall(ctx context.Context, args ...string) error {
+func runInstall(ctx context.Context, app bool, args ...string) error {
+	if app {
+		cmd := adminInstall(ctx, args)
+		if err := cmd.Run(); err != nil {
+			return errAdmin
+		}
+		return nil
+	}
 	cmd := exec.CommandContext(ctx, "/usr/bin/sudo", append([]string{"/usr/bin/install"}, args...)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
-		return errors.New("the Mac core requires administrator approval. Retry from Terminal as your normal user")
+		return errAdmin
 	}
 	return nil
 }
 
-func ensureCore(ctx context.Context, source string) error {
+func ensureCore(ctx context.Context, source string, app bool) error {
 	parent := filepath.Dir(corePath)
 	for _, path := range []string{filepath.Dir(parent), parent} {
 		st, err := os.Lstat(path)
 		if path == parent && errors.Is(err, os.ErrNotExist) {
-			if err = runInstall(ctx, "-d", "-o", "root", "-g", "wheel", "-m", "0755", parent); err != nil {
+			if err = runInstall(ctx, app, "-d", "-o", "root", "-g", "wheel", "-m", "0755", parent); err != nil {
 				return err
 			}
 			st, err = os.Lstat(path)
@@ -105,7 +112,7 @@ func ensureCore(ctx context.Context, source string) error {
 	}
 	// macOS install -S replaces the old file atomically. Running processes
 	// keep their existing image until the user chooses to reconnect.
-	if err = runInstall(ctx, "-S", "-o", "root", "-g", "wheel", "-m", "0755", source, corePath); err != nil {
+	if err = runInstall(ctx, app, "-S", "-o", "root", "-g", "wheel", "-m", "0755", source, corePath); err != nil {
 		return err
 	}
 	st, err = os.Lstat(corePath)

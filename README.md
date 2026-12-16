@@ -6,26 +6,28 @@ Continuity runs the gateway and the Mac packet engine. Celare handles the menu b
 [![CI](https://github.com/Mergemat/continuity/actions/workflows/ci.yml/badge.svg)](https://github.com/Mergemat/continuity/actions/workflows/ci.yml)
 [Download](https://github.com/Mergemat/continuity/releases/latest) · [Setup guide](INSTALL.md) · [How it works](EXCHANGE.md)
 
-## Get connected
+## Pair your VPS
 
-On a Mac running macOS 14 or later, replace `YOUR_VPS` with the IP or hostname you use for SSH.
-Use a Linux VPS with root SSH, Python 3.8+ and systemd 247+. Allow **TCP and UDP 8443** in your firewall.
+1. On your Mac, install [Celare 0.3.1+](https://github.com/Mergemat/celare/releases/latest) with `brew install --cask mergemat/tap/celare`.
+2. In Celare, choose **+ → Set up Continuity**, enter your VPS IP or SSH alias and click **Pair VPS**.
+3. Wait for the HTTPS test to pass. Select **My VPS** to use it. If disconnected, click **Connect**.
+
+You’ll need macOS 14+, a Linux VPS with root SSH access, Python 3.8+ and systemd 247+.
+Allow TCP and UDP on port 8443. Celare can install Continuity through Homebrew.
+Your private keys stay on their own machines. Pairing leaves your current VPN connected.
+
+In **Advanced**, choose **All public ports** for apps beyond web browsing.
+If setup finds incompatible rules, **Use separate routing** skips them, including
+blocks, only on this profile. [Check what changes](INSTALL.md#routing-and-dns).
+
+Prefer Terminal? Replace `YOUR_VPS` with your SSH host.
 
 ```sh
-brew install --cask mergemat/tap/celare
 brew install mergemat/tap/continuity
 continuity setup root@YOUR_VPS --all-ports
 ```
 
-Setup shows a plan, installs the gateway over SSH, pairs this Mac, and tests **My VPS**.
-Each private key stays on the machine that created it. No JSON or certificate copying.
-
-In Celare, select **My VPS**. Click **Connect** if disconnected. If a VPN is already active,
-selecting the profile switches it immediately. [Try a 60-second rollback instead](INSTALL.md#try-it-with-rollback).
-
-- **Web only** — omit `--all-ports` for TCP 80/443 and UDP 443. With it, apps can use public TCP and UDP ports except 53, reserved for tunnel DNS.
-- **Existing Celare setup** — use version 0.3.0 or later. Split rules are incompatible. Setup asks before removing the default LAN exception and leaves custom rules alone.
-- **Preview** — run `continuity setup root@YOUR_VPS --all-ports --dry-run` without contacting the server.
+[Try it with rollback](INSTALL.md#try-it-with-rollback) · [What a provider can see](PRIVACY.md)
 
 ## What to expect
 

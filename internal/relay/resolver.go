@@ -38,12 +38,18 @@ type pipe struct{ net.Conn }
 
 func (p pipe) CloseWrite() error { return p.Close() }
 
+// ValidResolverIP applies the same destination policy during setup and
+// packet startup. The resolver must be a native IPv4 or IPv6 address.
+func ValidResolverIP(ip netip.Addr) bool {
+	return !ip.Is4In6() && public(ip)
+}
+
 func (n *Native) setupDNS(parent context.Context, ip string) error {
 	if ip == "" {
 		return nil
 	}
 	address, err := netip.ParseAddr(ip)
-	if err != nil || address.Is4In6() || !public(address) {
+	if err != nil || !ValidResolverIP(address) {
 		return errors.New("dns_https_ip requires a public IP literal")
 	}
 	target := netip.AddrPortFrom(address, 443).String()

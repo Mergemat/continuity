@@ -102,6 +102,11 @@ func (b *receiptBuffer) Write(p []byte) (int, error) {
 
 func sshArgs(o options) []string {
 	args := []string{"-T", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"}
+	if o.app {
+		// The app must never accept a new host key or read an SSH password.
+		// Use the interactive terminal flow for those operations.
+		args = append(args, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes")
+	}
 	if o.sshPort != 0 {
 		args = append(args, "-p", strconv.Itoa(o.sshPort))
 	}
@@ -127,9 +132,9 @@ func provision(ctx context.Context, o options, public []byte, out io.Writer) (en
 		}
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && exit.ExitCode() == 255 {
-			return endpoint{}, errors.New("SSH failed. Verify the same login in Terminal, then retry setup")
+			return endpoint{}, errSSH
 		}
-		return endpoint{}, errors.New("gateway installation failed. Resolve the VPS error above and run setup again")
+		return endpoint{}, errGateway
 	}
 	if receipt.overflow {
 		return endpoint{}, errors.New("unexpected SSH output. Check login scripts on the VPS")
