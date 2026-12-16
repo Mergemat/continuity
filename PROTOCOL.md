@@ -30,9 +30,11 @@ the matching proof before sending application data on a path.
   direction and lets responses continue in the other.
 * A network failure or a lack of acknowledgement progress retires the
   primary. The standby sends its current cumulative ACK, which can be zero,
-  and replays outstanding records. A frame following the standby proof
-  instructs the other side to switch. Migration is one-way. There is no
-  automatic replacement of a lost standby.
+  and replays outstanding records in order. Between records the sender
+  processes queued acknowledgements and local delivery completions. If
+  the peer acknowledges data from the primary, replay skips those records.
+  A frame following the standby proof instructs the other side to switch.
+  Migration is one-way. There is no automatic replacement of a lost standby.
 * The receiver retains the last 16 record digests. An identical replay
   cannot enqueue a second local write. A sequence gap, conflicting payload,
   oversized window or acknowledgement of unsent bytes is an error.

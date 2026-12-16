@@ -135,7 +135,7 @@ A saved profile must still have its device identity, original gateway certificat
 and known SSH host key. If a file is missing, restore the original pairing from
 a trusted backup. Setup cannot reset the pin for a saved profile.
 
-Continuity 0.2.7 can recheck 0.2.1–0.2.4 and 0.2.6 pairings. A normal retry
+Continuity 0.2.8 can recheck 0.2.1–0.2.4 and 0.2.6 pairings. A normal retry
 verifies the running gateway, executable, permissions and certificates. It
 leaves that server version installed.
 

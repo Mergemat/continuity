@@ -33,6 +33,7 @@ func TestUDPRecoveryInterruptedAlternate(t *testing.T) {
 			start := time.Now()
 			done := make(chan struct{})
 			var next *udpLink
+			var unreachable *udpTransport
 			go func() {
 				defer close(done)
 				next, err = p.openSession(ctx, l.client, old, nil)
@@ -43,6 +44,7 @@ func TestUDPRecoveryInterruptedAlternate(t *testing.T) {
 					path := p.paths[old.remote]
 					fresh := path != nil && path != old.path && path.waiters > 0
 					if fresh {
+						unreachable = p.paths[l.client.Remote]
 						switch stage {
 						case "failed-dial":
 							path.cancelDial()
@@ -52,6 +54,11 @@ func TestUDPRecoveryInterruptedAlternate(t *testing.T) {
 					}
 					p.mu.Unlock()
 					if fresh {
+						// Check the stagger at the first alternate attempt, before
+						// waiting for the injected outage and its adaptive timeout.
+						if unreachable == nil || time.Since(start) > time.Second {
+							t.Fatal("did not race the alternate against the unreachable family")
+						}
 						// In the silent case only the pool can end the dial.
 						<-path.ready
 						l.v4.mute.Store(false)
@@ -61,6 +68,9 @@ func TestUDPRecoveryInterruptedAlternate(t *testing.T) {
 						break
 					}
 				} else if l.epoch() == 1 {
+					if time.Since(start) > time.Second {
+						t.Fatal("waited for the unreachable family before resuming")
+					}
 					old.conn.CloseWithError(0, "")
 					l.v4.dropReplies.Store(false)
 					break
@@ -89,8 +99,18 @@ func TestUDPRecoveryInterruptedAlternate(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer next.close(false)
-			if elapsed > time.Second {
-				t.Error("waited for the unreachable family")
+			if unreachable != nil {
+				// The 3s dial must have been canceled by the pool. Wall time
+				// includes the previous link's RTT-based probe budget and any
+				// retransmission after restoring the alternate.
+				select {
+				case <-unreachable.ready:
+					if !errors.Is(unreachable.err, context.Canceled) {
+						t.Fatal("unreachable dial was not canceled", unreachable.err)
+					}
+				case <-ctx.Done():
+					t.Fatal("unreachable dial outlived recovery")
+				}
 			}
 			if next.remote != old.remote || next.conn == old.conn || next.handle != old.handle ||
 				next.epoch != wantEpoch || l.epoch() != wantEpoch || l.session() != session {

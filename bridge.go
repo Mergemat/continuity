@@ -268,6 +268,7 @@ func (p Pair) bridge(parent context.Context, local Endpoint, h2, server bool) er
 	head, tail := uint64(1), uint64(1)
 	rx := direction{next: 1}
 	var sentFinal bool
+	var replay uint64 // Next outstanding sequence to resend on the standby.
 	path := 0
 	active := false
 	deadline := time.NewTimer(p.Timeout)
@@ -299,14 +300,7 @@ func (p Pair) bridge(parent context.Context, local Endpoint, h2, server bool) er
 				if !write(frame(rx.committed, nil, true)) {
 					continue
 				}
-				for i := head; i < tail; i++ {
-					if !write(pending[i%window]) {
-						break
-					}
-				}
-				if failed[path] != nil {
-					continue
-				}
+				replay = head
 			}
 			deadline.Reset(p.Timeout)
 		}
@@ -329,8 +323,28 @@ func (p Pair) bridge(parent context.Context, local Endpoint, h2, server bool) er
 		}
 		var src <-chan packet
 		var timeout <-chan time.Time
-		if active && !sentFinal && tail-head < window {
-			src = outbound
+		// A payload write can take a sizable part of the progress budget.
+		// With data outstanding, service queued peer records and local
+		// completions before another write. Both directions need their ACKs.
+		if active && (head == tail || len(incoming) == 0 && len(delivered) == 0) {
+			if replay != 0 {
+				// An ACK on the new path can cover data delivered on the old one.
+				replay = max(replay, head)
+				if replay < tail {
+					select {
+					case <-deadline.C:
+						failed[path] = errors.New("path progress timeout")
+					default:
+						write(pending[replay%window])
+						replay++
+					}
+					continue
+				}
+				replay = 0
+			}
+			if !sentFinal && tail-head < window {
+				src = outbound
+			}
 		}
 		if !active || head < tail {
 			timeout = deadline.C

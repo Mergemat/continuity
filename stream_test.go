@@ -73,28 +73,35 @@ func identity(t *testing.T) (tls.Certificate, *x509.CertPool) {
 func links(t *testing.T) (Pair, Pair) { t.Helper(); return tlsLinks(t, nil) }
 func tlsLinks(t *testing.T, alpn []string) (Pair, Pair) {
 	t.Helper()
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	return pairedLinks(t, alpn, func() (net.Conn, net.Conn) {
+		a, err := net.DialTimeout("tcp4", l.Addr().String(), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := l.Accept()
+		if err != nil {
+			a.Close()
+			t.Fatal(err)
+		}
+		return a, b
+	})
+}
+func pairedLinks(t *testing.T, alpn []string, open func() (net.Conn, net.Conn)) (Pair, Pair) {
+	t.Helper()
 	serverCert, serverRoots := identity(t)
 	clientCert, clientRoots := identity(t)
 	serverConfig := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{serverCert}, ClientCAs: clientRoots, ClientAuth: tls.RequireAndVerifyClientCert, SessionTicketsDisabled: true}
 	clientConfig := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{clientCert}, RootCAs: serverRoots, ServerName: "test.local"}
 	serverConfig.NextProtos = alpn
 	clientConfig.NextProtos = alpn
-	l, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
 	makeLink := func() (*tls.Conn, *tls.Conn) {
-		a, err := net.DialTimeout("tcp4", l.Addr().String(), time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { a.Close() })
-		b, err := l.Accept()
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { b.Close() })
+		a, b := open()
+		t.Cleanup(func() { a.Close(); b.Close() })
 		client := tls.Client(&wire{Conn: a}, clientConfig)
 		server := tls.Server(&wire{Conn: b}, serverConfig)
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)

@@ -66,7 +66,7 @@ release_026 = {
 }
 # Entries here share the exact unit, configuration and manifest schema.
 # Never infer compatible versions from untrusted files on the server.
-target_release = '0.2.7'
+target_release = '0.2.8'
 compatible = {'0.2.2': {'0.2.1': release_021},
               '0.2.3': {'0.2.1': release_021, '0.2.2': release_022},
               '0.2.4': {'0.2.1': release_021, '0.2.2': release_022, '0.2.3': release_023},
