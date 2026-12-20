@@ -311,9 +311,7 @@ func TestDownloadCredit(t *testing.T) {
 	}
 	ack := func(delivered, seen uint64) {
 		t.Helper()
-		if err := f.acknowledge(downloadAck{delivered: delivered, seen: seen}); err != nil {
-			t.Fatal(err)
-		}
+		f.acknowledge(downloadAck{delivered: delivered, seen: seen})
 	}
 	ack(1, 4)
 	ack(1, 3)
@@ -373,16 +371,12 @@ func TestDownloadLostAcknowledgements(t *testing.T) {
 	// Earlier numbers in the receipt history belong to freed slots.
 	f.slot(31).repairs = 1
 	for range 2 {
-		if err := f.acknowledge(downloadAck{delivered: 30, seen: 36, history: ^uint64(1 << 5)}); err != nil {
-			t.Fatal(err)
-		}
+		f.acknowledge(downloadAck{delivered: 30, seen: 36, history: ^uint64(1 << 5)})
 	}
 	if f.outstanding != 1 || f.path.flight != 1 || f.base != 31 || f.slot(31).received || f.path.round != 5 {
 		t.Fatal("incorrect selective credit")
 	}
-	if err := f.acknowledge(downloadAck{delivered: 36, seen: 31}); err != nil {
-		t.Fatal(err)
-	}
+	f.acknowledge(downloadAck{delivered: 36, seen: 31})
 	if f.base != 37 || f.outstanding != 0 || f.path.flight != 0 || f.path.round != 6 {
 		t.Fatal("delivery did not clear retained records")
 	}

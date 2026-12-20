@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"math/bits"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -9,17 +10,18 @@ import (
 // All downloads on a validated socket compete for the same capacity.
 // Waiting senders retain their own ACK, timeout and cancellation handling.
 type downloadPath struct {
-	sampled        bool
-	spacing        time.Duration
-	expanded       bool
-	extensions     atomic.Int32
-	lossy          atomic.Bool
-	mu             sync.Mutex
-	window, flight int
-	round, repairs int
-	base, best     time.Duration
-	last, next     time.Time
-	wake           chan struct{}
+	sampled               bool
+	spacing               time.Duration
+	expanded              bool
+	extensions            atomic.Int32
+	lossy                 atomic.Bool
+	mu                    sync.Mutex
+	window, flight        int
+	round, repairs, clean int
+	base, best            time.Duration
+	last, next            time.Time
+	reduced, probed       time.Time
+	wake                  chan struct{}
 }
 
 const initialWindow = 10
@@ -59,35 +61,24 @@ func (p *downloadPath) reserve(now time.Time) (<-chan struct{}, time.Duration) {
 	if p.window == 0 || p.flight == 0 && now.Sub(p.last) >= sessionIdle {
 		p.window = initialWindow
 		p.round, p.repairs = 0, 0
+		p.clean = 0
 		p.lossy.Store(false)
 		p.sampled = false
+		p.reduced, p.probed = time.Time{}, time.Time{}
 		p.spacing = 0
 		p.base, p.best = 0, 0
 		p.next = time.Time{}
 	}
 	// The first four records are sent twice. Leave space for their
 	// copies in the initial burst until we have a measured round trip.
-	if p.flight >= p.window || p.expanded && p.base == 0 && p.flight >= initialWindow-4 {
+	if p.flight >= p.credit() || p.expanded && p.base == 0 && p.flight >= initialWindow-4 {
 		if p.wake == nil {
 			p.wake = make(chan struct{})
 		}
 		return p.wake, 0
 	}
-	// Pace a warm window instead of dumping a whole round into a new
-	// socket queue. Allow small batches to account for timer granularity.
-	if p.base > 0 && p.window > initialWindow {
-		// Reserve headroom for repairs as the window approaches capacity.
-		spacing := p.interval()
-		if !p.expanded && p.lossy.Load() {
-			spacing += spacing * parityCount / groupWidth
-		}
-		if p.next.After(now) {
-			return nil, p.next.Sub(now)
-		}
-		if floor := now.Add(-7 * spacing); p.next.Before(floor) {
-			p.next = floor
-		}
-		p.next = p.next.Add(spacing)
+	if wait := p.pace(now); wait > 0 {
+		return nil, wait
 	}
 	p.last = now
 	p.flight++
@@ -96,7 +87,7 @@ func (p *downloadPath) reserve(now time.Time) (<-chan struct{}, time.Duration) {
 
 func (p *downloadPath) release(n int) {
 	p.flight -= n
-	if p.wake != nil && p.flight < p.window {
+	if p.wake != nil && p.flight < p.credit() {
 		close(p.wake)
 		p.wake = nil
 	}
@@ -106,9 +97,16 @@ func (p *downloadPath) abandon(n int, stalled bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if stalled {
+		if n == p.flight {
+			p.base = 0
+			p.sampled = false
+			p.clean = 0
+			p.lossy.Store(false)
+		}
 		p.window = initialWindow
 		p.round, p.repairs = 0, 0
 		p.best = 0
+		p.reduced, p.probed = time.Time{}, time.Time{}
 		p.spacing = 0
 		p.next = time.Time{}
 	}
@@ -122,6 +120,7 @@ func (p *downloadPath) delivered(elapsed time.Duration, repaired bool) {
 	defer p.mu.Unlock()
 	if repaired {
 		p.repairs++
+		p.clean = 0
 		p.lossy.Store(true)
 	} else if elapsed > 0 {
 		if p.base == 0 || elapsed < p.base {
@@ -131,11 +130,14 @@ func (p *downloadPath) delivered(elapsed time.Duration, repaired bool) {
 			p.best = elapsed
 		}
 	}
-	p.round++
-	if p.round >= p.window {
-		if p.repairs == 0 && p.window >= 128 {
+	if !repaired && p.lossy.Load() {
+		p.clean++
+		if p.clean >= 128 {
 			p.lossy.Store(false)
 		}
+	}
+	p.round++
+	if p.round >= p.window {
 		switch {
 		case p.repairs*4 >= p.round || p.best > p.base+p.base/2+10*time.Millisecond:
 			p.window = max(initialWindow, p.window*7/10)
@@ -195,20 +197,39 @@ func (b *ackBurst) observe(p *downloadPath, a downloadAck, slot *downloadSegment
 	span := max(a.at.Sub(b.first), slot.sent.Sub(b.sent), 4*time.Millisecond)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.sampled || p.window > 2*initialWindow || p.repairs != 0 || p.lossy.Load() || p.base < 80*time.Millisecond {
+	if p.repairs != 0 || p.lossy.Load() || p.base < 80*time.Millisecond || !b.sent.After(p.reduced) {
 		return
 	}
-	p.sampled = true
 	// Each of these three records has two wire copies. Use both
 	// intervals only when they agree and the sender had a real burst.
 	// An isolated late ACK must not cap the entire session.
 	x, y := b.second.Sub(b.first), a.at.Sub(b.second)
 	if min(x, y) > 0 && max(x, y) <= 2*min(x, y) && slot.sent.Sub(b.sent) < min(x, y) {
-		p.spacing = min((x+y)/4, p.base/initialWindow)
+		step := min((x+y)/4, p.base/initialWindow)
+		if p.sampled || p.window > 2*initialWindow {
+			// A new stream can demonstrate recovery after a slow period.
+			// Require a substantial change and limit the probe to twice
+			// the previous pacing rate per round trip.
+			if step < p.spacing*3/4 && a.at.Sub(p.probed) >= p.base {
+				p.probed = a.at
+				p.spacing = max(step, p.spacing/2)
+			}
+			return
+		}
+		p.spacing = step
 	}
+	if p.sampled || p.window > 2*initialWindow {
+		return
+	}
+	p.sampled = true
 	// Two packet intervals at half the observed rate, paced on the same
 	// shared path. The session can apply this sample only once before idle.
 	target := min(64, int(p.base/span))
+	// Only grow beyond the default startup cap on a consistent train.
+	// Continue to pace at most half the observed delivery rate.
+	if p.spacing >= 50*time.Microsecond && max(x, y) <= min(x, y)*5/4 {
+		target = max(target, min(192, int(p.base/(4*p.spacing))))
+	}
 	if target > p.window {
 		p.window = target
 		p.release(0)
@@ -218,20 +239,123 @@ func (b *ackBurst) observe(p *downloadPath, a downloadAck, slot *downloadSegment
 // A stripe can carry 64 extra packets. Debit their actual cost from
 // the shared clock, one row at a time, without holding the path lock
 // during I/O. Bound the pause so feedback handling stays responsive.
-func (p *downloadPath) chargeRow(now time.Time, packets int) time.Duration {
+func (p *downloadPath) chargeRow(now time.Time, packets int) (time.Duration, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.base <= 0 || p.window <= initialWindow {
-		return 0
+	if p.base <= 0 || p.window <= initialWindow && p.spacing == 0 {
+		return 0, true
+	}
+	// Stop adding optional redundancy when previous rows already
+	// consumed the pacing budget. A full stripe can otherwise put
+	// hundreds of milliseconds of queued data on a narrow path.
+	if p.next.Sub(now) > 8*time.Millisecond {
+		return 0, false
 	}
 	wait := min(p.next.Sub(now), 2*time.Millisecond)
 	if p.next.Before(now) {
 		p.next = now
 	}
 	p.next = p.next.Add(time.Duration(packets) * p.interval())
-	return max(wait, 0)
+	return max(wait, 0), true
 }
 
 func (p *downloadPath) interval() time.Duration {
 	return max(p.spacing, p.base/time.Duration(p.target()))
+}
+
+// Retransmissions retain their original flight credit, but still consume
+// wire time. They must be able to run even when the window is full.
+func (p *downloadPath) paceRepair(now time.Time) time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.pace(now)
+}
+
+func (p *downloadPath) pace(now time.Time) time.Duration {
+	// Pace a warm window instead of dumping a whole round into a new
+	// socket queue. Allow small batches to account for timer granularity.
+	if p.base > 0 && (p.window > initialWindow || p.spacing > 0) {
+		// Reserve headroom for repairs as the window approaches capacity.
+		spacing := p.interval()
+		if !p.expanded && p.lossy.Load() {
+			spacing += spacing * parityCount / groupWidth
+		}
+		if p.next.After(now) {
+			return p.next.Sub(now)
+		}
+		if floor := now.Add(-7 * spacing); p.next.Before(floor) {
+			p.next = floor
+		}
+		p.next = p.next.Add(spacing)
+	}
+	return 0
+}
+
+// During a sudden capacity drop, ACKs for a full flight can take several
+// seconds. Estimate delivery from original packets received during a gap,
+// using fresh ACKs only. Discard stale or incomplete bitmap ranges.
+type deliveryTrack struct {
+	start                   time.Time
+	last                    uint64
+	recoverTo               uint64
+	received, offered, runs int
+}
+
+func (d *deliveryTrack) observe(p *downloadPath, a downloadAck, sent time.Time, next uint64) {
+	if !p.expanded || a.at.IsZero() || a.seen <= d.last {
+		return
+	}
+	n := a.seen - d.last
+	d.last = a.seen
+	span := a.at.Sub(d.start)
+	if n > 64 || span >= 150*time.Millisecond {
+		d.received, d.offered, d.runs, d.start = 0, 0, 0, a.at
+		return
+	}
+	mask := uint64(1)<<n - 1
+	d.received += bits.OnesCount64(a.history & mask)
+	// Rising edges in receipt order count successful arrivals
+	// directly following a missing record. Bit 63 has no predecessor.
+	d.runs += bits.OnesCount64((a.history &^ (a.history >> 1)) & mask &^ (uint64(1) << 63))
+	d.offered += int(n)
+	if d.offered < 16 || span < 12*time.Millisecond {
+		return
+	}
+	// A single radio outage makes one long hole. Congestion also
+	// loses records between arrivals as the queue repeatedly fills.
+	if d.received*4 <= 3*d.offered && d.runs < 6 {
+		return
+	}
+	received, offered := d.received, d.offered
+	d.received, d.offered, d.runs, d.start = 0, 0, 0, a.at
+	// Cross-check the short timing sample against a full receipt
+	// history. A brief cluster can otherwise throttle a healthy path.
+	if received < 2 || received*4 > 3*offered || (a.seen >= 64 && bits.OnesCount64(a.history) > 48) {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !sent.After(p.reduced) || p.base <= 0 || a.at.Sub(sent) <= p.base+10*time.Millisecond {
+		return
+	}
+	step := min(span/time.Duration(received-1), p.base/initialWindow)
+	if step <= p.interval() {
+		return
+	}
+	d.recoverTo = next
+	p.clean = 0
+	p.lossy.Store(false)
+	p.reduced = a.at
+	p.spacing = step
+	p.window = min(p.window, max(initialWindow, int(p.base/step)*5/4))
+	p.round, p.repairs, p.best = 0, 0, 0
+}
+
+// A clean round can open one extra slot per receipt as feedback
+// arrives. Keep the same round boundary and the same rate ceiling.
+func (p *downloadPath) credit() int {
+	if !p.expanded || p.spacing == 0 || p.repairs != 0 || p.best > p.base+12*time.Millisecond {
+		return p.window
+	}
+	return min(p.window+p.round, p.target(), p.ceiling())
 }

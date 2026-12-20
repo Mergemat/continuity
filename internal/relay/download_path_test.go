@@ -143,7 +143,9 @@ func TestDownloadInitialRateSample(t *testing.T) {
 		lossy bool
 		want  int
 	}{
-		{"fast", time.Millisecond, 3, false, 64},
+		{"fast", time.Millisecond, 3, false, 150},
+		{"capped", 200 * time.Microsecond, 3, false, 192},
+		{"compressed", time.Microsecond, 3, false, 64},
 		{"moderate", 6 * time.Millisecond, 3, false, 25},
 		{"slow", 25 * time.Millisecond, 3, false, 10},
 		{"short", time.Millisecond, 2, false, 10},
@@ -171,10 +173,10 @@ func TestDownloadInitialRateSample(t *testing.T) {
 func TestDownloadParityPacing(t *testing.T) {
 	now := time.Now()
 	p := downloadPath{expanded: true, base: 256 * time.Millisecond, window: 512, last: now}
-	if d := p.chargeRow(now, 8); d != 0 {
+	if d, ok := p.chargeRow(now, 8); !ok || d != 0 {
 		t.Fatal("idle sender blocked", d)
 	}
-	if d := p.chargeRow(now, 8); d != 2*time.Millisecond {
+	if d, ok := p.chargeRow(now, 8); !ok || d != 2*time.Millisecond {
 		t.Fatal("unbounded or unpaced repair", d)
 	}
 	_, wait := p.reserve(now)
@@ -195,13 +197,96 @@ func TestDownloadExtendedDrain(t *testing.T) {
 		}
 		f.next++
 	}
-	if err := f.acknowledge(downloadAck{delivered: downloadWindow}); err != nil || p.extensions.Load() != 1 {
-		t.Fatal("early release", err)
+	f.acknowledge(downloadAck{delivered: downloadWindow})
+	if p.extensions.Load() != 1 {
+		t.Fatal("early release")
 	}
-	if err := f.acknowledge(downloadAck{delivered: downloadWindow + 1}); err != nil || p.extensions.Load() != 0 || f.slots != nil || f.outstanding != 0 {
-		t.Fatal("drain", err)
+	f.acknowledge(downloadAck{delivered: downloadWindow + 1})
+	if p.extensions.Load() != 0 || f.slots != nil || f.outstanding != 0 {
+		t.Fatal("drain")
 	}
 	if !f.room() || len(f.slots) != 16 {
 		t.Fatal("did not restart small")
+	}
+}
+
+func TestDownloadRecoveryFeedback(t *testing.T) {
+	now := time.Now()
+	p := &downloadPath{expanded: true, base: 300 * time.Millisecond, window: 512}
+	var d deliveryTrack
+	d.observe(p, downloadAck{seen: 3, at: now}, now.Add(-p.base), 14)
+	sent := now.Add(-p.base)
+	burst := d
+	burst.observe(p, downloadAck{seen: 35, history: 0xff, at: now.Add(25 * time.Millisecond)}, sent, 112)
+	if burst.recoverTo != 0 || p.window != 512 || p.spacing != 0 {
+		t.Fatal("one contiguous gap must not trigger rate backoff")
+	}
+	recent := deliveryTrack{last: 64, start: now}
+	recent.observe(p, downloadAck{seen: 80, history: 0xffffffffffff5555, at: now.Add(25 * time.Millisecond)}, sent, 112)
+	if recent.recoverTo != 0 || p.spacing != 0 {
+		t.Fatal("brief cluster outweighed full receipt history")
+	}
+	congested := downloadAck{seen: 35, history: 0x11111111, at: now.Add(25 * time.Millisecond)}
+	d.observe(p, congested, sent, 112)
+	if d.recoverTo != 112 || p.window >= 512 || p.spacing <= time.Millisecond {
+		t.Fatal("no backoff", p.window, p.spacing)
+	}
+	prior := p.spacing
+	// Feedback about old packets cannot cut the new budget again.
+	d.observe(p, downloadAck{seen: 67, history: 0x01010101, at: now.Add(55 * time.Millisecond)}, sent, 201)
+	if d.recoverTo != 112 || p.spacing != prior {
+		t.Fatal("repeated backoff")
+	}
+	// A growing queue without any loss is not a rate collapse.
+	d.observe(p, downloadAck{seen: 99, history: 0xffffffff, at: now.Add(time.Second)}, now.Add(time.Second-p.base), 234)
+	d.observe(p, downloadAck{seen: 131, history: 0xffffffff, at: now.Add(1100 * time.Millisecond)}, now.Add(time.Second-p.base), 240)
+	if d.recoverTo != 112 || p.spacing != prior {
+		t.Fatal("false backoff")
+	}
+}
+
+func TestDownloadRepairOrder(t *testing.T) {
+	p := &downloadPath{expanded: true, window: initialWindow, flight: initialWindow, base: 300 * time.Millisecond, spacing: time.Millisecond}
+	f := downloadFlight{path: p, base: 11, next: 21, outstanding: 10, slots: make([]downloadSegment, 16)}
+	f.queueRepair(17)
+	f.queueRepair(12)
+	f.queueRepair(15)
+	if f.nextRepair() != f.slot(12) {
+		t.Fatal("repair skipped oldest gap")
+	}
+	f.received(12, 0)
+	if f.nextRepair() != f.slot(15) {
+		t.Fatal("late ACK failed to cancel repair")
+	}
+	now := time.Now()
+	p.next = now.Add(time.Millisecond)
+	if delay := p.paceRepair(now); delay != time.Millisecond || p.flight != 9 {
+		t.Fatal("unpaced or double charged repair", delay, p.flight)
+	}
+	f.received(15, 0)
+	f.received(17, 0)
+	if f.nextRepair() != nil {
+		t.Fatal("retained stale repair")
+	}
+}
+
+func TestDownloadParitySmallWindow(t *testing.T) {
+	p := downloadPath{expanded: true, base: 300 * time.Millisecond, window: 40, spacing: 5 * time.Millisecond}
+	now := time.Now()
+	if _, ok := p.chargeRow(now, 8); !ok {
+		t.Fatal("first row blocked")
+	}
+	before := p.next
+	if _, ok := p.chargeRow(now, 8); ok || p.next != before {
+		t.Fatal("queued excess parity")
+	}
+	p.flight = 1
+	p.delivered(0, true)
+	for i := 1; i <= 128; i++ {
+		p.flight = 1
+		p.delivered(300*time.Millisecond, false)
+		if p.lossy.Load() != (i < 128) {
+			t.Fatal("unexpected parity state after", i)
+		}
 	}
 }

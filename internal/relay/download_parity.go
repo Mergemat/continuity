@@ -144,7 +144,11 @@ func (f *downloadFlight) finishBlock() error {
 			break
 		}
 		if f.path.expanded {
-			if delay := f.path.chargeRow(time.Now(), packets); delay > 0 {
+			delay, ok := f.path.chargeRow(time.Now(), packets)
+			if !ok {
+				break
+			}
+			if delay > 0 {
 				time.Sleep(delay)
 			}
 		}

@@ -46,6 +46,7 @@ type downloadSegment struct {
 	data     []byte
 	sent     time.Time
 	received bool
+	queued   bool
 	repairs  int
 }
 
@@ -53,11 +54,13 @@ type downloadSegment struct {
 // reports a contiguous write, even when a selective ACK arrived earlier.
 type downloadFlight struct {
 	initial         ackBurst
+	track           deliveryTrack
 	expanded        bool
 	parity          *parityStripe
 	link            *downloadPipe
 	slots           []downloadSegment
 	base, next      uint64
+	repair          uint64
 	outstanding     int
 	path            *downloadPath
 	srtt, variation time.Duration
@@ -111,7 +114,7 @@ func (f *downloadFlight) push(p []byte) error {
 	slot.data = append(slot.data, p...)
 	f.outstanding++
 	slot.sent = time.Now()
-	slot.received, slot.repairs = false, 0
+	slot.received, slot.repairs, slot.queued = false, 0, false
 	f.next++
 	if err := f.link.write(slot.data); err != nil {
 		return err
@@ -122,12 +125,21 @@ func (f *downloadFlight) push(p []byte) error {
 // Network credit and delivery credit are distinct. A packet waiting at
 // the client for an earlier TLS record no longer occupies the network,
 // but it stays inside the bounded reorder window until the app accepts it.
-func (f *downloadFlight) received(slot *downloadSegment, elapsed time.Duration) {
+func (f *downloadFlight) received(id uint64, elapsed time.Duration) {
+	slot := f.slot(id)
 	if slot.received {
 		return
 	}
 	slot.received = true
+	slot.queued = false
 	f.outstanding--
+	// The backoff already accounted for this flight. Applying its
+	// losses to the next round would repeat the decrease and add
+	// redundancy just as the link became capacity limited.
+	if id < f.track.recoverTo {
+		f.path.abandon(1, false)
+		return
+	}
 	f.path.delivered(elapsed, slot.repairs > 0)
 }
 
@@ -145,9 +157,9 @@ func (f *downloadFlight) replayMissing(stream func(uint64, []byte) error) error 
 	return nil
 }
 
-func (f *downloadFlight) acknowledge(a downloadAck) error {
+func (f *downloadFlight) acknowledge(a downloadAck) {
 	if a.seen >= f.next || a.delivered >= f.next {
-		return nil
+		return
 	}
 	if a.seen >= f.base {
 		seen := f.slot(a.seen)
@@ -156,6 +168,7 @@ func (f *downloadFlight) acknowledge(a downloadAck) error {
 			elapsed = time.Since(seen.sent)
 			if !a.at.IsZero() {
 				elapsed = a.at.Sub(seen.sent)
+				f.track.observe(f.path, a, seen.sent, f.next)
 			}
 			if a.seen <= 4 && !a.at.IsZero() {
 				f.initial.observe(f.path, a, seen)
@@ -168,18 +181,17 @@ func (f *downloadFlight) acknowledge(a downloadAck) error {
 				f.srtt = (7*f.srtt + elapsed) / 8
 			}
 		}
-		f.received(seen, elapsed)
+		f.received(a.seen, elapsed)
 		for history := a.history &^ 1; history != 0; history &= history - 1 {
 			off := uint64(bits.TrailingZeros64(history))
 			if off > a.seen-f.base {
 				break
 			}
-			f.received(f.slot(a.seen-off), 0)
+			f.received(a.seen-off, 0)
 		}
 	}
 	for f.base <= a.delivered {
-		slot := f.slot(f.base)
-		f.received(slot, 0)
+		f.received(f.base, 0)
 		f.base++
 	}
 	if f.base == f.next {
@@ -188,7 +200,7 @@ func (f *downloadFlight) acknowledge(a downloadAck) error {
 	// Repair a gap only after three later packets arrived. Count actual
 	// acknowledgements, not the distance of a single reordered packet.
 	if a.seen < f.base+3 {
-		return nil
+		return
 	}
 	base, stride := stripe(a.seen, f.path.expanded)
 	waitParity := f.path.lossy.Load() && f.next >= base+stride*groupWidth
@@ -206,19 +218,30 @@ func (f *downloadFlight) acknowledge(a downloadAck) error {
 		if later < 3 || slot.repairs >= 3 || slot.repairs > 0 && time.Since(slot.sent) < max(20*time.Millisecond, f.srtt+f.srtt/4) {
 			continue
 		}
-		slot.repairs++
-		slot.sent = time.Now()
-		// Repeat the first selective repair once. A second independent
-		// loss would otherwise delay the entire stream by another RTT.
-		if slot.repairs == 1 && !f.path.lossy.Load() {
-			if err := f.link.write(slot.data); err != nil {
-				return err
-			}
-		}
-		if err := f.link.write(slot.data); err != nil {
-			return err
+		f.queueRepair(id)
+	}
+}
+
+// Queue by sequence number so a large gap cannot send an unpaced burst
+// or keep the earliest missing record behind a later one. Slot ownership
+// remains with the sender. A late ACK cancels the queued repair for free.
+func (f *downloadFlight) queueRepair(id uint64) {
+	f.slot(id).queued = true
+	if f.repair == 0 || id < f.repair {
+		f.repair = id
+	}
+}
+
+func (f *downloadFlight) nextRepair() *downloadSegment {
+	if f.repair == 0 {
+		return nil
+	}
+	for f.repair = max(f.repair, f.base); f.repair < f.next; f.repair++ {
+		if slot := f.slot(f.repair); slot.queued {
+			return slot
 		}
 	}
+	f.repair = 0
 	return nil
 }
 
@@ -310,12 +333,6 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 		acks = nil
 		return nil
 	}
-	acknowledge := func(ack downloadAck) error {
-		if err := f.acknowledge(ack); err != nil {
-			return fallback()
-		}
-		return nil
-	}
 	if s.active.Load() {
 		ready = nil
 		f.link = &s.pipe
@@ -334,13 +351,26 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 		// A TLS write may have blocked longer than the packet timeout. Apply
 		// already queued acknowledgements before retiring a healthy UDP path.
 		for n := len(acks); n > 0 && acks != nil; n-- {
-			if err := acknowledge(<-acks); err != nil {
-				return err
-			}
+			f.acknowledge(<-acks)
 		}
 		var credit <-chan struct{}
 		var sendAt <-chan time.Time
-		if current != nil {
+		if slot := f.nextRepair(); slot != nil {
+			if wait := s.path.paceRepair(time.Now()); wait > 0 {
+				pace.Reset(wait)
+				sendAt = pace.C
+			} else {
+				slot.queued = false
+				slot.repairs++
+				slot.sent = time.Now()
+				if err := f.link.write(slot.data); err != nil {
+					if e := fallback(); e != nil {
+						return e
+					}
+				}
+				continue
+			}
+		} else if current != nil {
 			if len(data) > 0 {
 				if f.link == nil {
 					if err := stream(f.next, data); err != nil {
@@ -410,7 +440,7 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 			source = blocks
 		}
 		var timeout <-chan time.Time
-		if f.base < f.next {
+		if f.base < f.next && !f.slot(f.base).queued {
 			oldest := f.slot(f.base)
 			wait := f.timeout()
 			if oldest.received {
@@ -433,30 +463,29 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 			ready = nil
 			acks = s.acks
 		case ack := <-acks:
-			if err := acknowledge(ack); err != nil {
-				return err
-			}
+			f.acknowledge(ack)
 		case <-timeout:
 			oldest := f.slot(f.base)
 			if !oldest.received && oldest.repairs < 3 && f.srtt > 0 {
-				// Recover a short tail, even if a previous repair was lost.
-				// Never resend the whole flight on a timer.
+				// A large rate drop may erase the tail and leave no further
+				// selective feedback. Queue overdue gaps at the reduced rate.
 				now := time.Now()
-				sent := 0
-				for i := f.base; i < f.next && sent < 4; i++ {
+				queued := 0
+				limit := 4
+				end := f.next
+				if f.base < f.track.recoverTo {
+					limit = 64
+					end = f.track.recoverTo
+				}
+				for i := f.base; i < end && queued < limit; i++ {
 					seg := f.slot(i)
 					if seg.received || seg.repairs >= 3 || i != f.base && now.Sub(seg.sent) < f.timeout() {
 						continue
 					}
-					seg.sent = now
-					seg.repairs++
-					if f.link.write(seg.data) != nil {
-						sent = 0
-						break
-					}
-					sent++
+					f.queueRepair(i)
+					queued++
 				}
-				if sent > 0 {
+				if queued > 0 {
 					continue
 				}
 			}
