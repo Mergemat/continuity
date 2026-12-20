@@ -224,8 +224,9 @@ func (n *Native) openDownloads(ctx context.Context, path *flowPathConn, res *htt
 // socket. Concurrent opens still share a single probe budget.
 func (c *downloadClient) probe(recheck bool) {
 	now := int64(time.Since(c.link.since))
+	lease := c.expires.Load()
 	next := c.link.nextProbe.Load()
-	if c.closed.Load() || !recheck && now < c.expires.Load() || now < next || !c.link.nextProbe.CompareAndSwap(next, now+int64(datagramLease)) {
+	if c.closed.Load() || !recheck && now < lease || now < next || !c.link.nextProbe.CompareAndSwap(next, now+int64(datagramLease)) {
 		return
 	}
 	c.link.write(nil)
@@ -240,7 +241,9 @@ func (c *downloadClient) probe(recheck bool) {
 				return
 			case <-timer.C:
 			}
-			if c.expires.Load() > now || c.link.nextProbe.Load() != now+int64(datagramLease) {
+			// A recheck may start with an unexpired lease. Only new
+			// evidence of delivery can cancel its retries.
+			if c.expires.Load() > lease || c.link.nextProbe.Load() != now+int64(datagramLease) {
 				return
 			}
 			c.link.write(nil)

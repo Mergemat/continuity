@@ -364,6 +364,9 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 	// counter alone as proof. Ignore duplicate ACKs after switching.
 	var probe uint64
 	var bridged bool
+	// A fallback may itself stall. Test UDP at most once, and only
+	// after this stream has already confirmed datagram delivery.
+	var watchFallback, slowWrite, tried bool
 	var until, openingDeadline time.Time
 	feedback := func(a downloadAck) {
 		if probe != 0 {
@@ -379,14 +382,16 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 		f.acknowledge(a)
 	}
 	fallback := func() error {
+		watchFallback = !tried && f.path.history && f.confirmed > 0
 		s.path.abandon(f.outstanding, !f.isolatedGap())
 		f.outstanding = 0
 		if err := f.replayMissing(stream); err != nil {
 			return err
 		}
-		f.link = nil
 		f.releaseExtension()
-		f.slots = nil
+		// Discard the old rate sample, repair queue and parity stripe.
+		// A recovered flight starts at the next ordered record.
+		f = downloadFlight{next: f.next, base: f.next, path: s.path}
 		acks = nil
 		return nil
 	}
@@ -438,12 +443,36 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 		} else if current != nil {
 			if len(data) > 0 {
 				if f.link == nil {
-					if err := stream(f.next, data); err != nil {
+					n := len(data)
+					if slowWrite {
+						slowWrite, watchFallback, tried = false, false, true
+						now := time.Now()
+						if s.path.reserveOpeningRetry(now, 0, 1) {
+							// The same numbered bytes travel on TLS even if the
+							// probe is lost. Only an authenticated UDP receipt
+							// for this previously unsent ID can reopen the path.
+							var packet [downloadPrefix + downloadPayload]byte
+							n = min(n, downloadPayload)
+							binary.BigEndian.PutUint64(packet[:], f.next)
+							copy(packet[downloadPrefix:], data[:n])
+							if s.pipe.write(packet[:downloadPrefix+n]) == nil {
+								probe, until, acks = f.next, now.Add(time.Second), s.acks
+							}
+						}
+					}
+					var start time.Time
+					if watchFallback {
+						start = time.Now()
+					}
+					if err := stream(f.next, data[:n]); err != nil {
 						return err
+					}
+					if watchFallback && time.Since(start) >= maxYield {
+						slowWrite = true
 					}
 					f.next++
 					f.base = f.next
-					data = nil
+					data = data[n:]
 					continue
 				}
 				if f.room() {
@@ -505,16 +534,32 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 			source = blocks
 		}
 		var timeout <-chan time.Time
+		var behind uint64
 		early := false
 		if f.base < f.next && !f.slot(f.base).queued {
 			oldest := f.slot(f.base)
 			wait := f.timeout()
-			if oldest.received {
-				// The missing prefix is on TLS. Give it time to drain. Bound the
-				// wait even when the cumulative acknowledgement itself was lost.
-				wait = max(wait, 2*time.Second)
-			}
 			deadline := oldest.sent.Add(wait)
+			if oldest.received {
+				// Bound the wait for a TLS prefix or a lost cumulative ACK.
+				// The prefix does not suspend repairs of later datagrams.
+				deadline = oldest.sent.Add(max(wait, 2*time.Second))
+				if f.path.history && f.outstanding > 0 && f.srtt > 0 {
+					// Older gaps already have selective feedback. Check
+					// at most one ACK bitmap for a missing tail.
+					first := f.base + 1
+					if f.next-first > 64 {
+						first = f.next - 64
+					}
+					for id := first; id < f.next; id++ {
+						slot := f.slot(id)
+						if !slot.received && !slot.queued && slot.repairs < 3 && slot.sent.Add(wait).Before(deadline) {
+							deadline = slot.sent.Add(wait)
+							behind = id
+						}
+					}
+				}
+			}
 			if !openingDeadline.IsZero() && f.shortOpening() && f.srtt == 0 && oldest.repairs > 0 && !oldest.received && openingDeadline.Before(deadline) {
 				deadline = openingDeadline
 			}
@@ -542,6 +587,10 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 		case ack := <-acks:
 			feedback(ack)
 		case <-timeout:
+			if behind != 0 {
+				f.queueRepair(behind)
+				continue
+			}
 			if early {
 				now := time.Now()
 				delay := f.opening
@@ -569,13 +618,13 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 				continue
 			}
 			oldest := f.slot(f.base)
-			// Repeated records give no unambiguous RTT. Fill their gaps
-			// on the ordered stream and take fresh samples on later data.
-			if f.shortOpening() && f.srtt == 0 && oldest.repairs > 0 && f.outstanding > 0 {
-				if f.outstanding == int(f.next-f.firstUDP) {
-					// All opening copies disappeared. If the destination
-					// is waiting for a reply, duplicate one record on the
-					// measured path while TLS unblocks the application.
+			// A lost opening record can stop the application from requesting
+			// the body. Fill the gap on TLS. When all early retries vanished
+			// or a measured opening exhausted a timed repair, require proof
+			// that UDP works before using it for the body.
+			partial := f.path.history && f.next <= 5 && f.srtt > 0 && oldest.repairs > 0
+			if f.shortOpening() && oldest.repairs > 0 && f.outstanding > 0 && !oldest.received && (f.srtt == 0 || partial) {
+				if partial || f.outstanding == int(f.next-f.firstUDP) {
 					now := time.Now()
 					if current != nil || !s.path.history || !s.path.reserveOpeningRetry(now, f.outstanding, 1) || f.link.write(oldest.data) != nil {
 						if err := fallback(); err != nil {
@@ -594,11 +643,27 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 				}
 				continue
 			}
+			// One or two later receipts prove a gap but cannot trigger
+			// fast repair. Fill it once on TLS after a timed repair.
+			// Without a later receipt keep repairing on UDP, since
+			// the TLS writer may itself be blocked.
+			if !bridged && f.path.history && f.next <= stripePrefix+1 && f.next-f.base >= 2 && f.next-f.base <= 3 &&
+				f.outstanding == 1 && f.confirmed >= 3 && f.srtt > 0 && oldest.repairs > 0 && !oldest.received && len(data) == 0 {
+				bridged = true
+				f.path.abandon(1, false)
+				f.outstanding = 0
+				if err := f.replayMissing(stream); err != nil {
+					return err
+				}
+				continue
+			}
 			// One exhausted gap near startup can otherwise move a large
 			// response onto TLS. Require three confirmed later records.
 			// Keep the gap in the reorder window until cumulative feedback
 			// arrives. The TLS write releases credit without growing it.
-			if !bridged && f.path.history && f.next <= stripePrefix+1 && oldest.repairs >= 3 && !oldest.received &&
+			// Classify the missing record, even if a fast source has
+			// already sent the rest of the opening window.
+			if !bridged && f.path.history && f.base <= stripePrefix && oldest.repairs >= 3 && !oldest.received &&
 				int(f.next-f.base)-f.outstanding >= 3 {
 				if err := stream(f.base, oldest.data[downloadPrefix:]); err != nil {
 					return err
@@ -610,9 +675,6 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 				f.path.abandon(1, false)
 				continue
 			}
-			// A partial opening already sent two copies of each record.
-			// After a failed timed repair, fill the gap over TLS now.
-			partial := f.path.history && f.next <= 5 && f.srtt > 0 && oldest.repairs > 0
 			if !partial && !oldest.received && oldest.repairs < 3 && f.srtt > 0 {
 				// A large rate drop may erase the tail and leave no further
 				// selective feedback. Queue overdue gaps at the reduced rate.

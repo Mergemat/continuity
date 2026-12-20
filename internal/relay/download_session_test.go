@@ -260,9 +260,15 @@ func TestDownloadRecheckBudget(t *testing.T) {
 		if sent.Load() != 1 {
 			t.Fatal(sent.Load())
 		}
+		// A lease from before the withheld grant cannot acknowledge this check.
+		time.Sleep(501 * time.Millisecond)
+		if sent.Load() != 2 {
+			t.Fatal("missing retry", sent.Load())
+		}
+		c.expires.Store(int64(time.Since(link.since) + sessionIdle/2))
 		time.Sleep(datagramLease)
 		c.probe(true)
-		if sent.Load() != 2 {
+		if sent.Load() != 3 {
 			t.Fatal(sent.Load())
 		}
 	})
