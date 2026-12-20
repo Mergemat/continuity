@@ -26,6 +26,7 @@ const (
 )
 
 type flowPathConn struct {
+	checks    int // Active grant checks, under flowClient.gate.
 	downloads *downloadClient
 	h         *http.ClientConn
 	upload    *backlog
@@ -35,6 +36,7 @@ type flowPathConn struct {
 	probe     *flowProbe
 	quiet     *time.Timer
 	lastReply time.Time
+	slowAt    time.Time
 	grantRTT  atomic.Int64
 	serving   atomic.Int64
 	users     int // Application owners from selection through shutdown, under flowClient.gate.
@@ -50,6 +52,7 @@ type flowClient struct {
 	index     int
 	failed    error
 	retry     time.Time
+	refreshed time.Time
 }
 
 func newFlowNative(parent context.Context, c NativeConfig, cfg *tls.Config, index int) (*Native, error) {
@@ -202,10 +205,17 @@ func (n *Native) acquireFlow(ctx context.Context, probe bool) (*flowPathConn, er
 				return nil, err
 			}
 			f.live.users++
+		} else {
+			f.live.checks++
 		}
 		path := f.live
 		<-f.gate
 		if probe {
+			defer func() {
+				f.gate <- struct{}{}
+				path.checks--
+				<-f.gate
+			}()
 			check, cancel := context.WithTimeout(ctx, 6*time.Second)
 			defer cancel()
 			if err := n.checkGrant(check, path); err != nil {
@@ -368,6 +378,7 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
 	var sink io.Writer = c
+	var receiveErr error
 	if packets != nil && res.Header.Get(datagramHeader) != "" {
 		stopPackets := n.startDatagrams(ctx, path, res, packets, c)
 		defer stopPackets()
@@ -377,10 +388,17 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 		}
 		ordered, stopPackets := inbox.start(ctx, c)
 		sink = ordered
-		defer stopPackets()
+		defer func() {
+			stopPackets()
+			if receiveErr != nil && ordered.slowFailure() {
+				path.mu.Lock()
+				path.slowAt = time.Now()
+				path.mu.Unlock()
+			}
+		}()
 	}
-	if err := receiveFlow(trafficReader{res.Body, n, path, true}, sink, udp, true); err != nil {
-		return err
+	if receiveErr = receiveFlow(trafficReader{res.Body, n, path, true}, sink, udp, true); receiveErr != nil {
+		return receiveErr
 	}
 	// A peer FIN leaves the upload open. Continue to observe a stream reset.
 	var tail [1]byte

@@ -535,3 +535,33 @@ func TestDownloadShortPath(t *testing.T) {
 		})
 	}
 }
+
+func TestSlowMixedDownload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := downloadReceiver{local: io.Discard}
+		for i := range 9 {
+			if i != 0 {
+				time.Sleep(500 * time.Millisecond)
+			}
+			_, err := r.Write(append(binary.BigEndian.AppendUint64(nil, uint64(i+1)), make([]byte, 8192)...))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if r.slowFailure() {
+			t.Fatal("TLS alone is insufficient")
+		}
+		r.highest = 1
+		if !r.slowFailure() {
+			t.Fatal("missed slow mixed response")
+		}
+		r.orderedBytes = 1000000
+		if r.slowFailure() {
+			t.Fatal("fast response marked slow")
+		}
+		r.orderedBytes = 1
+		if r.slowFailure() {
+			t.Fatal("idle stream marked slow")
+		}
+	})
+}

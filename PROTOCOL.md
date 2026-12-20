@@ -12,6 +12,10 @@ The client sends `HEAD /flow` with `Continuity-Flow: 2`. Optional `Continuity-UD
 
 A health check repeats the authenticated HEAD on the existing connection. It opens no destination.
 
+When a numbered download fails after both UDP and TLS delivered records, the client can mark the connection for replacement. This requires at least 64 KiB of numbered TLS data, at least four seconds between TLS writes in total and fewer than 128 bytes per millisecond of measured wait. The client excludes time spent writing to the application on the TLS reader and counts at most one second per interval.
+
+Only a new destination arriving within 15 seconds can trigger the replacement. The old connection must be idle, with no grant check or draining connection. The client allows one attempt per 30 seconds and gives the same gateway up to 1.5 seconds for a fresh authenticated connection with the same permissions. A network timeout leaves the original available. A rejected grant fails the new request. The client never resends the failed request.
+
 ## Opening a destination
 
 The client opens a streaming `POST /flow` with the same capability headers. A single Go `http.ClientConn` owns the session. No proxy environment variables or redirects are used. The first reliable record has a 20-byte payload.

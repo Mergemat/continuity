@@ -356,3 +356,62 @@ func TestRecoveryRetainsPendingOpen(t *testing.T) {
 		t.Fatal("replayed or replaced a pending OPEN")
 	}
 }
+
+func TestRefreshSlowPath(t *testing.T) {
+	f := newFixture(t, 4, nil)
+	f.check(t)
+	client := f.client
+	flow := client.flow
+	old := flow.live
+	acquire := func() *flowPathConn {
+		t.Helper()
+		p, err := client.acquireFlow(t.Context(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	hold := acquire()
+	old.slowAt = time.Now()
+	peer := acquire()
+	if hold != old || peer != old {
+		t.Fatal("replaced an owned connection")
+	}
+	flow.releasePath(hold)
+	flow.releasePath(peer)
+	if err := client.Check(t.Context()); err != nil || flow.live != old {
+		t.Fatal("health check switched paths", err)
+	}
+	fresh := acquire()
+	flow.releasePath(fresh)
+	if fresh == old || f.handshakes.Load() != 2 || f.dials.Load() != 0 {
+		t.Fatal("expected only a new grant")
+	}
+	fresh.slowAt = time.Now()
+	next := acquire()
+	flow.releasePath(next)
+	if next != fresh || f.handshakes.Load() != 2 {
+		t.Fatal("ignored cooldown")
+	}
+	c := startFlow(t.Context(), client, false)
+	defer c.Close()
+	if err := roundTrip(c, 256); err != nil || f.dials.Load() != 1 {
+		t.Fatal(err, f.dials.Load())
+	}
+}
+
+func TestRefreshSlowPathDenial(t *testing.T) {
+	var calls atomic.Int64
+	f := fixtureWithHello(t, listenTest(t), 4, nil, func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		if calls.Add(1) > 1 {
+			return nil, ErrDenied
+		}
+		return nil, nil
+	})
+	f.check(t)
+	old := f.client.flow.live
+	old.slowAt = time.Now()
+	if path, err := f.client.acquireFlow(t.Context(), false); err == nil || path != nil || f.dials.Load() != 0 {
+		t.Fatal("submitted a destination after denied authentication")
+	}
+}

@@ -23,8 +23,14 @@ func (n *Native) recoverStall(ctx context.Context) error {
 	old := f.live
 	// An unanswered first OPEN owns the socket even before it is
 	// serving a stream. Keep it on the original path through release.
-	if f.draining != nil || old.users == 0 {
+	if f.draining != nil {
 		return nil
+	}
+	if old.users == 0 {
+		if old.checks != 0 {
+			return nil
+		}
+		return n.refreshSlowPath(ctx, old)
 	}
 	old.mu.Lock()
 	p := old.probe
@@ -87,4 +93,42 @@ func (f *flowClient) releasePath(path *flowPathConn) {
 		f.draining = nil
 		path.h.Close()
 	}
+}
+
+// Only an unsubmitted destination can replace a slow idle session. The
+// caller owns f.gate. Keep the authenticated original if the candidate
+// times out, and never retry a destination or relax admission checks.
+func (n *Native) refreshSlowPath(ctx context.Context, old *flowPathConn) error {
+	f := n.flow
+	old.mu.Lock()
+	failed := old.slowAt
+	old.slowAt = time.Time{}
+	old.mu.Unlock()
+	if failed.IsZero() || time.Since(failed) >= sessionIdle || time.Since(f.refreshed) < 2*sessionIdle {
+		return nil
+	}
+	f.refreshed = time.Now()
+	dial, cancel := context.WithTimeout(ctx, recoveryBudget/2)
+	defer cancel()
+	stop := context.AfterFunc(f.ctx, cancel)
+	defer stop()
+	fresh, err := n.dialFlow(dial, f.addresses[0])
+	if ctx.Err() != nil || f.ctx.Err() != nil {
+		if fresh != nil {
+			fresh.h.Close()
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return net.ErrClosed
+	}
+	if err != nil {
+		if pathUnavailable(err) {
+			return nil
+		}
+		return err
+	}
+	f.live = fresh
+	old.h.Close()
+	return nil
 }

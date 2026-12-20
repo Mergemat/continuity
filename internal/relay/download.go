@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/Mergemat/continuity/internal/flowwire"
 )
@@ -34,6 +35,11 @@ type downloadReceiver struct {
 	pipe        *downloadPipe
 	ended       bool
 	failed      error
+	// Written only by the TLS reader. Measure the wait between reads,
+	// excluding writes to the application and capping idle intervals.
+	orderedBytes uint64
+	lastWrite    time.Time
+	readWait     time.Duration
 	// Only the UDP reader updates receipt history.
 	highest, history uint64
 	ack              [ackSize]byte
@@ -126,6 +132,12 @@ func (r *downloadReceiver) accept(p []byte, packet bool) (uint64, error) {
 }
 
 func (r *downloadReceiver) Write(data []byte) (int, error) {
+	if len(data) > downloadPrefix {
+		if !r.lastWrite.IsZero() {
+			r.readWait += min(time.Since(r.lastWrite), time.Second)
+		}
+		r.orderedBytes += uint64(len(data) - downloadPrefix)
+	}
 	delivered, err := r.accept(data, false)
 	if err != nil {
 		return 0, err
@@ -139,7 +151,15 @@ func (r *downloadReceiver) Write(data []byte) (int, error) {
 			link.write(ack[:])
 		}
 	}
+	r.lastWrite = time.Now()
 	return len(data), nil
+}
+
+// Called after both readers stop. A failed transfer needs evidence of
+// delivery on both channels followed by prolonged slow TLS progress.
+func (r *downloadReceiver) slowFailure() bool {
+	return r.highest != 0 && r.orderedBytes >= 64<<10 && r.readWait >= 4*time.Second &&
+		r.orderedBytes < uint64(r.readWait/time.Millisecond)*128
 }
 
 func (r *downloadReceiver) CloseWrite() error {
