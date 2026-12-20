@@ -411,3 +411,86 @@ func TestUnavailableIPv6(t *testing.T) {
 		t.Fatal("unexpected extra gateway session or destination")
 	}
 }
+
+// Simulate a route that silently drops all replies after a successful grant.
+// The gateway can still receive the OPEN, so retrying it would be unsafe.
+type silentListener struct {
+	net.Listener
+	drop atomic.Bool
+}
+
+func (l *silentListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return silentConn{c, &l.drop}, nil
+}
+
+type silentConn struct {
+	net.Conn
+	drop *atomic.Bool
+}
+
+func (c silentConn) Write(b []byte) (int, error) {
+	if c.drop.Load() {
+		return len(b), nil
+	}
+	return c.Conn.Write(b)
+}
+
+func TestSilentPathRecovery(t *testing.T) {
+	l := &silentListener{Listener: listenTest(t)}
+	f := fixtureOn(t, l, 16, nil)
+	f.check(t)
+	l.drop.Store(true)
+	old := f.client.flow.live
+	a := startFlow(t.Context(), f.client, false)
+	defer a.Close()
+	a.SetDeadline(time.Now().Add(11 * time.Second))
+	start := time.Now()
+	if err := roundTrip(a, 128); err == nil || old.h.Err() == nil {
+		t.Fatalf("dead path still in use after %v: %v", time.Since(start), err)
+	}
+	t.Log("silent path retired after", time.Since(start))
+	l.drop.Store(false)
+	b := startFlow(t.Context(), f.client, false)
+	defer b.Close()
+	if err := roundTrip(b, 100); err != nil {
+		t.Fatal(err)
+	}
+	if f.handshakes.Load() != 2 || f.dials.Load() != 2 {
+		t.Fatalf("unexpected handshakes %d or dials %d", f.handshakes.Load(), f.dials.Load())
+	}
+}
+
+// A healthy gateway still answers HEAD while it is waiting on the origin.
+func TestSlowOriginKeepsPath(t *testing.T) {
+	f := newFixture(t, 4, func(ctx context.Context, dst netip.AddrPort, udp bool) (io.ReadWriteCloser, error) {
+		if !udp {
+			select {
+			case <-time.After(3500 * time.Millisecond):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return echoDial(ctx, dst, udp)
+	})
+	f.check(t)
+	fast := startFlow(t.Context(), f.client, true)
+	defer fast.Close()
+	if err := roundTrip(fast, 100); err != nil {
+		t.Fatal(err)
+	}
+	slow := startFlow(t.Context(), f.client, false)
+	defer slow.Close()
+	if err := roundTrip(slow, 64); err != nil {
+		t.Fatal(err)
+	}
+	if err := roundTrip(fast, 100); err != nil {
+		t.Fatal(err)
+	}
+	if f.handshakes.Load() != 1 || f.dials.Load() != 2 {
+		t.Fatal("slow origin displaced another flow")
+	}
+}

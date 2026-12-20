@@ -9,16 +9,20 @@ import (
 	"github.com/Mergemat/continuity/internal/flowwire"
 )
 
-func writeFlow(w io.Writer, cover *flowwire.Cover, b []byte, n int) error {
+// Keep the entire pending wave under the connection window, including
+// OPENs and padding. The number of local reads is not a protocol boundary.
+const pendingWindow = 4 << 10
+
+func writeFlow(w io.Writer, cover *flowwire.Cover, b []byte, n int) (int, error) {
 	data, err := flowwire.Seal(b, n, min(len(b), cover.Size(n+flowwire.Header)))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	sent, err := w.Write(data)
 	if err == nil && sent != len(data) {
-		return io.ErrShortWrite
+		return sent, io.ErrShortWrite
 	}
-	return err
+	return sent, err
 }
 
 func sendFlow(ctx context.Context, src io.Reader, dst io.Writer, cover *flowwire.Cover, udp bool, ctl *http.ResponseController, ready <-chan struct{}) error {
@@ -27,12 +31,18 @@ func sendFlow(ctx context.Context, src io.Reader, dst io.Writer, cover *flowwire
 		size = flowwire.Header + flowwire.MaxPacket + 1
 	}
 	b := make([]byte, size)
+	remaining := pendingWindow
 	for {
-		// Limit early data until the gateway has admitted this stream. Even
-		// a full wave of concurrent opens must fit inside the connection window.
+		if ready != nil {
+			select {
+			case <-ready:
+				ready = nil
+			default:
+			}
+		}
 		payload := b[flowwire.Header:]
-		if ready != nil && !udp {
-			payload = payload[:flowwire.MaxPacket]
+		if ready != nil && !udp && remaining > flowwire.Header {
+			payload = payload[:remaining-flowwire.Header]
 		}
 		n, err := src.Read(payload)
 		if n > 0 {
@@ -44,8 +54,26 @@ func sendFlow(ctx context.Context, src io.Reader, dst io.Writer, cover *flowwire
 					return e
 				}
 			}
-			if e := writeFlow(dst, cover, b, n); e != nil {
+			// Hold one local read when the window is full. Always read UDP
+			// whole, even if the next datagram may not fit yet.
+			if ready != nil && n+flowwire.Header > remaining {
+				select {
+				case <-ready:
+					ready = nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			record := b
+			if ready != nil {
+				record = b[:min(remaining, len(b))]
+			}
+			sent, e := writeFlow(dst, cover, record, n)
+			if e != nil {
 				return e
+			}
+			if ready != nil {
+				remaining -= sent
 			}
 			if ctl != nil {
 				if e := ctl.Flush(); e != nil {
@@ -54,14 +82,6 @@ func sendFlow(ctx context.Context, src io.Reader, dst io.Writer, cover *flowwire
 				if e := ctl.SetWriteDeadline(time.Time{}); e != nil {
 					return e
 				}
-			}
-		}
-		if n > 0 && ready != nil {
-			select {
-			case <-ready:
-				ready = nil
-			case <-ctx.Done():
-				return ctx.Err()
 			}
 		}
 		if err == io.EOF && !udp {

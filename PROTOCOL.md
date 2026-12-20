@@ -21,7 +21,7 @@ The client opens a streaming `POST /flow` with the same capability headers. A si
 | 2 | 2 | Destination port in network byte order |
 | 4 | 16 | IPv6 address or IPv4 followed by 12 zero bytes |
 
-The gateway checks each request against the device certificate, destination policy, and available capacity before dialing. It sends status 200 with `Continuity-Flow: 2` after opening the destination. The client can send one reliable record of up to 2,048 payload bytes alongside OPEN. It waits for the response before sending more, keeping connection credit available for other destinations. It never retries a submitted OPEN or replays application bytes.
+The gateway checks each request against the device certificate, destination policy, and available capacity before dialing. It sends status 200 with `Continuity-Flow: 2` after opening the destination. While awaiting the response, the client may send up to 4,096 bytes of records after OPEN, including headers and padding. TCP reads may span multiple records. A UDP packet that does not fit waits intact for admission. It never retries a submitted OPEN or replays application bytes.
 
 ## Moving data
 
@@ -29,7 +29,7 @@ Every record starts with two unsigned 16-bit network-order integers. The first c
 
 - TCP bytes arrive in order. A clean request EOF ends the upload. The server sends a four-byte FIN record (total length 4, payload length 0) before a clean download half-close. This lets the client finish its upload. An incomplete record fails the stream.
 - Each UDP packet occupies one record, up to 2,048 payload bytes. Transport retransmissions preserve order and can delay newer packets. All streams share TCP loss recovery, including flows to unrelated destinations.
-- Each direction uses a 2 MiB per-stream receive window within an 8 MiB connection window. A pending stream can send one early record. This prevents a busy upload from using all the connection credit while other destinations wait for admission.
+- Each direction uses a 2 MiB per-stream receive window within an 8 MiB connection window. Even 1,024 pending streams use at most 4.25 MiB including OPEN records. This leaves connection credit for other traffic during a burst of new destinations.
 - The Linux listener requests BBR for its own sockets. If the host does not provide BBR, the kernel keeps its configured default. No system-wide settings change.
 
 ## Observable metadata
@@ -40,7 +40,9 @@ The IP address, port, opening TLS parameters, encrypted record sizes, traffic ti
 
 ## Admission and reconnects
 
-Admission uses memory and descriptor limits with an upper bound of 1,024 active flows. Device limits also apply across connections. Busy or denied destinations fail independently. A lost TCP connection ends all its streams. The next new destination can open a replacement connection. Existing TCP streams cannot migrate to a replacement.
+Admission uses memory and descriptor limits with an upper bound of 1,024 active flows. Device limits also apply across connections. Busy or denied destinations fail independently. If an OPEN has no response after three seconds, the client checks the gateway on the same connection. Concurrent stalled opens share a single outstanding check. A five-second timeout of that check while the OPEN is still pending closes the unresponsive connection. Neither a slow destination alone nor cancellation by the caller triggers a reset. Idle connections generate no periodic Flow checks.
+
+A lost TCP connection ends all its streams. The next new destination can open a replacement connection. Existing TCP streams cannot migrate to a replacement.
 
 A client may configure `alternate_remote` for the other address family on the same port. A missing route, refused connection or timeout on the first address allows trying the other family. With two addresses the first gets 1.5 seconds. The core remembers the working family for reconnects. Certificate and authorization errors stop the attempt. Both IPs need to appear in the gateway certificate.
 

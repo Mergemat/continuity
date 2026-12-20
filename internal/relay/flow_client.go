@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -24,9 +25,10 @@ const (
 )
 
 type flowPathConn struct {
-	h     *http.ClientConn
-	addr  string
-	cover *flowwire.Cover
+	h        *http.ClientConn
+	addr     string
+	cover    *flowwire.Cover
+	checking atomic.Bool
 }
 
 type flowClient struct {
@@ -111,7 +113,7 @@ func (n *Native) dialFlow(ctx context.Context, addr netip.AddrPort) (*flowPathCo
 	if err != nil {
 		return nil, err
 	}
-	path := &flowPathConn{h, addr.String(), flowwire.NewCover()}
+	path := &flowPathConn{h: h, addr: addr.String(), cover: flowwire.NewCover()}
 	if err := n.checkGrant(ctx, path); err != nil {
 		h.Close()
 		return nil, err
@@ -136,6 +138,28 @@ func (n *Native) checkGrant(ctx context.Context, path *flowPathConn) error {
 		return ErrDenied
 	}
 	return n.installPortHeaders(res.Header)
+}
+
+// A lost route can leave TCP apparently connected long after every OPEN
+// stops receiving replies. Check the gateway independently of the destination.
+// Only a timeout of this check may retire the shared socket. Never replay
+// an OPEN, and send nothing extra on idle sessions or fast opens.
+func (n *Native) openStream(path *flowPathConn, req *http.Request) (*http.Response, error) {
+	ctx, stop := context.WithCancel(req.Context())
+	defer stop()
+	watchdog := time.AfterFunc(3*time.Second, func() {
+		if ctx.Err() != nil || !path.checking.CompareAndSwap(false, true) {
+			return
+		}
+		defer path.checking.Store(false)
+		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := n.checkGrant(probe, path); err != nil && probe.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+			path.h.Close()
+		}
+	})
+	defer watchdog.Stop()
+	return path.h.RoundTrip(req)
 }
 
 // One authenticated connection per active profile. Only new destinations
@@ -257,7 +281,7 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 	go func() {
 		var b [256]byte
 		copy(b[flowwire.Header:], open[:])
-		err := writeFlow(writer, path.cover, b[:], len(open))
+		_, err := writeFlow(writer, path.cover, b[:], len(open))
 		if err == nil {
 			err = sendFlow(ctx, c, writer, path.cover, udp, nil, ready)
 		}
@@ -273,7 +297,7 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 		reader.Close()
 		<-done
 	}()
-	res, err := path.h.RoundTrip(req)
+	res, err := n.openStream(path, req)
 	if err != nil {
 		return err
 	}
