@@ -1,48 +1,54 @@
 # Continuity
 
-Run a VPN on your Linux VPS and connect from [Celare](https://github.com/Mergemat/celare) on macOS.
-Continuity runs the gateway and the Mac packet engine. Celare handles the menu bar, routes and DNS.
+Continuity runs the VPN gateway on your server and the packet engine on your Mac. **Flow/1** is the protocol between them. Celare owns the menu, profiles, and system routes.
 
-[![CI](https://github.com/Mergemat/continuity/actions/workflows/ci.yml/badge.svg)](https://github.com/Mergemat/continuity/actions/workflows/ci.yml)
-[Download](https://github.com/Mergemat/continuity/releases/latest) · [Setup guide](INSTALL.md) · [How it works](EXCHANGE.md)
+This branch is experimental. Both ends must run Flow/1. Released Celare profiles and Continuity 0.2 gateways use a different protocol. Keep your current VPN installed while testing.
 
-## Pair your VPS
+## Try it locally
 
-1. On your Mac, install [Celare 0.4.0+](https://github.com/Mergemat/celare/releases/latest) with `brew install --cask mergemat/tap/celare`.
-2. In Celare, choose **+ → Set up Continuity**, enter your VPS IP or SSH alias and click **Pair VPS**.
-3. After the HTTPS test, right-click **My VPS** to [try it for a minute](INSTALL.md#try-it-with-rollback) if connected. Otherwise, select it and click **Connect**.
-
-You’ll need macOS 14+, a Linux VPS with root SSH access, Python 3.8+ and systemd 247+.
-Allow TCP and UDP on port 8443. Celare can install Continuity through Homebrew.
-Your private keys stay on their own machines. Pairing leaves your current VPN connected.
-
-In **Advanced**, choose **All public ports** for apps beyond web browsing.
-If your new VPS has both IPv4 and IPv6, you can [pair both addresses](INSTALL.md#one-profile-for-ipv4-and-ipv6).
-Your [Celare rules](INSTALL.md#routing-and-dns) apply by default. Choose **My rules** in Celare 0.4.1 or later to keep blocks and direct routes.
-
-Prefer Terminal? Replace `YOUR_VPS` with your SSH host.
+With Go 1.27.5, Make, and Python 3, run the following from the repository root.
 
 ```sh
-brew install mergemat/tap/continuity
-continuity setup root@YOUR_VPS --all-ports
+make test
 ```
 
-[Try it with rollback](INSTALL.md#try-it-with-rollback) · [Update](INSTALL.md#update-the-mac-core) · [What a provider can see](PRIVACY.md)
+This builds the binaries, tests TCP and UDP, drops packets during a transfer, and pairs a temporary device with a loopback gateway. On macOS it also starts the managed core and checks its connection twice. The tests leave system routes and DNS alone.
 
-## What to expect
+## Verify a real gateway
 
-Choose [Session](SESSION.md) in Celare 0.4.8+ to carry proxied apps and DNS over one padded TLS connection.
-Right-click your profile and choose **Transport → Session · One connection**. Both ends need Continuity 0.2.9+.
-The gateway IP, timing and traffic volume [remain visible](PRIVACY.md).
+Run `make build` on both hosts. The commands below use `dist/flow/continuity`. Use an empty private directory on each host for the files you create.
 
-The default [Exchange protocol](EXCHANGE.md) uses HTTP/3 and HTTP/2 to resume interrupted streams.
-With Celare 0.4.4+ and the [updated Mac core](INSTALL.md#update-the-mac-core), a download can
-continue when you change networks. The new network must reach the same gateway.
-Continuity requires a matching client and gateway. Xray links and mobile clients are unsupported.
+1. On the server, run `continuity identity gateway 203.0.113.8` with your actual server IP. For dual stack, pass both IPs separated by a comma.
+2. On the Mac, run `continuity identity device 127.0.0.1`.
+3. Transfer `device.pem` to the server and `gateway.pem` to the Mac through a trusted channel. Keep each `.key` on the host that created it. Certificates expire after 90 days.
 
-The packet integration is experimental. There is no kill switch or independent security audit.
-A gateway restart ends open sessions. The paired certificates expire after 90 days.
+Save this as `gateway.json` on the server. Allow inbound UDP on the chosen port and run `continuity serve gateway.json` from that directory.
 
-[Manual install](MANUAL.md) · [Gateway policies](GATEWAY.md) · [Packet core](PACKET.md) · [Build and test](DEVELOPMENT.md) · [Measurements](tools/packet-lab/README.md)
+```json
+{
+  "listen": "0.0.0.0:8443",
+  "identity": "gateway",
+  "devices": [{"certificate": "device.pem", "udp": true}]
+}
+```
 
-[GPL-3.0-or-later](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES)
+On the Mac, save this as `client.json`, replace the example IP, and run `continuity check client.json`.
+
+```json
+{
+  "remote": "203.0.113.8:8443",
+  "identity": "device",
+  "server_certificate": "gateway.pem",
+  "udp": true
+}
+```
+
+`Flow/1 gateway verified` means the two peers authenticated and agreed on permissions. This check leaves routing unchanged. A system tunnel requires a compatible supervisor to pass a packet device or routed sockets to `continuity-core`.
+
+The example allows public TCP ports 80 and 443 and UDP port 443. To add destination ports, set `tcp_ports` or `udp_ports` on the device entry, for example `"tcp_ports": "22,8000-8100"`, and `"extended_ports": true` on the client. Port 53 is reserved for the local resolver.
+
+## What a network observer can see
+
+The client and gateway exchange encrypted records over HTTP/3. A provider can still see the gateway IP, QUIC traffic, timing, and volume. Padding has a bounded cost. It cannot guarantee that traffic is indistinguishable from browsing. The gateway sees destination addresses. Use application encryption such as HTTPS for the onward connection.
+
+[Flow/1 wire format and failure behavior](PROTOCOL.md) · [GPL-3.0-or-later](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES)

@@ -2,9 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, flow]
   pull_request:
-  workflow_call:
 
 permissions:
   contents: read
@@ -41,37 +40,5 @@ jobs:
       - name: Check Go dependencies for known vulnerabilities
         if: matrix.runner != 'ubuntu-24.04-arm'
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
-      - name: Smoke test native commands
-        run: |
-          make build
-          ./dist/continuity --version
-          ./dist/continuity-check --version
-      - name: Install the gateway on a private loopback address and test both transports
-        if: runner.os == 'Linux'
-        env:
-          RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: bash tools/release/test-gateway.sh
-      - name: Vet and run race tests with loopback recovery
-        run: GOFLAGS=-p=1 UDP_RETRY_LIVE=1 make test
-      - name: Check out the Celare compatibility fixture
-        if: runner.os == 'macOS'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: Mergemat/celare
-          ref: 65b12f73b55c3cf8312ba61622a14540c034d6e0
-          persist-credentials: false
-          path: .integration/celare
-      - name: Test managed sessions, device grants and failover with Celare
-        if: runner.os == 'macOS'
-        working-directory: .integration/celare
-        run: sh docs/test-packet-core.sh "$GITHUB_WORKSPACE"
-      - name: Pair an isolated Mac profile with the Celare CLI
-        if: runner.os == 'macOS'
-        run: |
-          (cd .integration/celare && go build -ldflags="-X github.com/Mergemat/celare/internal/cli.Version=0.4.8" -o "$RUNNER_TEMP/celare" ./cmd/celare)
-          CONTINUITY_CELARE_BINARY="$RUNNER_TEMP/celare" go test -race -count=1 -run '^TestCelareCLIIntegration$' ./internal/setup
-      - name: Exercise the archive build before tagging
-        if: runner.os == 'macOS' && github.ref_type != 'tag'
-        run: |
-          make release VERSION=0.0.0-ci
-          sh tools/release/verify.sh 0.0.0-ci dist
+      - name: Test Flow and verify the built binaries on loopback
+        run: make test

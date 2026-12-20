@@ -13,8 +13,6 @@ import (
 	"net"
 	"os"
 	"os/signal"
-	"strconv"
-	"strings"
 	"syscall"
 
 	"github.com/Mergemat/continuity/internal/buildinfo"
@@ -34,21 +32,6 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-}
-
-// Celare-managed sessions size themselves from the Mac. A manually
-// configured limit still takes precedence over automatic sizing.
-func flowLimit(configured int, managed bool) (int, error) {
-	if configured == 0 {
-		if managed {
-			return capacity.Current(), nil
-		}
-		return 12, nil
-	}
-	if configured < 1 || configured > capacity.Max {
-		return 0, errors.New("invalid flow limit")
-	}
-	return configured, nil
 }
 
 func run(ctx context.Context, args []string) error {
@@ -82,10 +65,14 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	cfg.Managed = control != nil
-	cfg.Limit, err = flowLimit(cfg.Limit, cfg.Managed)
-	if err != nil {
-		return err
+	if cfg.Interface == "" {
+		return errors.New("packet core requires a physical interface")
+	}
+	if cfg.Limit == 0 {
+		cfg.Limit = capacity.Current()
+	}
+	if cfg.Limit < 1 || cfg.Limit > capacity.Max {
+		return errors.New("invalid flow limit")
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -105,81 +92,33 @@ func run(ctx context.Context, args []string) error {
 		dev.Close()
 		return err
 	}
-	var h packet.Handler = n
-	var updates uplinkControl
-	verify := n.Check
-	if control != nil && os.Getenv("CONTINUITY_MANAGED_REBIND") == "1" {
-		if r := relay.EnableRoaming(ctx, n); r != nil {
-			h, verify, updates = r, r.Check, r
-			defer r.Close()
-		}
-	}
-	if updates == nil {
-		defer n.Close()
-	}
+	defer n.Close()
 	if control == nil {
-		if cfg.Session || cfg.Extended || cfg.UDPStream || cfg.UDPRetry {
-			if err := n.Check(ctx); err != nil {
-				dev.Close()
-				return err
-			}
+		if err := n.Check(ctx); err != nil {
+			dev.Close()
+			return err
 		}
 		return packet.Serve(ctx, dev, n, cfg.Limit)
 	}
-	return manage(ctx, cancel, control, os.Stdout, verify, updates, func(ready func()) error {
+	return manage(ctx, cancel, control, os.Stdout, n.Check, func(ready func()) error {
 		if flows {
-			return flowbridge.ServeReady(ctx, bridge, h, cfg.Limit, ready)
+			return flowbridge.ServeReady(ctx, bridge, n, cfg.Limit, ready)
 		}
-		return packet.ServeReady(ctx, dev, h, cfg.Limit, ready)
+		return packet.ServeReady(ctx, dev, n, cfg.Limit, ready)
 	})
 }
 
-type uplinkControl interface {
-	Prepare(context.Context, string, int, string) error
-	Commit() error
-	Abort()
-}
-
-// The inherited pipe accepts one bounded command at a time. It cannot
-// carry new credentials, ports, route rules or alternate gateway IPs.
-func changeUplink(ctx context.Context, c uplinkControl, line string) string {
-	switch line {
-	case "abort":
-		c.Abort()
-		return "continuity-aborted-v1"
-	case "commit":
-		if c.Commit() == nil {
-			return "continuity-committed-v1"
-		}
-	default:
-		f := strings.Split(line, " ")
-		if len(f) == 4 && f[0] == "prepare" && f[1] != "" && f[3] != "" {
-			if i, e := strconv.Atoi(f[2]); e == nil && i > 0 && f[2] == strconv.Itoa(i) && c.Prepare(ctx, f[1], i, f[3]) == nil {
-				return "continuity-prepared-v1"
-			}
-		}
-	}
-	c.Abort()
-	return "continuity-rejected-v1"
-}
-
-// stdin also carries the parent lifetime. Older supervisors see exactly
-// the original handshake unless they explicitly opt into the new one.
-func manage(ctx context.Context, cancel context.CancelFunc, control *bufio.Scanner, out io.Writer, verify func(context.Context) error, updates uplinkControl, serve func(func()) error) error {
+func manage(ctx context.Context, cancel context.CancelFunc, control *bufio.Scanner, out io.Writer, verify func(context.Context) error, serve func(func()) error) error {
 	version := "continuity-ready-v1"
-	if updates != nil {
-		version = "continuity-ready-v2"
-	}
-	commands := make(chan string, 1)
+	commands := make(chan struct{}, 1)
 	go func() {
 		defer cancel()
 		for control.Scan() {
-			command := control.Text()
-			if len(command) > 96 || command != "check" && (updates == nil || command != "commit" && command != "abort" && !strings.HasPrefix(command, "prepare ")) {
+			if control.Text() != "check" {
 				return
 			}
 			select {
-			case commands <- command:
+			case commands <- struct{}{}:
 			case <-ctx.Done():
 				return
 			}
@@ -196,19 +135,13 @@ func manage(ctx context.Context, cancel context.CancelFunc, control *bufio.Scann
 		return err
 	case <-started:
 	}
-	command := "check"
 	for {
-		response := version
-		if command == "check" {
-			if err := verify(ctx); err != nil {
-				cancel()
-				<-done
-				return err
-			}
-		} else {
-			response = changeUplink(ctx, updates, command)
+		if err := verify(ctx); err != nil {
+			cancel()
+			<-done
+			return err
 		}
-		if _, err := fmt.Fprintln(out, response); err != nil {
+		if _, err := fmt.Fprintln(out, version); err != nil {
 			cancel()
 			<-done
 			return err
@@ -218,7 +151,7 @@ func manage(ctx context.Context, cancel context.CancelFunc, control *bufio.Scann
 			return err
 		case <-ctx.Done():
 			return <-done
-		case command = <-commands:
+		case <-commands:
 		}
 	}
 }

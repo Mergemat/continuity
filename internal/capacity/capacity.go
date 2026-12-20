@@ -1,4 +1,4 @@
-// Package capacity estimates a session budget from local resource limits.
+// Package capacity estimates a flow budget from local resource limits.
 package capacity
 
 import "runtime/metrics"
@@ -7,8 +7,8 @@ import "runtime/metrics"
 const Max = 1024
 
 const (
-	// Allow 4 MiB of working memory per session and leave half in reserve.
-	sessionBytes = 8 << 20
+	// Allow 1 MiB of working memory per flow and leave half in reserve.
+	flowBytes = 2 << 20
 	// When a resource cannot be queried, assume a small host.
 	fallbackBytes = 256 << 20
 	fallbackFiles = 256
@@ -33,14 +33,5 @@ func remaining(limit, used uint64) uint64 { return limit - min(limit, used) }
 
 func budget(memory, files uint64) int {
 	// Keep 64 descriptors for listeners, logging, management and other work.
-	return int(max(1, min(Max, memory/sessionBytes, remaining(files, 64)/8)))
-}
-
-// Fits prices mixed workloads in quarters of an 8 MiB / eight-descriptor
-// slot. Each Session reserves 32 MiB for its inbox and another 8 MiB for
-// recovery, framing and transport. Allow 2 MiB and two descriptors per
-// proxied TCP or UDP socket on top of these shared costs. These estimates
-// are deliberately conservative for descriptors. No storage is preallocated.
-func Fits(slots, exchanges, flows, sessions int) bool {
-	return 4*exchanges+flows+20*sessions <= 4*slots
+	return int(max(1, min(Max, memory/flowBytes, remaining(files, 64)/2)))
 }

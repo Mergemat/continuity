@@ -15,17 +15,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Mergemat/continuity/exchange"
 	"github.com/Mergemat/continuity/internal/identity"
-	"github.com/Mergemat/continuity/internal/link"
+
 	"golang.org/x/net/dns/dnsmessage"
 )
 
 func TestNativeDNS(t *testing.T) {
-	t.Run("exchange", func(t *testing.T) { testNativeDNS(t, false) })
-	t.Run("session", func(t *testing.T) { testNativeDNS(t, true) })
-}
-func testNativeDNS(t *testing.T, single bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	dir := t.TempDir()
@@ -86,26 +81,23 @@ func testNativeDNS(t *testing.T, single bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	policy := Policy{Web: single, Limit: 8, Dial: func(ctx context.Context, target string) (exchange.Endpoint, error) {
-		if target != ip+":443" {
+	dial := func(ctx context.Context, dst netip.AddrPort, udp bool) (io.ReadWriteCloser, error) {
+		if udp || dst.String() != ip+":443" {
 			return nil, ErrDenied
 		}
 		opens.Add(1)
-		return dialTCP(ctx, upstreamTLS.Listener.Addr().String())
-	}}
-	gateway := NewGateway(ctx, map[identity.Pin]Policy{pins[0]: policy})
-	defer gateway.Close()
-	ln, pc := pairedListener(t)
-	defer pc.Close()
+		return new(net.Dialer).DialContext(ctx, "tcp", upstreamTLS.Listener.Addr().String())
+	}
+	pc := listenTest(t)
 	serving := make(chan error, 1)
-	go func() { serving <- (link.Bindings{{TCP: ln, UDP: pc}}).Serve(ctx, cfg, gateway, nil) }()
+	go func() { serving <- serveGateway(ctx, cfg, pc, map[identity.Pin]policy{pins[0]: {limit: 8}}, dial) }()
 	defer func() {
 		cancel()
 		if err := <-serving; err != nil {
 			t.Error(err)
 		}
 	}()
-	n, err := NewNative(ctx, NativeConfig{Session: single, ClientConfig: ClientConfig{Identity: client, ServerCertificate: server + ".pem", Interface: "lo0", Remote: ln.Addr().String()}, DNSHTTPSIP: ip})
+	n, err := NewNative(ctx, NativeConfig{Identity: client, ServerCertificate: server + ".pem", Interface: "lo0", Remote: pc.LocalAddr().String(), DNSHTTPSIP: ip})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -24,7 +24,6 @@ var dns6 = netip.MustParseAddrPort("[2001:db8::53]:53")
 const dnsType = "application/dns-message"
 
 type resolver struct {
-	current   func() *Native // set before the first lookup, immutable thereafter
 	url       string
 	transport *http.Transport
 	cancel    context.CancelFunc
@@ -34,7 +33,7 @@ type resolver struct {
 }
 
 // The pipe carries an inner TLS session. A resolver reconnect must go
-// through Exchange too, even if the gateway or local network is down.
+// through Flow too, even if the gateway or local network is down.
 type pipe struct{ net.Conn }
 
 func (p pipe) CloseWrite() error { return p.Close() }
@@ -55,7 +54,7 @@ func (n *Native) setupDNS(parent context.Context, ip string) error {
 	}
 	target := netip.AddrPortFrom(address, 443).String()
 	ctx, cancel := context.WithCancel(parent)
-	d := &resolver{url: "https://" + target + "/dns-query", cancel: cancel, current: func() *Native { return n }}
+	d := &resolver{url: "https://" + target + "/dns-query", cancel: cancel}
 	d.transport = &http.Transport{
 		ForceAttemptHTTP2: true, MaxConnsPerHost: 2, MaxIdleConnsPerHost: 2,
 		IdleConnTimeout: 30 * time.Second, TLSHandshakeTimeout: 7 * time.Second,
@@ -66,29 +65,15 @@ func (n *Native) setupDNS(parent context.Context, ip string) error {
 			if addr != target || ctx.Err() != nil || dialCtx.Err() != nil || d.closed {
 				return nil, ErrDenied
 			}
-			// Fresh inner TLS connections start on the published pool.
-			// Existing ones resume the same exchange, never a second POST.
-			cur := d.current()
-			if cur == nil || cur.dns != d || cur.pool == nil && cur.session == nil || cur.next != nil && cur.uplink.Load() == nil {
-				return nil, ErrDenied
-			}
 			a, b := net.Pipe()
-			if cur.session != nil {
-				d.workers.Go(func() { cur.forward(ctx, pipe{b}, netip.AddrPortFrom(address, 443), false) })
-				return a, nil
-			}
-			c := cur.pool.Client(8 * time.Second)
-			if cur.next != nil {
-				c.FollowUplink(cur.next, cur.retired)
-			}
-			c.Stall = 3 * time.Second
-			d.workers.Go(func() { c.Connect(ctx, pipe{b}, target, nil) })
+			d.workers.Go(func() { n.forwardFlow(ctx, pipe{b}, netip.AddrPortFrom(address, 443), false) })
 			return a, nil
 		},
 	}
 	n.dns = d
 	return nil
 }
+
 func (d *resolver) close() {
 	d.mu.Lock()
 	d.closed = true
@@ -97,6 +82,7 @@ func (d *resolver) close() {
 	d.transport.CloseIdleConnections()
 	d.workers.Wait()
 }
+
 func (d *resolver) lookup(ctx context.Context, query []byte) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, "POST", d.url, bytes.NewReader(bytes.Clone(query)))
 	if err != nil {

@@ -5,10 +5,6 @@ import (
 	"syscall"
 )
 
-func BindDevice(d *net.Dialer, name string) error {
-	return BindDeviceIndex(d, name, 0)
-}
-
 func BindDeviceIndex(d *net.Dialer, name string, index int) error {
 	dev, err := net.InterfaceByName(name)
 	if err != nil {

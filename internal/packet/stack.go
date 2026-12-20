@@ -95,7 +95,7 @@ func (f *flows) tcp(r *tcp.ForwarderRequest) {
 	}
 	// This is the app-facing leg on a single machine. Bound writes here
 	// so one transfer cannot fill the shared output queue before local
-	// acknowledgements arrive. The remote replay window is independent.
+	// acknowledgements arrive.
 	ep.SocketOptions().SetSendBufferSize(localWindow, true)
 	ep.SocketOptions().SetReceiveBufferSize(localWindow, true)
 	c := gonet.NewTCPConn(&q, ep)
