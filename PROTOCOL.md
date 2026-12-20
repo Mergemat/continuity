@@ -21,7 +21,7 @@ The client opens a streaming `POST /flow` with the same capability headers. A si
 | 2 | 2 | Destination port in network byte order |
 | 4 | 16 | IPv6 address or IPv4 followed by 12 zero bytes |
 
-The gateway checks each request against the device certificate, destination policy, and available capacity before dialing. It sends status 200 with `Continuity-Flow: 2` after opening the destination. While awaiting the response, the client may send up to 4,096 bytes of records after OPEN, including headers and padding. TCP reads may span multiple records. A UDP packet that does not fit waits intact for admission. It never retries a submitted OPEN or replays application bytes.
+The gateway checks each request against the device certificate, destination policy, and available capacity before dialing. It sends status 200 with `Continuity-Flow: 2` after opening the destination. While awaiting the response, the client may send up to 4,096 bytes of records after OPEN, including headers and padding. The client can send OPEN and the first available record in a single HTTP/2 write. It never waits for application bytes to send OPEN, so a destination can send a greeting first. TCP reads may span multiple records. A UDP packet that does not fit waits intact for admission. It never retries a submitted OPEN or replays application bytes.
 
 ## Moving data
 

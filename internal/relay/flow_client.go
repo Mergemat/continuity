@@ -340,7 +340,13 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 	if err != nil {
 		return err
 	}
-	reader, writer := io.Pipe()
+	var b [256]byte
+	copy(b[flowwire.Header:], open[:])
+	prefix, err := sealFlow(path.cover, b[:], len(open))
+	if err != nil {
+		return err
+	}
+	reader, writer := openingPipe(prefix)
 	req.Body = reader
 	req.ContentLength = -1
 	req.Header.Set("Content-Type", "application/octet-stream")
@@ -349,12 +355,7 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 	ready := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		var b [256]byte
-		copy(b[flowwire.Header:], open[:])
-		_, err := writeFlow(writer, path.cover, b[:], len(open))
-		if err == nil {
-			err = sendFlow(ctx, c, writer, path.cover, udp, nil, ready)
-		}
+		err := sendFlow(ctx, c, writer, path.cover, udp, nil, ready)
 		writer.CloseWithError(err)
 		if err != nil {
 			cancel()

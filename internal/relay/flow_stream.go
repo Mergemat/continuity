@@ -13,8 +13,12 @@ import (
 // OPENs and padding. The number of local reads is not a protocol boundary.
 const pendingWindow = 4 << 10
 
+func sealFlow(cover *flowwire.Cover, b []byte, n int) ([]byte, error) {
+	return flowwire.Seal(b, n, min(len(b), cover.Size(n+flowwire.Header)))
+}
+
 func writeFlow(w io.Writer, cover *flowwire.Cover, b []byte, n int) (int, error) {
-	data, err := flowwire.Seal(b, n, min(len(b), cover.Size(n+flowwire.Header)))
+	data, err := sealFlow(cover, b, n)
 	if err != nil {
 		return 0, err
 	}
