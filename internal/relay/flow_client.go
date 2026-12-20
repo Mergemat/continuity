@@ -60,13 +60,14 @@ func (f *flowClient) close() {
 	}
 }
 
-func (n *Native) flowRequest(ctx context.Context, addr, method string) (*http.Request, error) {
-	r, err := http.NewRequestWithContext(ctx, method, "https://"+addr+flowPath, nil)
+func (n *Native) flowRequest(ctx context.Context, path *flowPathConn, method string) (*http.Request, error) {
+	r, err := http.NewRequestWithContext(ctx, method, "https://"+path.addr+flowPath, nil)
 	if err != nil {
 		return nil, err
 	}
 
 	r.Header.Set(flowHeader, flowVersion)
+	padHeaders(r.Header, path.cover)
 	if n.config.UDP {
 		r.Header.Set("Continuity-UDP", "1")
 	}
@@ -79,7 +80,6 @@ func (n *Native) flowRequest(ctx context.Context, addr, method string) (*http.Re
 func (n *Native) dialFlow(ctx context.Context, addr netip.AddrPort) (*flowPathConn, error) {
 	cfg := n.tls.Clone()
 	cfg.ServerName = addr.Addr().String()
-	cfg.NextProtos = []string{"h2"}
 	verify := cfg.VerifyConnection
 	cfg.VerifyConnection = func(st tls.ConnectionState) error {
 		if verify == nil || !hybridProtocol(&st, "h2") {
@@ -93,10 +93,20 @@ func (n *Native) dialFlow(ctx context.Context, addr netip.AddrPort) (*flowPathCo
 			return nil, err
 		}
 	}
-	protocols := new(http.Protocols)
-	protocols.SetHTTP2(true)
-	tr := http.Transport{Protocols: protocols, TLSClientConfig: cfg, DialContext: d.DialContext, DisableCompression: true, MaxResponseHeaderBytes: 8192,
-		HTTP2: &http.HTTP2Config{MaxReceiveBufferPerConnection: 8 << 20, MaxReceiveBufferPerStream: 2 << 20, WriteByteTimeout: 15 * time.Second}}
+	// Let net/http construct its standard HTTPS protocol offer. Admission
+	// still requires the pinned TLS 1.3 peer and negotiated h2, before data.
+	tr := http.Transport{
+		ForceAttemptHTTP2:      true,
+		TLSClientConfig:        cfg,
+		DialContext:            d.DialContext,
+		DisableCompression:     true,
+		MaxResponseHeaderBytes: 8192,
+		HTTP2: &http.HTTP2Config{
+			MaxReceiveBufferPerConnection: 8 << 20,
+			MaxReceiveBufferPerStream:     2 << 20,
+			WriteByteTimeout:              15 * time.Second,
+		},
+	}
 	h, err := tr.NewClientConn(ctx, "https", addr.String())
 	if err != nil {
 		return nil, err
@@ -111,7 +121,7 @@ func (n *Native) dialFlow(ctx context.Context, addr netip.AddrPort) (*flowPathCo
 
 // Health checks always require a fresh round trip on the authenticated session.
 func (n *Native) checkGrant(ctx context.Context, path *flowPathConn) error {
-	req, err := n.flowRequest(ctx, path.addr, http.MethodHead)
+	req, err := n.flowRequest(ctx, path, http.MethodHead)
 	if err != nil {
 		return err
 	}
@@ -232,7 +242,7 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	req, err := n.flowRequest(ctx, path.addr, http.MethodPost)
+	req, err := n.flowRequest(ctx, path, http.MethodPost)
 	if err != nil {
 		return err
 	}

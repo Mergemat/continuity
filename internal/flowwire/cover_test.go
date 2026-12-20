@@ -71,3 +71,31 @@ func TestSustainedSharedRanges(t *testing.T) {
 		}
 	}
 }
+
+func TestControlAndDataShareBudget(t *testing.T) {
+	c := NewCover()
+	spent := 0
+	for range 1000 {
+		n := c.ControlBytes()
+		if n == 0 {
+			break
+		}
+		if n < 12 || n > 192 {
+			t.Fatal("invalid control field size", n)
+		}
+		spent += n + 16
+	}
+	if c.ControlBytes() != 0 || spent > initialPadding || spent+c.budget.credit != initialPadding {
+		t.Fatal("idle control traffic minted credit")
+	}
+	for i := 1; i <= 5000; i++ {
+		const used = 137
+		spent += c.Size(used) - used
+		if n := c.ControlBytes(); n != 0 {
+			spent += n + 16
+		}
+		if spent > initialPadding+i*used/8 {
+			t.Fatalf("control and payload overspent on record %d", i)
+		}
+	}
+}

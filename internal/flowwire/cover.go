@@ -87,3 +87,24 @@ func paddingRange(n, credit int, choice byte) (int, int) {
 	}
 	return lo, hi
 }
+
+// ControlBytes reserves part of the same allowance used for data records.
+// HTTP/2 header blocks can be emitted as separate TLS records, even when
+// the first data record is padded. Reserve space for the field name and
+// HPACK length prefix too. Control messages never replenish the allowance.
+func (c *Cover) ControlBytes() int {
+	const maxField = 192
+	const overhead = 16
+	const minimum = 12
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	limit := min(maxField, c.budget.credit-overhead)
+	if limit < minimum {
+		return 0
+	}
+	var b [1]byte
+	rand.Read(b[:])
+	n := minimum + int(b[0])*(limit-minimum+1)/256
+	c.budget.credit -= n + overhead
+	return n
+}

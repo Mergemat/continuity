@@ -4,7 +4,7 @@ One mutually authenticated TLS connection carries bidirectional HTTP/2 streams o
 
 ## Establishing a connection
 
-Peers require TLS 1.3, ALPN `h2`, a supported hybrid ML-KEM group, and pinned leaf certificates in both directions. The client verifies the gateway IP against the server certificate. Session tickets and early data are disabled.
+Peers require TLS 1.3, ALPN `h2`, a supported hybrid ML-KEM group, and pinned leaf certificates in both directions. The client verifies the gateway IP against the server certificate. Session tickets and early data are disabled. The client uses the standard Go HTTPS ALPN offer. If the peer selects HTTP/1.1, verification stops before the first HTTP request. No downgrade or plaintext retry is allowed.
 
 The client sends `HEAD /flow` with `Continuity-Flow: 2`. Optional `Continuity-UDP: 1` and `Continuity-Ports: 1` request UDP and extended port grants. A successful response has status 204 and echoes the selected headers. Additional ports appear in `Continuity-TCP-Ports` and `Continuity-UDP-Ports`. It rejects changes to the granted port sets for the lifetime of the core.
 
@@ -31,6 +31,12 @@ Every record starts with two unsigned 16-bit network-order integers. The first c
 - Each UDP packet occupies one record, up to 2,048 payload bytes. Transport retransmissions preserve order and can delay newer packets. All streams share TCP loss recovery, including flows to unrelated destinations.
 - Each direction uses a 2 MiB per-stream receive window within an 8 MiB connection window. A pending stream can send one early record. This prevents a busy upload from using all the connection credit while other destinations wait for admission.
 - The Linux listener requests BBR for its own sockets. If the host does not provide BBR, the kernel keeps its configured default. No system-wide settings change.
+
+## Observable metadata
+
+The two endpoints can independently add an optional `Padding` field to encrypted capability checks and successful stream setup headers. Its value carries no identity or control information. Receivers ignore it and never copy it into a reply. Each field spends 12–192 bytes plus a 16-byte reservation from the same directional allowance as data padding. Control messages earn no credit. When credit runs out the field is omitted. There are no filler requests or delay timers. This accounting covers the padding itself. HTTP compression and TLS framing affect the actual byte count.
+
+The IP address, port, opening TLS parameters, encrypted record sizes, traffic timing and connection lifetime remain observable. A direct IP connection has no hostname to send as SNI. Certificate exchange sizes can repeat. Matching the metadata of a Go TLS 1.3 request to an IP address does not establish equivalence to a browser or prevent network classification.
 
 ## Admission and reconnects
 

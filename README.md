@@ -54,4 +54,4 @@ Flow/2 uses HTTP/2 over TLS 1.3 with pinned device and server certificates. The 
 [Flow/2 wire format and failure behavior](PROTOCOL.md) · [GPL-3.0-or-later](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES)
 
 
-Run `go test -v -run 'TestWirePrivacy|TestHTTPControl' ./internal/relay` to check a synthetic payload and compare the TLS handshake with an ordinary Go HTTPS request on loopback. This tests passive plaintext exposure. It does not measure an ISP’s classification accuracy.
+Run `go test -v -run 'TestWirePrivacy|TestHTTPControl|TestNoHTTP1Downgrade|TestEncryptedControlLengths' ./internal/relay` to check a synthetic payload and compare the TLS handshake with an ordinary Go HTTPS request on loopback. The control uses an IP URL and the same TLS 1.3 minimum. Tests cover plaintext exposure, the opening TLS record, protocol negotiation and encrypted control sizes. They do not measure an ISP’s classification accuracy.

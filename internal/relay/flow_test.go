@@ -46,6 +46,11 @@ func newFixture(t *testing.T, limit int, dial dialFunc) *fixture {
 
 func fixtureOn(t *testing.T, pc net.Listener, limit int, dial dialFunc) *fixture {
 	t.Helper()
+	return fixtureWithHello(t, pc, limit, dial, nil)
+}
+
+func fixtureWithHello(t *testing.T, pc net.Listener, limit int, dial dialFunc, hello func(*tls.ClientHelloInfo) (*tls.Config, error)) *fixture {
+	t.Helper()
 	f := new(fixture)
 	dir := t.TempDir()
 	client, server := filepath.Join(dir, "device"), filepath.Join(dir, "gateway")
@@ -58,6 +63,7 @@ func fixtureOn(t *testing.T, pc net.Listener, limit int, dial dialFunc) *fixture
 	if err != nil {
 		t.Fatal(err)
 	}
+	cfg.GetConfigForClient = hello
 	verify := cfg.VerifyConnection
 	cfg.VerifyConnection = func(st tls.ConnectionState) error {
 		f.handshakes.Add(1)
