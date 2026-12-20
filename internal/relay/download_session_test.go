@@ -2,8 +2,10 @@ package relay
 
 import (
 	"context"
+	"net/http/httptest"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -182,4 +184,30 @@ func TestDownloadAckBatch(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+func TestDownloadSessionBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := downloadSession{link: &datagramLink{since: time.Now()}}
+		s.path.expanded, s.path.history = true, true
+		open := func(id string, want bool) {
+			t.Helper()
+			req := httptest.NewRequest("POST", "/flow", nil)
+			req.Header.Set(streamHeader, id)
+			w := httptest.NewRecorder()
+			sender, release := s.add(w, req)
+			defer release()
+			if (sender != nil) != want || (w.Header().Get(streamHeader) == id) != want || !want && routeCount(&s.streams) != 0 {
+				t.Fatal("unexpected stream grant", id, w.Header())
+			}
+		}
+		s.path.abandon(0, false)
+		open("1", true)
+		s.path.abandon(0, true)
+		open("2", false)
+		time.Sleep(sessionIdle - time.Millisecond)
+		open("3", false)
+		time.Sleep(time.Millisecond)
+		open("4", true)
+	})
 }

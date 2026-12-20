@@ -26,6 +26,7 @@ type downloadPath struct {
 	round, repairs, clean int
 	base, best            time.Duration
 	last, next            time.Time
+	resume                time.Time
 	reduced, probed       time.Time
 	wake                  chan struct{}
 }
@@ -108,10 +109,21 @@ func (p *downloadPath) release(n int) {
 	}
 }
 
+// Failed downloads on a shared socket should not make every new request
+// wait for the same repairs. Admission resumes even if TLS stays busy.
+func (p *downloadPath) available(now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !now.Before(p.resume)
+}
+
 func (p *downloadPath) abandon(n int, stalled bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if stalled {
+		if p.history {
+			p.resume = time.Now().Add(sessionIdle)
+		}
 		if n == p.flight {
 			p.base = 0
 			p.sampled = false
@@ -246,7 +258,7 @@ func (b *ackBurst) observe(p *downloadPath, a downloadAck, slot *downloadSegment
 	span := max(a.at.Sub(b.first), slot.sent.Sub(b.sent), 2*time.Millisecond)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.base < 80*time.Millisecond || !b.sent.After(p.reduced) {
+	if p.base < minRateRTT || !b.sent.After(p.reduced) {
 		return
 	}
 	// A repaired handshake can leave a new path at ten records for
@@ -352,7 +364,7 @@ func (p *downloadPath) pace(now time.Time) time.Duration {
 			return p.next.Sub(now)
 		}
 		if p.history && p.window >= 96 && p.flight >= 8 && p.window-p.flight >= 16 &&
-			p.spacing >= trainMin && spacing <= trainMax && p.base >= 150*time.Millisecond &&
+			p.spacing >= trainMin && spacing <= trainMax && p.base >= minRateRTT &&
 			now.Sub(p.train) >= p.base/4 && now.Sub(p.reduced) >= p.base {
 			p.train = now
 			p.trainLeft = 15
@@ -496,8 +508,9 @@ func (p *downloadPath) reserveOpeningRetry(now time.Time, outstanding, copies in
 }
 
 const (
-	trainMin = 300 * time.Microsecond
-	trainMax = 1600 * time.Microsecond
+	minRateRTT = 40 * time.Millisecond
+	trainMin   = 60 * time.Microsecond
+	trainMax   = 1600 * time.Microsecond
 )
 
 // Require two separate intact bursts that both arrived substantially

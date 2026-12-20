@@ -63,6 +63,8 @@ type downloadFlight struct {
 	base, next      uint64
 	repair          uint64
 	outstanding     int
+	confirmed       uint64
+	repaired        uint64
 	path            *downloadPath
 	srtt, variation time.Duration
 }
@@ -102,6 +104,16 @@ func (f *downloadFlight) releaseExtension() {
 		f.extensions = 0
 		f.slots = nil
 	}
+}
+
+// A single exhausted gap behind a healthy run only needs TLS on this
+// stream. Confirmed later records show that the socket still delivers.
+func (f *downloadFlight) isolatedGap() bool {
+	if !f.path.history || f.outstanding != 1 || f.next-f.base < 4 || f.confirmed < 32 || f.repaired*8 >= f.confirmed {
+		return false
+	}
+	oldest := f.slot(f.base)
+	return oldest.repairs >= 3 && !oldest.received
 }
 
 func (f *downloadFlight) timeout() time.Duration {
@@ -146,6 +158,10 @@ func (f *downloadFlight) received(id uint64, elapsed time.Duration) {
 	if id < f.track.recoverTo {
 		f.path.abandon(1, false)
 		return
+	}
+	f.confirmed++
+	if slot.repairs > 0 {
+		f.repaired++
 	}
 	f.path.delivered(elapsed, slot.repairs > 0)
 }
@@ -347,7 +363,7 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 		f.acknowledge(a)
 	}
 	fallback := func() error {
-		s.path.abandon(f.outstanding, true)
+		s.path.abandon(f.outstanding, !f.isolatedGap())
 		f.outstanding = 0
 		if err := f.replayMissing(stream); err != nil {
 			return err
@@ -377,6 +393,14 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 		// already queued acknowledgements before retiring a healthy UDP path.
 		for n := len(acks); n > 0 && acks != nil; n-- {
 			feedback(<-acks)
+		}
+		// Stop spending round trips on a collapsed startup window.
+		// Count only confirmed records, never a burst of missing ACKs.
+		if f.link != nil && f.path.history && f.confirmed >= 32 && f.repaired*3 >= f.confirmed && f.path.current() <= 2*initialWindow {
+			if err := fallback(); err != nil {
+				return err
+			}
+			continue
 		}
 		var credit <-chan struct{}
 		var sendAt <-chan time.Time
@@ -545,7 +569,10 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 				}
 				continue
 			}
-			if !oldest.received && oldest.repairs < 3 && f.srtt > 0 {
+			// A partial opening already sent two copies of each record.
+			// After a failed timed repair, fill the gap over TLS now.
+			partial := f.path.history && f.next <= 5 && f.srtt > 0 && oldest.repairs > 0
+			if !partial && !oldest.received && oldest.repairs < 3 && f.srtt > 0 {
 				// A large rate drop may erase the tail and leave no further
 				// selective feedback. Queue overdue gaps at the reduced rate.
 				now := time.Now()

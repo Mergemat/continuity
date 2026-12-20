@@ -19,6 +19,7 @@ import (
 // Drive the actual sender, receiver and ACK timers using virtual time.
 // A finite queue drops excess traffic instead of hiding it in a long delay.
 type downloadLink struct {
+	delay                time.Duration
 	dropFirst            int
 	lossStart, lossCount int
 	mbps                 int
@@ -72,7 +73,11 @@ func (l *downloadLink) send(peer *datagramLink, receive func([]byte)) func([]byt
 		}
 		l.next = l.next.Add(time.Duration(8*len(p)) * time.Microsecond / time.Duration(l.mbps))
 		packet := bytes.Clone(p)
-		time.AfterFunc(l.next.Sub(now)+150*time.Millisecond, func() {
+		delay := l.delay
+		if delay == 0 {
+			delay = 150 * time.Millisecond
+		}
+		time.AfterFunc(l.next.Sub(now)+delay, func() {
 			reader.Lock()
 			defer reader.Unlock()
 			if data, ok := peer.open(packet); ok {
@@ -185,7 +190,7 @@ func downloadPeers(t *testing.T, state *tls.ConnectionState, token [16]byte, sha
 	s := newDownloadSender(downloadPipe{1, tx}, shared)
 	s.activate()
 	q := downloadInbox{pipe: downloadPipe{1, rx}, queue: make(chan []byte, 256), expanded: true, history: shared.history}
-	up := downloadLink{mbps: 5}
+	up := downloadLink{mbps: 5, delay: down.delay}
 	tx.send = down.send(rx, func(p []byte) { q.queue <- p })
 	rx.send = up.send(tx, s.control)
 	r, stop := q.start(t.Context(), sink)
@@ -409,6 +414,122 @@ func TestDownloadRateRefresh(t *testing.T) {
 				t.Logf("elapsed=%v wire=%d drops=%d spacing=%v", elapsed, down.bytes, down.dropped, p.spacing)
 				if down.dropped > 0 || down.bytes > 4400000 || rate == 100 && elapsed > 2200*time.Millisecond || rate == 8 && p.spacing < time.Millisecond {
 					t.Fatal("rate refresh", elapsed, p.spacing, down.bytes, down.dropped)
+				}
+			})
+		})
+	}
+}
+
+func TestDownloadPartialOpeningBudget(t *testing.T) {
+	state := downloadTLS(t)
+	synctest.Test(t, func(t *testing.T) {
+		var sink downloadSink
+		shared := downloadPath{expanded: true, history: true}
+		down := downloadLink{mbps: 100}
+		sender, receiver, stop := downloadPeers(t, state, [16]byte{100}, &shared, &down, &sink)
+		defer stop()
+		// Both initial copies and the timed repair of the last record vanish.
+		send := sender.pipe.link.send
+		sent := 0
+		sender.pipe.link.send = func(p []byte) error {
+			sent++
+			if sent >= 7 {
+				return nil
+			}
+			return send(p)
+		}
+		data := bytes.Repeat([]byte{42}, 3969)
+		block := &downloadBlock{err: io.EOF}
+		block.n = copy(block.data[:], data)
+		blocks := make(chan *downloadBlock, 1)
+		blocks <- block
+		start := time.Now()
+		err := sender.transfer(t.Context(), blocks, nil, func(id uint64, p []byte) error {
+			if len(p) > 0 && id != 4 {
+				t.Fatalf("unexpected replay of record %d", id)
+			}
+			_, err := receiver.Write(append(binary.BigEndian.AppendUint64(nil, id), p...))
+			return err
+		})
+		if err != nil || !bytes.Equal(data, sink.Bytes()) || sent != 9 || shared.flight != 0 || time.Since(start) > 1200*time.Millisecond {
+			t.Fatal(err, sink.Len(), sent, shared.flight, time.Since(start))
+		}
+	})
+}
+
+// Hold the sender at its minimum window by erasing every other
+// original. Deliver every repair so a timeout alone cannot end the test.
+func TestDownloadSustainedRepairs(t *testing.T) {
+	state := downloadTLS(t)
+	synctest.Test(t, func(t *testing.T) {
+		var sink downloadSink
+		shared := downloadPath{expanded: true, history: true}
+		down := downloadLink{mbps: 100}
+		token := [16]byte{101}
+		sender, receiver, stop := downloadPeers(t, state, token, &shared, &down, &sink)
+		defer stop()
+		observer, err := newDatagram(state, token, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		send := sender.pipe.link.send
+		lost := map[uint64]int{}
+		sender.pipe.link.send = func(p []byte) error {
+			v, ok := observer.open(bytes.Clone(p))
+			if !ok {
+				t.Fatal("bad record")
+			}
+			id := binary.BigEndian.Uint64(v[streamPrefix:])
+			if id&parityBit != 0 {
+				return nil
+			}
+			if id%2 == 0 && (lost[id] == 0 || id <= 4 && lost[id] == 1) {
+				lost[id]++
+				return nil
+			}
+			return send(p)
+		}
+		blocks := make(chan *downloadBlock, 24)
+		var want bytes.Buffer
+		for i := range cap(blocks) {
+			b := new(downloadBlock)
+			b.n = copy(b.data[:], bytes.Repeat([]byte{byte(i)}, 16000))
+			if i == cap(blocks)-1 {
+				b.err = io.EOF
+			}
+			want.Write(b.data[:b.n])
+			blocks <- b
+		}
+		var tlsBytes int
+		err = sender.transfer(t.Context(), blocks, make(chan *downloadBlock, cap(blocks)), func(id uint64, p []byte) error {
+			tlsBytes += len(p)
+			_, err := receiver.Write(append(binary.BigEndian.AppendUint64(nil, id), p...))
+			return err
+		})
+		if err != nil || !bytes.Equal(want.Bytes(), sink.Bytes()) || tlsBytes < want.Len()*3/4 || shared.flight != 0 {
+			t.Fatal(err, sink.Len(), tlsBytes, shared.flight, len(lost))
+		}
+	})
+}
+
+// Start with no capacity estimate on a 75 ms path. A short transfer
+// should benefit from early feedback without limiting later downloads.
+func TestDownloadShortPath(t *testing.T) {
+	state := downloadTLS(t)
+	payload := make([]byte, 4000000)
+	for _, tc := range []struct{ mbps, first, second int }{
+		{5, 2000, 7100}, {20, 640, 1900}, {50, 375, 800}, {100, 300, 430}, {200, 300, 330},
+	} {
+		t.Run(fmt.Sprint(tc.mbps), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				shared := downloadPath{expanded: true, history: true}
+				for i, limit := range []int{tc.first, tc.second} {
+					link := downloadLink{mbps: tc.mbps, delay: 75 * time.Millisecond / 2}
+					size := []int{1000000, 4000000}[i]
+					elapsed := runDownload(t, state, [16]byte{102, byte(tc.mbps), byte(i)}, &shared, &link, payload[:size])
+					if elapsed > time.Duration(limit)*time.Millisecond || link.dropped != 0 || link.bytes > size*11/10 {
+						t.Fatal(i, elapsed, link.dropped, link.bytes)
+					}
 				}
 			})
 		})

@@ -335,3 +335,20 @@ func TestDownloadHistoryBudget(t *testing.T) {
 		t.Fatal("leaked history")
 	}
 }
+
+func TestDownloadIsolatedGap(t *testing.T) {
+	f := downloadFlight{path: &downloadPath{history: true}, base: 844, next: 857, confirmed: 855, repaired: 25, outstanding: 1, slots: make([]downloadSegment, 16)}
+	f.slot(f.base).repairs = 3
+	if !f.isolatedGap() {
+		t.Fatal("single exhausted gap retired a working path")
+	}
+	f.outstanding = 2
+	if f.isolatedGap() {
+		t.Fatal("multiple pending records")
+	}
+	f.outstanding = 1
+	f.next = f.base + 1
+	if f.isolatedGap() {
+		t.Fatal("no later receipts")
+	}
+}

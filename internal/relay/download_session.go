@@ -65,6 +65,10 @@ func (s *downloadSession) add(w http.ResponseWriter, r *http.Request) (*download
 	if err != nil || id == 0 || !headerIs(r.Header, streamHeader, strconv.FormatUint(id, 10)) {
 		return nil, func() {}
 	}
+	// Omit the stream grant to use the existing ordered transport.
+	if !s.path.available(time.Now()) {
+		return nil, func() {}
+	}
 	sender := newDownloadSender(downloadPipe{id, s.link}, &s.path)
 	if _, exists := s.streams.LoadOrStore(id, sender); exists {
 		return nil, func() {}
