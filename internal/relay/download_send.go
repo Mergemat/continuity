@@ -54,6 +54,7 @@ type downloadSegment struct {
 // reports a contiguous write, even when a selective ACK arrived earlier.
 type downloadFlight struct {
 	initial         ackBurst
+	opening         time.Duration
 	track           deliveryTrack
 	expanded        bool
 	parity          *parityStripe
@@ -108,6 +109,9 @@ func (f *downloadFlight) timeout() time.Duration {
 }
 
 func (f *downloadFlight) push(p []byte) error {
+	if f.next == 1 {
+		f.opening = f.path.openingDelay()
+	}
 	slot := f.slot(f.next)
 	slot.data = append(slot.data[:0], make([]byte, downloadPrefix)...)
 	binary.BigEndian.PutUint64(slot.data, f.next)
@@ -440,6 +444,7 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 			source = blocks
 		}
 		var timeout <-chan time.Time
+		early := false
 		if f.base < f.next && !f.slot(f.base).queued {
 			oldest := f.slot(f.base)
 			wait := f.timeout()
@@ -448,7 +453,15 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 				// wait even when the cumulative acknowledgement itself was lost.
 				wait = max(wait, 2*time.Second)
 			}
-			timer.Reset(time.Until(oldest.sent.Add(wait)))
+			deadline := oldest.sent.Add(wait)
+			if f.opening > 0 && f.base == 1 && f.next <= 5 && f.srtt == 0 && f.outstanding == int(f.next-1) {
+				retry := f.slot(f.next - 1).sent.Add(f.opening)
+				if retry.Add(f.opening * 2 / 3).Before(deadline) {
+					deadline = retry
+					early = true
+				}
+			}
+			timer.Reset(time.Until(deadline))
 			timeout = timer.C
 		}
 		select {
@@ -465,7 +478,38 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 		case ack := <-acks:
 			f.acknowledge(ack)
 		case <-timeout:
+			if early {
+				now := time.Now()
+				fits := now.Add(f.opening * 2 / 3).Before(f.slot(f.base).sent.Add(time.Second))
+				f.opening = 0
+				if fits && s.path.reserveOpeningRetry(now, f.outstanding) {
+					// Keep the original send times. A failed retry must
+					// not postpone TLS fallback or produce an RTT sample.
+					for id := f.base; id < f.next; id++ {
+						slot := f.slot(id)
+						slot.repairs++
+						if f.link.write(slot.data) != nil {
+							if err := fallback(); err != nil {
+								return err
+							}
+							break
+						}
+					}
+				}
+				continue
+			}
 			oldest := f.slot(f.base)
+			// A partial opening retry proves UDP is alive but gives no
+			// unambiguous RTT. Fill only its gaps on the ordered stream.
+			// Later data can still establish a fresh UDP timing sample.
+			if f.next <= 5 && f.srtt == 0 && oldest.repairs > 0 && f.outstanding > 0 && f.outstanding < int(f.next-1) {
+				s.path.abandon(f.outstanding, false)
+				f.outstanding = 0
+				if err := f.replayMissing(stream); err != nil {
+					return err
+				}
+				continue
+			}
 			if !oldest.received && oldest.repairs < 3 && f.srtt > 0 {
 				// A large rate drop may erase the tail and leave no further
 				// selective feedback. Queue overdue gaps at the reduced rate.

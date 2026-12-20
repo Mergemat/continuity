@@ -359,3 +359,24 @@ func (p *downloadPath) credit() int {
 	}
 	return min(p.window+p.round, p.target(), p.ceiling())
 }
+
+// Only retry a quiet opening on a measured path, with enough time
+// for feedback before the original one-second fallback deadline.
+func (p *downloadPath) openingDelay() time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.expanded || p.base <= 0 || p.base >= 400*time.Millisecond {
+		return 0
+	}
+	return max(200*time.Millisecond, p.base+p.base/2)
+}
+
+func (p *downloadPath) reserveOpeningRetry(now time.Time, records int) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.flight != records || p.next.After(now) || p.base <= 0 {
+		return false
+	}
+	p.next = now.Add(time.Duration(records) * p.interval())
+	return true
+}

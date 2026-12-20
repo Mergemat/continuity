@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"crypto/tls"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -18,6 +19,7 @@ import (
 // Drive the actual sender, receiver and ACK timers using virtual time.
 // A finite queue drops excess traffic instead of hiding it in a long delay.
 type downloadLink struct {
+	dropFirst      int
 	mbps           int
 	after          int
 	next           time.Time
@@ -33,6 +35,10 @@ func (l *downloadLink) send(peer *datagramLink, receive func([]byte)) func([]byt
 	return func(p []byte) error {
 		now := time.Now()
 		l.bytes += len(p)
+		if l.dropped < l.dropFirst {
+			l.dropped++
+			return nil
+		}
 		if l.after > 0 && l.bytes >= 250000 {
 			l.mbps = l.after
 		}
@@ -77,7 +83,8 @@ type downloadSink struct {
 func (w *downloadSink) Write(p []byte) (int, error) { w.end = time.Now(); return w.Buffer.Write(p) }
 func (*downloadSink) Close() error                  { return nil }
 
-func TestDownloadLink(t *testing.T) {
+func downloadTLS(t *testing.T) *tls.ConnectionState {
+	t.Helper()
 	f := newFixture(t, 4, nil)
 	f.check(t)
 	path := f.client.flow.live
@@ -89,7 +96,12 @@ func TestDownloadLink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer res.Body.Close()
+	res.Body.Close()
+	return res.TLS
+}
+
+func TestDownloadLink(t *testing.T) {
+	state := downloadTLS(t)
 	payload := make([]byte, 1000000)
 	rng := rand.New(rand.NewPCG(7, 42))
 	for i := range payload {
@@ -115,7 +127,7 @@ func TestDownloadLink(t *testing.T) {
 					case 2:
 						down.mbps = after
 					}
-					duration := runDownload(t, res.TLS, token, &shared, &down, payload)
+					duration := runDownload(t, state, token, &shared, &down, payload)
 					if pass == 1 && after < rate {
 						// Some packets have already left before feedback can
 						// report the drop. Bound retries and recovery time.
@@ -143,7 +155,7 @@ func TestDownloadLink(t *testing.T) {
 			large := bytes.Repeat(payload, 4)
 			for pass := range 3 {
 				down := downloadLink{mbps: 20, burst: pass > 0}
-				duration := runDownload(t, res.TLS, [16]byte{43, byte(pass)}, &shared, &down, large)
+				duration := runDownload(t, state, [16]byte{43, byte(pass)}, &shared, &down, large)
 				if duration > 4*time.Second || pass > 0 && down.dropped < 300 {
 					t.Fatal("backoff on burst losses", duration, down.dropped)
 				}
@@ -152,7 +164,7 @@ func TestDownloadLink(t *testing.T) {
 	})
 }
 
-func runDownload(t *testing.T, state *tls.ConnectionState, token [16]byte, shared *downloadPath, down *downloadLink, payload []byte) time.Duration {
+func downloadPeers(t *testing.T, state *tls.ConnectionState, token [16]byte, shared *downloadPath, down *downloadLink, sink *downloadSink) (*downloadSender, *downloadReceiver, func()) {
 	t.Helper()
 	tx, err := newDatagram(state, token, true)
 	if err != nil {
@@ -168,8 +180,14 @@ func runDownload(t *testing.T, state *tls.ConnectionState, token [16]byte, share
 	up := downloadLink{mbps: 5}
 	tx.send = down.send(rx, func(p []byte) { q.queue <- p })
 	rx.send = up.send(tx, s.control)
+	r, stop := q.start(t.Context(), sink)
+	return s, r, stop
+}
+
+func runDownload(t *testing.T, state *tls.ConnectionState, token [16]byte, shared *downloadPath, down *downloadLink, payload []byte) time.Duration {
+	t.Helper()
 	var sink downloadSink
-	_, stop := q.start(t.Context(), &sink)
+	s, _, stop := downloadPeers(t, state, token, shared, down, &sink)
 	blocks := make(chan *downloadBlock, 1+len(payload)/(flowwire.MaxPayload-downloadPrefix))
 	recycle := make(chan *downloadBlock, cap(blocks))
 	for data := payload; len(data) > 0; {
@@ -182,7 +200,7 @@ func runDownload(t *testing.T, state *tls.ConnectionState, token [16]byte, share
 		blocks <- b
 	}
 	start := time.Now()
-	err = s.transfer(t.Context(), blocks, recycle, func(_ uint64, p []byte) error {
+	err := s.transfer(t.Context(), blocks, recycle, func(_ uint64, p []byte) error {
 		if len(p) > 0 {
 			return fmt.Errorf("unexpected fallback after %v", time.Since(start))
 		}
@@ -193,4 +211,83 @@ func runDownload(t *testing.T, state *tls.ConnectionState, token [16]byte, share
 		t.Fatalf("delivered %d bytes, %v", sink.Len(), err)
 	}
 	return sink.end.Sub(start)
+}
+
+// A short response can lose all four records and their original copies.
+// A warm socket gets one chance to recover without extending the deadline.
+func TestDownloadSilentOpening(t *testing.T) {
+	state := downloadTLS(t)
+	payload := bytes.Repeat([]byte{71}, 3969)
+	t.Run("transient", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			shared := downloadPath{expanded: true, base: 300 * time.Millisecond, window: 256, last: time.Now()}
+			down := downloadLink{mbps: 50, dropFirst: 8}
+			elapsed := runDownload(t, state, [16]byte{44}, &shared, &down, payload)
+			if elapsed > 800*time.Millisecond || down.dropped != 8 || shared.flight != 0 {
+				t.Fatal(elapsed, down.dropped, shared.flight)
+			}
+		})
+	})
+	// Even if two retries also disappear, only the holes should go
+	// over TLS. The next response on this stream should still use UDP.
+	t.Run("partial", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			shared := downloadPath{expanded: true, base: 300 * time.Millisecond, window: 256, last: start}
+			down := downloadLink{mbps: 50, dropFirst: 10}
+			var sink downloadSink
+			s, r, stop := downloadPeers(t, state, [16]byte{46}, &shared, &down, &sink)
+			defer stop()
+			blocks := make(chan *downloadBlock, 1)
+			first := new(downloadBlock)
+			first.n = copy(first.data[:], payload)
+			blocks <- first
+			tail := []byte("more data")
+			time.AfterFunc(1300*time.Millisecond, func() {
+				b := &downloadBlock{err: io.EOF}
+				b.n = copy(b.data[:], tail)
+				blocks <- b
+			})
+			var filled []uint64
+			err := s.transfer(t.Context(), blocks, make(chan *downloadBlock, 1), func(id uint64, data []byte) error {
+				if len(data) > 0 {
+					filled = append(filled, id)
+				}
+				_, err := r.Write(append(binary.BigEndian.AppendUint64(nil, id), data...))
+				return err
+			})
+			if err != nil || len(filled) != 2 || filled[0] != 1 || filled[1] != 2 || !bytes.Equal(sink.Bytes(), append(bytes.Clone(payload), tail...)) || shared.flight != 0 {
+				t.Fatal(err, filled, sink.Len(), shared.flight)
+			}
+		})
+	})
+	for i, rtt := range []time.Duration{0, 300 * time.Millisecond, 800 * time.Millisecond} {
+		t.Run("blocked-"+rtt.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				tx, err := newDatagram(state, [16]byte{45, byte(i)}, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				count := 0
+				tx.send = func([]byte) error { count++; return nil }
+				shared := downloadPath{expanded: true, base: rtt, window: 256, last: start}
+				s := newDownloadSender(downloadPipe{1, tx}, &shared)
+				s.activate()
+				b := &downloadBlock{err: io.EOF}
+				b.n = copy(b.data[:], payload)
+				blocks := make(chan *downloadBlock, 1)
+				blocks <- b
+				var got bytes.Buffer
+				err = s.transfer(t.Context(), blocks, nil, func(_ uint64, data []byte) error { _, err := got.Write(data); return err })
+				want := 8
+				if rtt == 300*time.Millisecond {
+					want = 12
+				}
+				if err != nil || !bytes.Equal(got.Bytes(), payload) || time.Since(start) != time.Second || count != want || shared.flight != 0 {
+					t.Fatal(err, got.Len(), time.Since(start), count, shared.flight)
+				}
+			})
+		})
+	}
 }
