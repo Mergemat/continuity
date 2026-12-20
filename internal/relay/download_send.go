@@ -552,10 +552,10 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 				queued := 0
 				limit := 4
 				minAge := f.timeout()
-				// A missing tail cannot generate later ACKs. Once its first
-				// record expires, repair the rest of the same short burst
-				// on the pacing clock instead of waiting an RTT per batch.
-				if f.path.expanded && f.next-f.base <= 64 {
+				// A sparse tail cannot generate later ACKs. Count only
+				// unconfirmed records, even when a gap retains a full
+				// window. Pace the overdue burst together.
+				if f.path.expanded && f.outstanding <= 64 {
 					limit = 64
 					minAge -= min(15*time.Millisecond, minAge/8)
 				}

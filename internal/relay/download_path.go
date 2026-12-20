@@ -10,6 +10,8 @@ import (
 // All downloads on a validated socket compete for the same capacity.
 // Waiting senders retain their own ACK, timeout and cancellation handling.
 type downloadPath struct {
+	train                 time.Time
+	trainLeft             int
 	previous              time.Duration
 	cooldown              int
 	shifted               bool
@@ -70,6 +72,8 @@ func (p *downloadPath) reserve(now time.Time) (<-chan struct{}, time.Duration) {
 	defer p.mu.Unlock()
 	if p.window == 0 || p.flight == 0 && now.Sub(p.last) >= sessionIdle {
 		p.previous, p.cooldown, p.shifted = 0, 0, false
+		p.train = time.Time{}
+		p.trainLeft = 0
 		p.window = initialWindow
 		p.round, p.repairs = 0, 0
 		p.clean = 0
@@ -115,6 +119,8 @@ func (p *downloadPath) abandon(n int, stalled bool) {
 			p.lossy.Store(false)
 		}
 		p.previous, p.cooldown, p.shifted = 0, 0, false
+		p.train = time.Time{}
+		p.trainLeft = 0
 		p.window = initialWindow
 		p.round, p.repairs = 0, 0
 		p.best = 0
@@ -334,8 +340,23 @@ func (p *downloadPath) pace(now time.Time) time.Duration {
 		if !p.expanded && p.lossy.Load() {
 			spacing += spacing * parityCount / groupWidth
 		}
+		// Occasionally group existing payload into two ACK batches.
+		// Charge every send to the same clock. The short deadline
+		// discards unused slots if the source stops producing data.
+		if p.trainLeft > 0 && now.Sub(p.train) < 5*time.Millisecond {
+			p.trainLeft--
+			p.next = p.next.Add(spacing)
+			return 0
+		}
 		if p.next.After(now) {
 			return p.next.Sub(now)
+		}
+		if p.history && p.window >= 96 && p.flight >= 8 && p.window-p.flight >= 16 &&
+			p.spacing >= trainMin && spacing <= trainMax && p.base >= 150*time.Millisecond &&
+			now.Sub(p.train) >= p.base/4 && now.Sub(p.reduced) >= p.base {
+			p.train = now
+			p.trainLeft = 15
+			p.next = now
 		}
 		if floor := now.Add(-7 * spacing); p.next.Before(floor) {
 			p.next = floor
@@ -349,12 +370,14 @@ func (p *downloadPath) pace(now time.Time) time.Duration {
 // seconds. Estimate delivery from original packets received during a gap,
 // using fresh ACKs only. Discard stale or incomplete bitmap ranges.
 type deliveryTrack struct {
-	sampleACK, sampleSent   time.Time
-	sampleID                uint64
-	start                   time.Time
-	last                    uint64
-	recoverTo, protectTo    uint64
-	received, offered, runs int
+	priorACK, priorTX, verified time.Time
+	fast                        time.Duration
+	sampleACK, sampleSent       time.Time
+	sampleID                    uint64
+	start                       time.Time
+	last                        uint64
+	recoverTo, protectTo        uint64
+	received, offered, runs     int
 }
 
 // When no startup rate was available, detect a growing queue before
@@ -388,6 +411,9 @@ func (d *deliveryTrack) observe(p *downloadPath, a downloadAck, sent time.Time, 
 	// The protection budget is independent of congestion backoff.
 	if a.seen >= 64 && bits.OnesCount64(a.history) <= 48 {
 		d.protectTo = next + uint64(max(groupWidth*stripeLanes, p.current()/2))
+	}
+	if p.history {
+		d.sampleTrain(p, a, sent)
 	}
 	d.measure(p, a, sent)
 	n := a.seen - d.last
@@ -430,6 +456,9 @@ func (d *deliveryTrack) observe(p *downloadPath, a downloadAck, sent time.Time, 
 	d.recoverTo = next
 	p.clean = 0
 	p.lossy.Store(false)
+	p.trainLeft = 0
+	p.train = time.Time{}
+	d.fast = 0
 	p.reduced = a.at
 	p.spacing = step
 	p.window = min(p.window, max(initialWindow, int(p.base/step)*5/4))
@@ -464,4 +493,41 @@ func (p *downloadPath) reserveOpeningRetry(now time.Time, outstanding, copies in
 	}
 	p.next = now.Add(time.Duration(copies) * p.interval())
 	return true
+}
+
+const (
+	trainMin = 300 * time.Microsecond
+	trainMax = 1600 * time.Microsecond
+)
+
+// Require two separate intact bursts that both arrived substantially
+// faster than the current pacing estimate. Use the slower measurement,
+// cap the gain at 2x per RTT and ignore feedback from before a backoff.
+func (d *deliveryTrack) sampleTrain(p *downloadPath, a downloadAck, sent time.Time) {
+	count := a.seen - d.last
+	rx, tx := a.at.Sub(d.priorACK), sent.Sub(d.priorTX)
+	d.priorACK, d.priorTX = a.at, sent
+	if count < 6 || count > 12 || tx < 0 || tx > 3*time.Millisecond || rx <= 0 || bits.OnesCount64(a.history&(uint64(1)<<count-1)) != int(count) {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.spacing < trainMin || p.spacing > trainMax || p.train.IsZero() || sent.Before(p.reduced) ||
+		a.at.Sub(p.reduced) < 2*p.base || a.at.Sub(p.probed) < p.base || p.repairs*8 > p.round {
+		return
+	}
+	step := max(rx, tx) / time.Duration(count)
+	if step > p.spacing*3/5 || a.at.Sub(sent) > p.base+60*time.Millisecond {
+		return
+	}
+	if d.fast == 0 || d.verified.Before(p.reduced) || a.at.Sub(d.verified) > p.base*2 {
+		d.verified, d.fast = a.at, step
+		return
+	}
+	if a.at.Sub(d.verified) < p.base/8 {
+		return
+	}
+	p.spacing = max(p.spacing/2, max(step, d.fast)*5/4)
+	p.probed = a.at
+	d.fast = 0
 }

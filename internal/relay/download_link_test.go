@@ -357,6 +357,7 @@ func TestDownloadThroughput(t *testing.T) {
 	}{
 		{100, 0, 0, 950 * time.Millisecond},
 		{100, 63, 8, 1150 * time.Millisecond},
+		{100, 63, 20, 2100 * time.Millisecond},
 		{50, 0, 0, 1150 * time.Millisecond},
 		{50, 110, 8, 1250 * time.Millisecond},
 		{50, 157, 40, 1700 * time.Millisecond},
@@ -391,4 +392,25 @@ func TestDownloadDelayShift(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A noisy opening on ISIF left a 1,302 microsecond pacing interval.
+// Show that the same stream can recover without a new connection,
+// while a genuinely limited path keeps its original rate.
+func TestDownloadRateRefresh(t *testing.T) {
+	state := downloadTLS(t)
+	data := bytes.Repeat([]byte("abcdefgh"), 500000)
+	for i, rate := range []int{8, 100} {
+		t.Run(fmt.Sprintf("%dMbps", rate), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := downloadPath{expanded: true, history: true, window: 250, spacing: 1302 * time.Microsecond, base: 300 * time.Millisecond, last: time.Now(), sampled: true}
+				down := downloadLink{mbps: rate}
+				elapsed := runDownload(t, state, [16]byte{99, byte(i)}, &p, &down, data)
+				t.Logf("elapsed=%v wire=%d drops=%d spacing=%v", elapsed, down.bytes, down.dropped, p.spacing)
+				if down.dropped > 0 || down.bytes > 4400000 || rate == 100 && elapsed > 2200*time.Millisecond || rate == 8 && p.spacing < time.Millisecond {
+					t.Fatal("rate refresh", elapsed, p.spacing, down.bytes, down.dropped)
+				}
+			})
+		})
+	}
 }
