@@ -13,13 +13,62 @@ import (
 // BenchmarkFlowMixed separates the first transfer from subsequent transfers
 // on one authenticated socket. Use -benchtime=1x -count=5 under a controlled
 // network delay. All destinations are in memory, including the bulk origin.
-func BenchmarkFlowMixed(b *testing.B) { benchmarkMixed(b, false) }
+func BenchmarkFlowMixed(b *testing.B) { benchmarkMixed(b, false, false) }
 
-func BenchmarkFlowMixedUpload(b *testing.B) { benchmarkMixed(b, true) }
+func BenchmarkFlowMixedUpload(b *testing.B) { benchmarkMixed(b, true, false) }
 
-func benchmarkMixed(b *testing.B, upload bool) {
+// BenchmarkFlowPacedUpload reproduces a slow receiver on loopback
+// without network privileges. Use -benchtime=1x. Both the upload and
+// the eight foreground exchanges share a single authenticated socket.
+func BenchmarkFlowPacedUpload(b *testing.B) {
+	benchmarkMixed(b, true, true)
+}
+
+type pacedListener struct{ net.Listener }
+
+func (l pacedListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	if err := c.(*net.TCPConn).SetReadBuffer(32 << 10); err != nil {
+		c.Close()
+		return nil, err
+	}
+	return &pacedConn{Conn: c}, nil
+}
+
+type pacedConn struct {
+	net.Conn
+	next time.Time
+}
+
+func (c *pacedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p[:min(len(p), 4<<10)])
+	// Drain at 1 MiB/s without accumulating credit while idle.
+	now := time.Now()
+	if now.Sub(c.next) > 2*time.Millisecond {
+		c.next = now
+	}
+	c.next = c.next.Add(time.Duration(n) * time.Second / (1 << 20))
+	time.Sleep(time.Until(c.next))
+	return n, err
+}
+
+type shortSchedule struct {
+	count           int
+	delay, interval time.Duration
+}
+
+func benchmarkMixed(b *testing.B, upload, paced bool) {
 	bulk := netip.MustParseAddrPort("1.0.0.1:443")
-	data := bytes.Repeat([]byte("flow"), 1<<18)
+	schedule := shortSchedule{count: 4, interval: 175 * time.Millisecond}
+	size := 1 << 20
+	if paced {
+		size = 4 << 20
+		schedule = shortSchedule{count: 8, delay: 425 * time.Millisecond, interval: 425 * time.Millisecond}
+	}
+	data := bytes.Repeat([]byte("flow"), size/4)
 	dial := func(ctx context.Context, dst netip.AddrPort, udp bool) (io.ReadWriteCloser, error) {
 		if dst != bulk {
 			return echoDial(ctx, dst, udp)
@@ -53,16 +102,20 @@ func benchmarkMixed(b *testing.B, upload bool) {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { ln.Close() })
-	f := fixtureOn(b, gatewayListener{ln}, 32, dial)
+	var listener net.Listener = gatewayListener{ln}
+	if paced {
+		listener = pacedListener{listener}
+	}
+	f := fixtureOn(b, listener, 32, dial)
 	f.check(b)
-	first := mixedTransfer(b, f.client, bulk, data, upload)
+	first := mixedTransfer(b, f.client, bulk, data, upload, schedule)
 	var reused mixedTimes
 	for b.Loop() {
-		x := mixedTransfer(b, f.client, bulk, data, upload)
+		x := mixedTransfer(b, f.client, bulk, data, upload, schedule)
 		reused.body += x.body
 		reused.short += x.short
 	}
-	if f.handshakes.Load() != 1 || int(f.dials.Load()) != (b.N+1)*(shortRequests+1) {
+	if f.handshakes.Load() != 1 || int(f.dials.Load()) != (b.N+1)*(schedule.count+1) {
 		b.Fatal("unexpected session replacement or destination count")
 	}
 	b.ReportMetric(0, "ns/op")
@@ -72,11 +125,9 @@ func benchmarkMixed(b *testing.B, upload bool) {
 	b.ReportMetric(float64(reused.short)/float64(time.Millisecond)/float64(b.N), "reuse-short-ms")
 }
 
-const shortRequests = 4
-
 type mixedTimes struct{ body, short time.Duration }
 
-func mixedTransfer(b *testing.B, client *Native, bulk netip.AddrPort, data []byte, upload bool) mixedTimes {
+func mixedTransfer(b *testing.B, client *Native, bulk netip.AddrPort, data []byte, upload bool, schedule shortSchedule) mixedTimes {
 	b.Helper()
 	ctx, cancel := context.WithCancel(b.Context())
 	defer cancel()
@@ -103,10 +154,10 @@ func mixedTransfer(b *testing.B, client *Native, bulk netip.AddrPort, data []byt
 		elapsed time.Duration
 		err     error
 	}
-	results := make(chan result, shortRequests)
-	for j := range shortRequests {
+	results := make(chan result, schedule.count)
+	for j := range schedule.count {
 		go func() {
-			time.Sleep(time.Until(start.Add(time.Duration(j) * 175 * time.Millisecond)))
+			time.Sleep(time.Until(start.Add(schedule.delay + time.Duration(j)*schedule.interval)))
 			begin := time.Now()
 			conn := startFlow(ctx, client, false)
 			defer conn.Close()
@@ -130,12 +181,12 @@ func mixedTransfer(b *testing.B, client *Native, bulk netip.AddrPort, data []byt
 		b.Fatal("bulk transfer corrupted")
 	}
 	var sum time.Duration
-	for range shortRequests {
+	for range schedule.count {
 		r := <-results
 		if r.err != nil {
 			b.Fatal("short request failed", r.err)
 		}
 		sum += r.elapsed
 	}
-	return mixedTimes{elapsed, sum / shortRequests}
+	return mixedTimes{elapsed, sum / time.Duration(schedule.count)}
 }

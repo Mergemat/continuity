@@ -132,6 +132,9 @@ func (n *Native) dialFlow(ctx context.Context, addr netip.AddrPort) (*flowPathCo
 		h.Close()
 		return nil, err
 	}
+	if path.upload != nil {
+		path.upload.minWait = time.Duration(path.grantRTT.Load())
+	}
 	return path, nil
 }
 
@@ -298,7 +301,15 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 		reader.Close()
 		<-done
 	}()
+	// A lone stream must never hold back its own upload.
+	competing := path.upload.tracksOpens() && path.serving.Load() > 0
+	if competing {
+		path.upload.beginOpen(time.Duration(path.grantRTT.Load()))
+	}
 	res, err := n.openStream(path, req, cancel)
+	if competing {
+		path.upload.endOpen()
+	}
 	if err != nil {
 		return err
 	}

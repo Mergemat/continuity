@@ -131,3 +131,136 @@ func TestUploadPressure(t *testing.T) {
 		t.Fatal("unexpected connection or retry")
 	}
 }
+
+func TestOpenPriorityNeedsBothSignals(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		busy := false
+		q := newWriteGate(func() bool { return busy })
+		q.minWait = time.Millisecond
+		var blocked time.Time
+		q.beginOpen(200 * time.Millisecond)
+		time.Sleep(300 * time.Millisecond)
+		if q.shouldYield(&blocked) {
+			t.Fatal("slow destination held up a clear socket")
+		}
+		for range 2 {
+			busy = true
+			q.shouldYield(&blocked)
+			time.Sleep(sustainedWait - time.Millisecond)
+			q.shouldYield(&blocked)
+			busy = false
+			if q.shouldYield(&blocked) {
+				t.Fatal("combined unrelated socket waits")
+			}
+		}
+		busy = true
+		q.shouldYield(&blocked)
+		time.Sleep(sustainedWait)
+		q.shouldYield(&blocked)
+		busy = false
+		if !q.shouldYield(&blocked) {
+			t.Fatal("missed slow OPEN on a crowded socket")
+		}
+		q.endOpen()
+		if q.shouldYield(&blocked) {
+			t.Fatal("continued after the OPEN finished")
+		}
+		q.beginOpen(200 * time.Millisecond)
+		time.Sleep(300*time.Millisecond - time.Nanosecond)
+		if q.shouldYield(&blocked) {
+			t.Fatal("ignored the measured gateway RTT")
+		}
+		time.Sleep(time.Nanosecond)
+		if !q.shouldYield(&blocked) {
+			t.Fatal("missed the grace deadline")
+		}
+		time.Sleep(openRelief - 300*time.Millisecond)
+		if q.shouldYield(&blocked) {
+			t.Fatal("used stale socket pressure")
+		}
+		q.endOpen()
+	})
+}
+
+func TestOpenPrioritySharedDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := newWriteGate(func() bool { return false })
+		q.minWait = time.Millisecond
+		q.congested = time.Now()
+		q.beginOpen(time.Millisecond)
+		var blocked time.Time
+		time.Sleep(openGrace - time.Nanosecond)
+		if q.shouldYield(&blocked) {
+			t.Fatal("ignored minimum grace")
+		}
+		time.Sleep(time.Nanosecond)
+		started := time.Now()
+		if err := q.yield(t.Context()); err != nil || time.Since(started) != maxYield {
+			t.Fatal("priority changed the per-record budget", err)
+		}
+		q.beginOpen(time.Second)
+		q.endOpen()
+		q.congested = time.Now()
+		if !q.shouldYield(&blocked) {
+			t.Fatal("overlapping OPEN reset the grace period")
+		}
+		time.Sleep(openRelief - maxYield)
+		if q.shouldYield(&blocked) {
+			t.Fatal("overlapping OPEN extended the deadline")
+		}
+		q.endOpen()
+	})
+}
+
+func TestCancelUploadDuringOpenPriority(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := newWriteGate(func() bool { return false })
+		q.minWait = time.Millisecond
+		q.congested = time.Now()
+		q.beginOpen(time.Millisecond)
+		time.Sleep(openGrace)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- q.yield(ctx) }()
+		synctest.Wait()
+		cancel()
+		if !errors.Is(<-done, context.Canceled) {
+			t.Fatal("cancelled upload released data")
+		}
+		q.endOpen()
+		if q.shouldYield(new(time.Time)) || len(q.turn) != 0 {
+			t.Fatal("retained upload priority or queue ownership")
+		}
+	})
+}
+
+func TestUploadPriorityRequiresFullRoundTrip(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		busy := true
+		q := newWriteGate(func() bool { return busy })
+		q.minWait = 180 * time.Millisecond
+		q.beginOpen(q.minWait)
+		defer q.endOpen()
+		time.Sleep(300 * time.Millisecond)
+		var blocked time.Time
+		q.shouldYield(&blocked)
+		time.Sleep(q.minWait - time.Millisecond)
+		q.shouldYield(&blocked)
+		busy = false
+		if q.shouldYield(&blocked) {
+			t.Fatal("treated an ordinary acknowledgement delay as congestion")
+		}
+		busy = true
+		q.shouldYield(&blocked)
+		time.Sleep(q.minWait)
+		q.shouldYield(&blocked)
+		busy = false
+		if !q.shouldYield(&blocked) {
+			t.Fatal("missed a full round trip of pressure")
+		}
+		q.minWait = maxYield
+		if q.shouldYield(&blocked) {
+			t.Fatal("applied extra delay on a path longer than the sampling budget")
+		}
+	})
+}
