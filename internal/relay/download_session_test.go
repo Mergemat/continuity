@@ -151,3 +151,35 @@ func TestDownloadReplayOnlyGaps(t *testing.T) {
 		t.Fatal("replayed confirmed records", sent, err)
 	}
 }
+
+func TestDownloadAckBatch(t *testing.T) {
+	f, _, path, _ := datagramFixture(t, false, true)
+	f.check(t)
+	c := startFlow(t.Context(), f.client, false)
+	defer c.Close()
+	warmDownload(t, c, path)
+	if err := roundTrip(c, 16000); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	before := path.up.Load()
+	if err := roundTrip(c, 256<<10); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	sent := path.up.Load() - before
+	if sent < 16 || sent > 110 {
+		t.Fatal("unexpected feedback count", sent)
+	}
+	before = path.up.Load()
+	if err := roundTrip(c, 47); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(150 * time.Millisecond)
+	for path.up.Load() == before {
+		if time.Now().After(deadline) {
+			t.Fatal("last receipt held until more traffic")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}

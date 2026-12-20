@@ -31,6 +31,8 @@ type downloadReceiver struct {
 	failed    error
 	// Only the UDP reader updates receipt history.
 	highest, history uint64
+	ack              [ackSize]byte
+	unreported       int
 	parity           *parityWindow
 }
 
@@ -144,16 +146,31 @@ func (r *downloadReceiver) deliver(p []byte) error {
 	if err != nil {
 		return err
 	}
-	var ack [ackSize]byte
-	binary.BigEndian.PutUint64(ack[:], delivered)
 	id := binary.BigEndian.Uint64(p)
+	// A repair outside the range of the next bitmap needs its own ACK.
+	// Flush newer receipts first so they cannot be overwritten by the gap.
+	reordered := id < r.highest
+	if reordered && r.unreported > 0 {
+		if err := r.flushAck(); err != nil {
+			return err
+		}
+	}
 	if id > r.highest {
 		r.history <<= id - r.highest
 		r.highest = id
 	}
 	r.history |= 1 << (r.highest - id)
-	binary.BigEndian.PutUint64(ack[8:], id)
-	// Include previous receipts even if the ACKs reporting them were lost.
-	binary.BigEndian.PutUint64(ack[16:], r.history>>(r.highest-id))
-	return r.pipe.write(ack[:])
+	binary.BigEndian.PutUint64(r.ack[:], delivered)
+	binary.BigEndian.PutUint64(r.ack[8:], id)
+	binary.BigEndian.PutUint64(r.ack[16:], r.history>>(r.highest-id))
+	r.unreported++
+	if id <= 4 || reordered || delivered > id || r.unreported >= 8 {
+		return r.flushAck()
+	}
+	return nil
+}
+
+func (r *downloadReceiver) flushAck() error {
+	r.unreported = 0
+	return r.pipe.write(r.ack[:])
 }

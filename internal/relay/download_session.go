@@ -286,13 +286,29 @@ func (q *downloadInbox) start(ctx context.Context, local io.ReadWriteCloser) (*d
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		timer := time.NewTimer(time.Hour)
+		defer timer.Stop()
+		var due <-chan time.Time
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-due:
+				due = nil
+				if r.flushAck() != nil {
+					return
+				}
 			case data := <-q.queue:
 				if r.receive(data) != nil {
 					return
+				}
+				// Measure from the first pending receipt. Continuous input must
+				// never keep postponing the end of a batch.
+				if r.unreported == 0 {
+					due = nil
+				} else if due == nil {
+					timer.Reset(6 * time.Millisecond)
+					due = timer.C
 				}
 			}
 		}
