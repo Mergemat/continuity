@@ -53,6 +53,10 @@ func fixtureOn(t testing.TB, pc net.Listener, limit int, dial dialFunc) *fixture
 
 func fixtureWithHello(t testing.TB, pc net.Listener, limit int, dial dialFunc, hello func(*tls.ClientHelloInfo) (*tls.Config, error)) *fixture {
 	t.Helper()
+	return fixtureWithHub(t, pc, limit, dial, hello, nil)
+}
+func fixtureWithHub(t testing.TB, pc net.Listener, limit int, dial dialFunc, hello func(*tls.ClientHelloInfo) (*tls.Config, error), hub *datagramHub) *fixture {
+	t.Helper()
 	f := new(fixture)
 	dir := t.TempDir()
 	client, server := filepath.Join(dir, "device"), filepath.Join(dir, "gateway")
@@ -81,7 +85,7 @@ func fixtureWithHello(t testing.TB, pc net.Listener, limit int, dial dialFunc, h
 		done <- serveGateway(ctx, cfg, pc, policySet, func(ctx context.Context, dst netip.AddrPort, udp bool) (io.ReadWriteCloser, error) {
 			f.dials.Add(1)
 			return dial(ctx, dst, udp)
-		})
+		}, hub)
 	}()
 	t.Cleanup(func() {
 		cancel()

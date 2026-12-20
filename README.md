@@ -38,6 +38,8 @@ Save this as `gateway.json` on the server. Allow inbound TCP on the chosen port 
 }
 ```
 
+For HTTP/3 and other UDP apps, add `"datagrams": true` next to `"listen"` and allow inbound UDP on the same port. Choose a port where both TCP and UDP are free. The gateway fails to start if it cannot bind either socket. Leave this option out for a TCP-only listener.
+
 On the Mac, save this as `client.json`, replace the example IP, and run `continuity check client.json`.
 
 ```json
@@ -50,6 +52,8 @@ On the Mac, save this as `client.json`, replace the example IP, and run `continu
 ```
 
 `Flow/2 gateway verified` means the two peers authenticated and agreed on permissions. This check leaves routing unchanged. To route apps through the gateway, follow the [Celare setup](https://github.com/Mergemat/celare/blob/flow/docs/continuity.md).
+
+When both ends support datagrams, the core checks the UDP path while sending initial traffic over TLS. After a successful check, UDP packets can travel independently of TCP stalls. The first packets after a path failure may be lost. After four seconds without confirmation, the next send uses TLS and the client checks UDP again. TCP and new connections still depend on the TLS connection.
 
 The example allows public TCP ports 80 and 443 and UDP port 443. To add destination ports, set `tcp_ports` or `udp_ports` on the device entry, for example `"tcp_ports": "22,8000-8100"`, and `"extended_ports": true` on the client. Port 53 is reserved for the local resolver.
 

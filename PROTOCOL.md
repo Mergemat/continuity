@@ -1,6 +1,6 @@
 # Flow/2
 
-In steady state, one mutually authenticated TLS connection carries bidirectional HTTP/2 streams over TCP. Each stream represents a TCP connection or UDP association to one numeric destination. Streams on a connection share congestion control and the underlying network path.
+In steady state, one mutually authenticated TLS connection carries bidirectional HTTP/2 streams over TCP. Each stream represents a TCP connection or UDP association to one numeric destination. Streams on a connection share congestion control and the underlying network path. An admitted UDP association can also carry packets outside the stream when both ends support the optional datagram path.
 
 ## Establishing a connection
 
@@ -30,11 +30,21 @@ The gateway checks each request against the device certificate, destination poli
 Every record starts with two unsigned 16-bit network-order integers. The first counts the entire record, including this four-byte header. The second counts payload bytes. The remaining bytes are padding. Payloads must be nonempty. A record can occupy at most 16,375 bytes, or 256 bytes for OPEN. Each direction shares a padding allowance of 2,048 initial bytes plus one byte earned per eight unpadded record bytes, capped at 8,192 available bytes.
 
 - TCP bytes arrive in order. A clean request EOF ends the upload. The server sends a four-byte FIN record (total length 4, payload length 0) before a clean download half-close. This lets the client finish its upload. An incomplete record fails the stream.
-- Each UDP packet occupies one record, up to 2,048 payload bytes. Transport retransmissions preserve order and can delay newer packets. All streams share TCP loss recovery, including flows to unrelated destinations.
+- Each UDP packet sent on the stream occupies one record, up to 2,048 payload bytes. Transport retransmissions preserve order and can delay newer packets. All HTTP/2 streams share TCP loss recovery, including flows to unrelated destinations.
 - Each direction uses a 2 MiB per-stream receive window within an 8 MiB connection window. Even 1,024 pending streams use at most 4.25 MiB including OPEN records. This leaves connection credit for other traffic during a burst of new destinations.
 - The Linux gateway requests BBR on its listener and sets `TCP_NOTSENT_LOWAT` to 1 on each accepted socket. This asks Linux to signal write readiness when the unsent queue drains, giving HTTP/2 a chance to schedule smaller replies during bulk transfers. A write can still queue a full record. The threshold does not cap data in flight or remove TCP loss recovery delays. Unsupported options leave the host defaults in place. No system-wide settings change.
 - After the first 32 KiB of each TCP stream, a sender can yield for up to 250 ms per record before handing more data to HTTP/2. Each direction shares one queue check across streams. Short requests and UDP datagrams bypass this wait. Linux checks for more than 8 KiB of unsent data on uploads and downloads. The macOS client checks upload readiness with a 64 KiB `TCP_NOTSENT_LOWAT` threshold. If the socket or descriptor does not support the check, normal HTTP/2 backpressure applies. These local choices do not change the wire format.
 - A new OPEN can also make bulk uploads yield if the client observed continuous socket backpressure for at least one initial gateway round trip (minimum 32 ms) within the last 750 ms. If that round trip is 250 ms or longer, only the usual socket check applies. The grace period is 1.5 times the authenticated gateway round trip, with a 40 ms minimum. After that, overlapping OPENs share at most 750 ms of priority. Priority ends sooner if they all finish. This requires no extra messages and leaves the 250 ms per-record wait budget in place.
+
+## Optional UDP path
+
+The gateway setting `datagrams` binds UDP on the TCP listener address and port. For UDP associations the client requests `Continuity-Datagram: 1` in the POST. Only after normal device, port, capacity and destination checks can the gateway return a random 16-byte context in that header as unpadded base64url. Missing negotiation leaves the association on HTTP/2. Closing the stream removes the registration. A UDP packet cannot open a destination.
+
+Both peers export 64 bytes from that TLS connection using `EXPORTER-Continuity-Flow2-Datagram-v1` and the full context. The first 32 bytes key AES-256-GCM toward the gateway, the rest toward the client. Each packet starts with the first eight context bytes and a big-endian 64-bit word. The header is authenticated as associated data. Four zero bytes followed by the word form the nonce. A 16-byte tag follows the ciphertext. The high two bits select whole packet (0), first part (1), last part (2) or probe (3). Each direction increments one counter across all kinds from 1 through at most 2³²−1, then uses the stream. Receivers accept authenticated counters once within a 64-packet window.
+
+Each UDP payload on the network is at most 1,232 bytes. Application packets of 1,201 to 2,048 bytes use two consecutive counters, with 1,200 bytes in the first part. The receiver keeps at most 16 partial packets per association. Either part can arrive first. Missing parts or a slot collision can drop a packet without blocking later traffic. Flow adds no retransmission or congestion controller to this path. Applications such as QUIC handle loss.
+
+The client probes with 1,200 encrypted zero bytes. The gateway requires the TLS peer IP and pins the UDP source port on the first authenticated probe. It answers with an equal-size probe and waits for authenticated data before sending application replies over UDP. The client confirms the path on an authenticated reply. A socket write error or four seconds without confirmation moves new sends to the stream. The client retries the probe on demand, at most once every four seconds. Packets already sent are never replayed over TLS. A changed NAT port requires a new association for UDP delivery. Packet lengths, timing, association identifiers and counters are visible.
 
 ## Observable metadata
 

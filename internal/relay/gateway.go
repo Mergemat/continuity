@@ -30,9 +30,10 @@ type Device struct {
 }
 
 type ServerConfig struct {
-	Listen   string   `json:"listen"`
-	Identity string   `json:"identity"`
-	Devices  []Device `json:"devices"`
+	Datagrams bool     `json:"datagrams,omitempty"`
+	Listen    string   `json:"listen"`
+	Identity  string   `json:"identity"`
+	Devices   []Device `json:"devices"`
 }
 
 type policy struct {
@@ -43,6 +44,7 @@ type policy struct {
 
 type dialFunc func(context.Context, netip.AddrPort, bool) (io.ReadWriteCloser, error)
 type gateway struct {
+	datagrams *datagramHub
 	ctx       context.Context
 	devices   map[identity.Pin]policy
 	dial      dialFunc
@@ -95,7 +97,16 @@ func Serve(ctx context.Context, c ServerConfig) error {
 		return err
 	}
 	defer conn.Close()
-	return serveGateway(ctx, cfg, gatewayListener{conn}, devices, dialDestination)
+	var hub *datagramHub
+	if c.Datagrams {
+		socket, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(addr))
+		if err != nil {
+			return err
+		}
+		defer socket.Close()
+		hub = &datagramHub{socket: socket}
+	}
+	return serveGateway(ctx, cfg, gatewayListener{conn}, devices, dialDestination, hub)
 }
 
 func dialDestination(ctx context.Context, dst netip.AddrPort, udp bool) (io.ReadWriteCloser, error) {
@@ -113,8 +124,11 @@ func dialDestination(ctx context.Context, dst netip.AddrPort, udp bool) (io.Read
 	return idleTCP{conn.(*net.TCPConn)}, nil
 }
 
-func serveGateway(ctx context.Context, cfg *tls.Config, conn net.Listener, devices map[identity.Pin]policy, dial dialFunc) error {
-	g := &gateway{ctx: ctx, devices: devices, dial: dial, perDevice: map[identity.Pin]int{}}
+func serveGateway(ctx context.Context, cfg *tls.Config, conn net.Listener, devices map[identity.Pin]policy, dial dialFunc, hub *datagramHub) error {
+	if hub != nil {
+		go hub.serve()
+	}
+	g := &gateway{ctx: ctx, datagrams: hub, devices: devices, dial: dial, perDevice: map[identity.Pin]int{}}
 	tlsConfig := cfg.Clone()
 	tlsConfig.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024}
 	protocols := new(http.Protocols)

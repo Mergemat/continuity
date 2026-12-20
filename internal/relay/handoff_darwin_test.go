@@ -205,7 +205,7 @@ func TestHandoffAddressFamily(t *testing.T) {
 	launch := func(l net.Listener) func() {
 		ctx, stop := context.WithCancel(t.Context())
 		done := make(chan error, 1)
-		go func() { done <- serveGateway(ctx, cfg, l, policySet, echoDial) }()
+		go func() { done <- serveGateway(ctx, cfg, l, policySet, echoDial, nil) }()
 		finish := func() {
 			stop()
 			if e := <-done; e != nil {

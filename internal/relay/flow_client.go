@@ -303,11 +303,18 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 	req.Body = reader
 	req.ContentLength = -1
 	req.Header.Set("Content-Type", "application/octet-stream")
+	var packets *datagramReader
+	var source io.Reader = c
+	if udp {
+		req.Header.Set(datagramHeader, "1")
+		packets = &datagramReader{ReadWriteCloser: c, client: true}
+		source = packets
+	}
 	ready := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
 		// Yield before feeding the HTTP/2 body pipe so other streams can write.
-		src := path.upload.reader(ctx, trafficReader{c, n, path, false}, udp)
+		src := path.upload.reader(ctx, trafficReader{source, n, path, false}, udp)
 		err := sendFlow(ctx, src, writer, path.cover, udp, nil, ready)
 		writer.CloseWithError(err)
 		if err != nil {
@@ -344,6 +351,10 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 	close(ready)
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
+	if packets != nil && res.Header.Get(datagramHeader) != "" {
+		stopPackets := n.startDatagrams(ctx, path, res, packets, c)
+		defer stopPackets()
+	}
 	if err := receiveFlow(trafficReader{res.Body, n, path, true}, c, udp, true); err != nil {
 		return err
 	}

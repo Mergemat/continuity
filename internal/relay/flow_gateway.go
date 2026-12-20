@@ -93,6 +93,11 @@ func (g *gateway) serveFlow(w http.ResponseWriter, r *http.Request, device ident
 		return
 	}
 	defer local.Close()
+	if packet && g.datagrams != nil && headerIs(r.Header, datagramHeader, "1") {
+		var unregister func()
+		local, unregister = g.datagrams.register(ctx, w, r, local)
+		defer unregister()
+	}
 	padHeaders(w.Header(), conn.cover)
 	w.Header().Set(flowHeader, flowVersion)
 	w.Header().Set("Content-Type", "application/octet-stream")
