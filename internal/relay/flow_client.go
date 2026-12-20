@@ -221,26 +221,33 @@ func pathUnavailable(err error) bool {
 func (n *Native) forwardFlow(ctx context.Context, c io.ReadWriteCloser, dst netip.AddrPort, udp bool) {
 	defer c.Close()
 	start := time.Now()
+	var established bool
 	path, err := n.acquireFlow(ctx, false)
 	if err == nil {
-		err = n.runFlow(ctx, path, c, dst, udp)
+		err = n.runFlow(ctx, path, c, dst, udp, &established)
 	}
 	if n.config.Stats {
-		stats := map[string]any{"flow": true, "ok": err == nil, "udp": udp, "durationMs": time.Since(start).Milliseconds()}
+		stats := map[string]any{"udp": udp, "durationMs": time.Since(start).Milliseconds(), "lastPath": "h3"}
+		if udp {
+			stats["established"] = established
+		} else {
+			stats["ok"] = err == nil
+		}
 		if d, ok := c.(idleDatagram); ok {
 			if q, ok := d.Conn.(interface {
 				UDPIngress() (uint64, uint64, uint64)
 				MaxUDPQueueWait() time.Duration
 			}); ok {
-				stats["received"], stats["overflow"], stats["closedDrops"] = q.UDPIngress()
-				stats["maxQueueMicros"] = q.MaxUDPQueueWait().Microseconds()
+				_, overflow, closed := q.UDPIngress()
+				stats["udpIngressDropped"] = overflow + closed
+				stats["maxUDPQueueWaitMs"] = q.MaxUDPQueueWait().Milliseconds()
 			}
 		}
 		json.NewEncoder(os.Stderr).Encode(stats)
 	}
 }
 
-func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWriteCloser, dst netip.AddrPort, udp bool) error {
+func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWriteCloser, dst netip.AddrPort, udp bool, established *bool) error {
 	open, err := flowwire.Open(dst, udp)
 	if err != nil {
 		return err
@@ -277,6 +284,7 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 		if !stop() || res.StatusCode != 200 || !headerIs(res.Header, flowHeader, flowVersion) {
 			return ErrDenied
 		}
+		*established = true
 		return nil
 	})
 }
