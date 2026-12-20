@@ -3,6 +3,7 @@ package relay
 import (
 	"encoding/binary"
 	"math/bits"
+	"time"
 
 	"github.com/Mergemat/continuity/internal/flowwire"
 )
@@ -10,10 +11,12 @@ import (
 // Systematic erasure coding. Data records travel immediately, including on a
 // short or interrupted block. A final partial block is shortened at EOF.
 const (
-	parityBit   uint64 = 1 << 63
-	groupWidth         = 32
-	parityCount        = 8
-	symbolSize         = downloadPayload + 2
+	parityBit    uint64 = 1 << 63
+	groupWidth          = 32
+	stripeLanes         = 8
+	stripePrefix        = 2 * groupWidth
+	parityCount         = 8
+	symbolSize          = downloadPayload + 2
 )
 
 // Cauchy coefficients over GF(256), primitive polynomial 0x11d. Every
@@ -59,9 +62,10 @@ func addRecord(dst []byte, src []byte, c byte) {
 }
 
 type parityGroup struct {
-	start uint64
-	count int
-	rows  [parityCount][symbolSize]byte
+	stride uint64
+	start  uint64
+	count  int
+	rows   [parityCount][symbolSize]byte
 }
 
 func (g *parityGroup) add(data []byte) {
@@ -72,46 +76,82 @@ func (g *parityGroup) add(data []byte) {
 }
 func (g *parityGroup) packet(row int) []byte {
 	var b [downloadPrefix + symbolSize]byte
-	binary.BigEndian.PutUint64(b[:], parityBit|((g.start+uint64(g.count)-2)<<3)|uint64(row))
+	binary.BigEndian.PutUint64(b[:], parityBit|((g.start+uint64(g.count-1)*g.stride-1)<<3)|uint64(row))
 	copy(b[downloadPrefix:], g.rows[row][:])
 	return b[:]
 }
 
-func blockStart(id uint64) uint64 { return (id-1)/groupWidth*groupWidth + 1 }
+// The first two blocks stay narrow so handshake and short responses
+// never wait for a large stripe. Then consecutive records rotate through
+// independent groups. Data still leaves immediately in sequence order.
+func stripe(id uint64, expanded bool) (base, stride uint64) {
+	if !expanded || id <= stripePrefix {
+		return (id-1)/groupWidth*groupWidth + 1, 1
+	}
+	const span = stripeLanes * groupWidth
+	return id - (id-stripePrefix-1)%span, stripeLanes
+}
+
+type parityStripe [stripeLanes]*parityGroup
 
 func (f *downloadFlight) protect(id uint64, data []byte) error {
-	if id == blockStart(id) {
+	base, stride := stripe(id, f.path.expanded)
+	if id == base {
 		f.parity = nil
 		if f.path.lossy.Load() {
-			f.parity = &parityGroup{start: id}
+			f.parity = new(parityStripe)
 		}
 	}
-	g := f.parity
-	if g == nil {
+	if f.parity == nil {
 		return nil
 	}
-	if id != g.start+uint64(g.count) {
+	lane := (id - base) % stride
+	g := f.parity[lane]
+	if id == base+lane {
+		g = &parityGroup{start: id, stride: stride}
+		f.parity[lane] = g
+	}
+	if g == nil || id != g.start+uint64(g.count)*stride {
+		// A TLS record broke this run. Never code across a gap.
 		f.parity = nil
 		return nil
 	}
 	g.add(data)
-	if g.count == groupWidth {
+	if id+1 == base+groupWidth*stride {
 		return f.finishBlock()
 	}
 	return nil
 }
 
-// Empty columns of the final block are known zeros. A partial block uses
-// one extra packet per four records, rounded up, only once at EOF.
+// Send parity in the same lane order as the data. A burst spanning
+// the data/parity boundary then costs each lane roughly equal erasures.
 func (f *downloadFlight) finishBlock() error {
-	g := f.parity
+	groups := f.parity
 	f.parity = nil
-	if g == nil || g.start == 1 && g.count <= 4 {
+	if groups == nil {
 		return nil
 	}
-	for row := 0; row < (g.count*parityCount+groupWidth-1)/groupWidth; row++ {
-		if err := f.link.write(g.packet(row)); err != nil {
-			return err
+	for row := range parityCount {
+		// A short final row occupies a prefix of the lanes.
+		packets := 0
+		for _, g := range groups {
+			if g == nil || g.start == 1 && g.count <= 4 || row*groupWidth >= g.count*parityCount {
+				break
+			}
+			packets++
+		}
+		if packets == 0 {
+			break
+		}
+		if f.path.expanded {
+			if delay := f.path.chargeRow(time.Now(), packets); delay > 0 {
+				time.Sleep(delay)
+			}
+		}
+		for _, g := range groups[:packets] {
+			if err := f.link.write(g.packet(row)); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -119,8 +159,12 @@ func (f *downloadFlight) finishBlock() error {
 
 // Keep a bounded history of recently received datagrams. Older gaps still
 // use ordinary selective retransmission. The per-stream reader owns p.
-type parityWindow [4]receivedGroup
+type parityWindow struct {
+	expanded bool
+	groups   [stripeLanes * 2]*receivedGroup
+}
 type receivedGroup struct {
+	stride    uint64
 	start     uint64
 	data      [groupWidth][]byte
 	rows      [parityCount][]byte
@@ -143,14 +187,21 @@ func (w *parityWindow) recover(p []byte, deliver func([]byte) error) error {
 	} else if id == 0 || len(p) > downloadPrefix+downloadPayload {
 		return flowwire.ErrRecord
 	}
-	start := blockStart(id)
-	col := int(id - start)
-	g := &w[(start-1)/groupWidth%uint64(len(w))]
+	base, stride := stripe(id, w.expanded)
+	lane := (id - base) % stride
+	start := base + lane
+	col := int((id - start) / stride)
+	index := ((base-1)/groupWidth + lane) % uint64(len(w.groups))
+	g := w.groups[index]
+	if g == nil {
+		g = new(receivedGroup)
+		w.groups[index] = g
+	}
 	if start < g.start || start == g.start && g.present == ^uint32(0) {
 		return nil
 	}
 	if start != g.start {
-		*g = receivedGroup{start: start}
+		*g = receivedGroup{start: start, stride: stride}
 	}
 	if raw&parityBit != 0 {
 		width := col + 1
@@ -240,7 +291,7 @@ func (g *receivedGroup) restore(n int, deliver func([]byte) error) error {
 		if size == 0 || size > downloadPayload {
 			return flowwire.ErrRecord
 		}
-		p := binary.BigEndian.AppendUint64(nil, g.start+uint64(cols[i]))
+		p := binary.BigEndian.AppendUint64(nil, g.start+uint64(cols[i])*g.stride)
 		if err := deliver(append(p, rhs[i][2:2+size]...)); err != nil {
 			return err
 		}

@@ -17,6 +17,8 @@ import (
 
 const (
 	sessionHeader = "Continuity-Downloads"
+	modeHeader    = "Continuity-Download-Mode"
+	stripedMode   = "stripe8-2048"
 	streamHeader  = "Continuity-Stream"
 	streamPrefix  = 8
 	sessionIdle   = 15 * time.Second
@@ -89,6 +91,10 @@ func (h *datagramHub) grant(conn *connection, r *http.Request, w http.ResponseWr
 			return
 		}
 		s := &downloadSession{link: l}
+		s.path.expanded = headerIs(r.Header, modeHeader, stripedMode)
+		if s.path.expanded {
+			w.Header().Set(modeHeader, stripedMode)
+		}
 		conn.downloads.Store(s)
 		w.Header().Set(sessionHeader, base64.RawURLEncoding.EncodeToString(token[:]))
 		go func() {
@@ -158,18 +164,20 @@ func (s *downloadSession) run(ctx context.Context, socket *net.UDPConn, box *dat
 }
 
 type downloadClient struct {
-	socket  net.Conn
-	link    *datagramLink
-	next    atomic.Uint64
-	streams sync.Map // uint64 -> *downloadInbox
-	expires atomic.Int64
-	closed  atomic.Bool
-	done    chan struct{}
+	expanded bool
+	socket   net.Conn
+	link     *datagramLink
+	next     atomic.Uint64
+	streams  sync.Map // uint64 -> *downloadInbox
+	expires  atomic.Int64
+	closed   atomic.Bool
+	done     chan struct{}
 }
 
 type downloadInbox struct {
-	pipe  downloadPipe
-	queue chan []byte
+	expanded bool
+	pipe     downloadPipe
+	queue    chan []byte
 }
 
 func (n *Native) openDownloads(ctx context.Context, path *flowPathConn, res *http.Response) {
@@ -185,7 +193,10 @@ func (n *Native) openDownloads(ctx context.Context, path *flowPathConn, res *htt
 	if err != nil {
 		return
 	}
-	client := &downloadClient{socket: socket, link: l, done: make(chan struct{})}
+	client := &downloadClient{
+		socket: socket, link: l, done: make(chan struct{}),
+		expanded: headerIs(res.Header, modeHeader, stripedMode),
+	}
 	path.downloads = client
 	path.h.SetStateHook(func(h *http.ClientConn) {
 		if h.Err() != nil {
@@ -271,7 +282,11 @@ func (c *downloadClient) reserve(req *http.Request) *downloadInbox {
 		c.socket.Close()
 		return nil
 	}
-	q := &downloadInbox{pipe: downloadPipe{id, c.link}, queue: make(chan []byte, 64)}
+	capacity := 64
+	if c.expanded {
+		capacity = stripeLanes * groupWidth
+	}
+	q := &downloadInbox{expanded: c.expanded, pipe: downloadPipe{id, c.link}, queue: make(chan []byte, capacity)}
 	c.streams.Store(id, q)
 	req.Header.Set(streamHeader, strconv.FormatUint(id, 10))
 	c.probe()
@@ -281,7 +296,7 @@ func (c *downloadClient) reserve(req *http.Request) *downloadInbox {
 // Only start delivering buffered packets after the matching POST succeeds.
 // A stalled local writer cannot stall the session or another stream.
 func (q *downloadInbox) start(ctx context.Context, local io.ReadWriteCloser) (*downloadReceiver, func()) {
-	r := &downloadReceiver{local: local, pipe: &q.pipe}
+	r := &downloadReceiver{local: local, pipe: &q.pipe, expanded: q.expanded}
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {

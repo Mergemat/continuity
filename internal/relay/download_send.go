@@ -12,7 +12,10 @@ import (
 	"github.com/Mergemat/continuity/internal/flowwire"
 )
 
-type downloadAck struct{ delivered, seen, history uint64 }
+type downloadAck struct {
+	delivered, seen, history uint64
+	at                       time.Time
+}
 type downloadSender struct {
 	path   *downloadPath
 	pipe   downloadPipe
@@ -32,7 +35,7 @@ func (s *downloadSender) activate() {
 }
 
 func (s *downloadSender) control(p []byte) {
-	a := downloadAck{binary.BigEndian.Uint64(p), binary.BigEndian.Uint64(p[8:]), binary.BigEndian.Uint64(p[16:])}
+	a := downloadAck{binary.BigEndian.Uint64(p), binary.BigEndian.Uint64(p[8:]), binary.BigEndian.Uint64(p[16:]), time.Now()}
 	select {
 	case s.acks <- a:
 	default:
@@ -41,7 +44,6 @@ func (s *downloadSender) control(p []byte) {
 
 type downloadSegment struct {
 	data     []byte
-	size     int
 	sent     time.Time
 	received bool
 	repairs  int
@@ -50,16 +52,50 @@ type downloadSegment struct {
 // The sending goroutine owns the window. Records stay here until the Mac
 // reports a contiguous write, even when a selective ACK arrived earlier.
 type downloadFlight struct {
-	parity                *parityGroup
-	link                  *downloadPipe
-	slots                 []downloadSegment
-	base, next            uint64
-	outstanding, buffered int
-	path                  *downloadPath
-	srtt, variation       time.Duration
+	initial         ackBurst
+	expanded        bool
+	parity          *parityStripe
+	link            *downloadPipe
+	slots           []downloadSegment
+	base, next      uint64
+	outstanding     int
+	path            *downloadPath
+	srtt, variation time.Duration
 }
 
-func (f *downloadFlight) slot(id uint64) *downloadSegment { return &f.slots[id%downloadWindow] }
+func (f *downloadFlight) slot(id uint64) *downloadSegment {
+	return &f.slots[id%uint64(len(f.slots))]
+}
+
+// Grow the sequence ring only when a flight fills it. Move packet
+// references, preserving sequence numbers and individual repair timers.
+func (f *downloadFlight) room() bool {
+	if f.next-f.base < uint64(len(f.slots)) {
+		return true
+	}
+	n := max(16, len(f.slots)*2)
+	if n > downloadWindow {
+		if f.expanded || !f.path.extend() {
+			return false
+		}
+		f.expanded = true
+		n = expandedWindow
+	}
+	slots := make([]downloadSegment, n)
+	for id := f.base; id < f.next; id++ {
+		slots[id%uint64(n)] = *f.slot(id)
+	}
+	f.slots = slots
+	return true
+}
+
+func (f *downloadFlight) releaseExtension() {
+	if f.expanded {
+		f.expanded = false
+		f.slots = nil
+		f.path.extensions.Add(-1)
+	}
+}
 
 func (f *downloadFlight) timeout() time.Duration {
 	if f.srtt == 0 {
@@ -73,8 +109,6 @@ func (f *downloadFlight) push(p []byte) error {
 	slot.data = append(slot.data[:0], make([]byte, downloadPrefix)...)
 	binary.BigEndian.PutUint64(slot.data, f.next)
 	slot.data = append(slot.data, p...)
-	slot.size = len(p)
-	f.buffered += len(p)
 	f.outstanding++
 	slot.sent = time.Now()
 	slot.received, slot.repairs = false, 0
@@ -120,6 +154,12 @@ func (f *downloadFlight) acknowledge(a downloadAck) error {
 		var elapsed time.Duration
 		if !seen.received && seen.repairs == 0 {
 			elapsed = time.Since(seen.sent)
+			if !a.at.IsZero() {
+				elapsed = a.at.Sub(seen.sent)
+			}
+			if a.seen <= 4 && !a.at.IsZero() {
+				f.initial.observe(f.path, a, seen)
+			}
 			if f.srtt == 0 {
 				f.srtt = elapsed
 				f.variation = elapsed / 2
@@ -140,14 +180,18 @@ func (f *downloadFlight) acknowledge(a downloadAck) error {
 	for f.base <= a.delivered {
 		slot := f.slot(f.base)
 		f.received(slot, 0)
-		f.buffered -= slot.size
 		f.base++
+	}
+	if f.base == f.next {
+		f.releaseExtension()
 	}
 	// Repair a gap only after three later packets arrived. Count actual
 	// acknowledgements, not the distance of a single reordered packet.
 	if a.seen < f.base+3 {
 		return nil
 	}
+	base, stride := stripe(a.seen, f.path.expanded)
+	waitParity := f.path.lossy.Load() && f.next >= base+stride*groupWidth
 	later := 0
 	for id := a.seen; id >= f.base; id-- {
 		slot := f.slot(id)
@@ -156,7 +200,7 @@ func (f *downloadFlight) acknowledge(a downloadAck) error {
 			continue
 		}
 		// Give parity a chance to arrive before issuing duplicate repairs.
-		if f.path.lossy.Load() && blockStart(a.seen) == blockStart(id) && f.next >= blockStart(id)+groupWidth {
+		if waitParity && id >= base {
 			continue
 		}
 		if later < 3 || slot.repairs >= 3 || slot.repairs > 0 && time.Since(slot.sent) < max(20*time.Millisecond, f.srtt+f.srtt/4) {
@@ -248,7 +292,10 @@ func (s *downloadSender) copy(ctx context.Context, local io.ReadWriteCloser, w i
 
 func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBlock, recycle chan<- *downloadBlock, stream func(uint64, []byte) error) error {
 	f := downloadFlight{next: 1, base: 1, path: s.path}
-	defer func() { s.path.abandon(f.outstanding, false) }()
+	defer func() {
+		s.path.abandon(f.outstanding, false)
+		f.releaseExtension()
+	}()
 	ready := s.ready
 	var acks <-chan downloadAck
 	fallback := func() error {
@@ -258,6 +305,7 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 			return err
 		}
 		f.link = nil
+		f.releaseExtension()
 		f.slots = nil
 		acks = nil
 		return nil
@@ -272,7 +320,6 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 		ready = nil
 		f.link = &s.pipe
 		acks = s.acks
-		f.slots = make([]downloadSegment, downloadWindow)
 	}
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
@@ -304,8 +351,7 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 					data = nil
 					continue
 				}
-				room := f.next-f.base < downloadWindow && f.buffered+min(len(data), downloadPayload) <= downloadBytes
-				if room {
+				if f.room() {
 					var wait time.Duration
 					credit, wait = s.path.reserve(time.Now())
 					// A different stream owns every slot. With no UDP data
@@ -386,7 +432,6 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 			f.link = &s.pipe
 			ready = nil
 			acks = s.acks
-			f.slots = make([]downloadSegment, downloadWindow)
 		case ack := <-acks:
 			if err := acknowledge(ack); err != nil {
 				return err

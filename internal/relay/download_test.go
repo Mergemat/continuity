@@ -273,32 +273,41 @@ func TestDownloadMixedReorder(t *testing.T) {
 }
 
 func TestDownloadReorderBudget(t *testing.T) {
-	r := &downloadReceiver{local: io.Discard}
-	size := flowwire.MaxPayload - downloadPrefix
-	for i := uint64(2); i < downloadWindow; i++ {
-		old := r.buffered
-		rec := make([]byte, flowwire.MaxPayload)
-		binary.BigEndian.PutUint64(rec, i)
-		_, err := r.Write(rec)
-		if old+size > downloadBytes {
-			if err != flowwire.ErrRecord || r.buffered != old {
-				t.Fatal("reorder byte cap not enforced")
-			}
-			return
+	for _, limit := range []int{downloadWindow, expandedWindow} {
+		r := &downloadReceiver{expanded: limit == expandedWindow, local: io.Discard}
+		frame := func(i int, size int) []byte {
+			rec := make([]byte, downloadPrefix+size)
+			binary.BigEndian.PutUint64(rec, uint64(i))
+			return rec
 		}
-		if err != nil || r.buffered != old+size {
-			t.Fatalf("reorder accounting %d %v", r.buffered, err)
+		if _, err := r.accept(frame(limit+1, 1), true); err != flowwire.ErrRecord {
+			t.Fatal("accepted record beyond window", limit, err)
+		}
+		if _, err := r.accept(frame(limit, 1), true); err != nil {
+			t.Fatal("rejected last record", limit, err)
+		}
+		budget := limit * downloadPayload
+		i := 2
+		for r.buffered < budget {
+			old := r.buffered
+			size := min(flowwire.MaxPayload-downloadPrefix, budget-old)
+			if _, err := r.Write(frame(i, size)); err != nil || r.buffered != old+size {
+				t.Fatal("reorder accounting", r.buffered, err)
+			}
+			i++
+		}
+		if _, err := r.Write(frame(i, 1)); err != flowwire.ErrRecord || r.buffered != budget {
+			t.Fatal("reorder byte cap", limit, r.buffered, err)
 		}
 	}
-	t.Fatal("did not reach limit")
 }
 
 // UDP records 3 and 4 reach the receiver while record 2 is still in the
 // TCP socket. Acknowledging either twice must never grow the window twice.
 func TestDownloadCredit(t *testing.T) {
-	f := downloadFlight{base: 3, next: 5, path: &downloadPath{window: initialWindow, flight: 2}, outstanding: 2, buffered: 2000, slots: make([]downloadSegment, downloadWindow)}
+	f := downloadFlight{base: 3, next: 5, path: &downloadPath{window: initialWindow, flight: 2}, outstanding: 2, slots: make([]downloadSegment, downloadWindow)}
 	for _, i := range []uint64{3, 4} {
-		*f.slot(i) = downloadSegment{data: make([]byte, 1008), sent: time.Now(), size: 1000}
+		*f.slot(i) = downloadSegment{data: make([]byte, 1008), sent: time.Now()}
 	}
 	ack := func(delivered, seen uint64) {
 		t.Helper()
@@ -309,8 +318,13 @@ func TestDownloadCredit(t *testing.T) {
 	ack(1, 4)
 	ack(1, 3)
 	ack(1, 4)
-	if f.path.flight != 0 || f.path.round != 2 || f.outstanding != 0 || f.buffered != 2000 || f.base != 3 {
-		t.Fatalf("premature release or double count: %d %d %d %d", f.path.round, f.outstanding, f.buffered, f.base)
+	if f.path.flight != 0 || f.path.round != 2 || f.outstanding != 0 || f.next-f.base != 2 || f.base != 3 {
+		t.Fatalf("premature release or double count: %d %d %d %d", f.path.round, f.outstanding, f.next, f.base)
+	}
+	for _, id := range []uint64{3, 4} {
+		if !f.slot(id).received || len(f.slot(id).data) != 1008 {
+			t.Fatal("discarded undelivered record", id)
+		}
 	}
 	ack(1, 99)
 	ack(99, 3)
@@ -319,7 +333,7 @@ func TestDownloadCredit(t *testing.T) {
 	}
 	ack(4, 0)
 	ack(4, 3)
-	if f.path.flight != 0 || f.path.round != 2 || f.base != 5 || f.buffered != 0 || f.outstanding != 0 {
+	if f.path.flight != 0 || f.path.round != 2 || f.base != 5 || f.next != f.base || f.outstanding != 0 {
 		t.Fatal("delivery did not release the retained window exactly once")
 	}
 }
@@ -371,5 +385,41 @@ func TestDownloadLostAcknowledgements(t *testing.T) {
 	}
 	if f.base != 37 || f.outstanding != 0 || f.path.flight != 0 || f.path.round != 6 {
 		t.Fatal("delivery did not clear retained records")
+	}
+}
+
+type downloadWrites struct {
+	bytes.Buffer
+	calls int
+}
+
+func (w *downloadWrites) Write(p []byte) (int, error) {
+	w.calls++
+	return w.Buffer.Write(p)
+}
+
+func TestDownloadGapCoalescing(t *testing.T) {
+	var w downloadWrites
+	r := downloadReceiver{local: &w, expanded: true}
+	var want bytes.Buffer
+	for id := 1; id <= expandedWindow; id++ {
+		data := bytes.Repeat([]byte{byte(id)}, downloadPayload)
+		want.Write(data)
+		if id == 1 {
+			continue
+		}
+		if _, err := r.accept(append(binary.BigEndian.AppendUint64(nil, uint64(id)), data...), true); err != nil {
+			t.Fatal(id, err)
+		}
+	}
+	if w.calls != 0 {
+		t.Fatal("advanced before repair")
+	}
+	frame := append(binary.BigEndian.AppendUint64(nil, 1), want.Bytes()[:downloadPayload]...)
+	if n, err := r.accept(frame, true); err != nil || n != expandedWindow || len(r.pending) != 0 || r.buffered != 0 {
+		t.Fatal(n, err, r.buffered)
+	}
+	if !bytes.Equal(w.Bytes(), want.Bytes()) || w.calls > expandedWindow/10 {
+		t.Fatal("incorrect batch", w.Len(), w.calls)
 	}
 }

@@ -14,7 +14,7 @@ func TestDownloadParity(t *testing.T) {
 	rng := rand.New(rand.NewPCG(19, 84))
 	for trial := range 192 {
 		var w parityWindow
-		group := parityGroup{start: 1}
+		group := parityGroup{stride: 1, start: 1}
 		var records [groupWidth][]byte
 		for i := range groupWidth {
 			n := 1 + rng.IntN(downloadPayload)
@@ -131,7 +131,7 @@ func TestDownloadParityBurst(t *testing.T) {
 func TestDownloadShortenedBlock(t *testing.T) {
 	for size := 1; size < groupWidth; size++ {
 		var w parityWindow
-		group := parityGroup{start: groupWidth + 1}
+		group := parityGroup{stride: 1, start: groupWidth + 1}
 		var restored [][]byte
 		receive := func(b []byte) error { restored = append(restored, b); return nil }
 		missing := (size + 3) / 4
@@ -157,5 +157,79 @@ func TestDownloadShortenedBlock(t *testing.T) {
 				t.Fatal("bad short block", size, i)
 			}
 		}
+	}
+}
+
+// No feedback or retries. Lose a whole burst of encrypted packets, including
+// a case straddling the last data and first parity packet of a full stripe.
+func TestDownloadStripedBurst(t *testing.T) {
+	f, _, _, _ := datagramFixture(t, false, true)
+	f.check(t)
+	path := f.client.flow.live
+	if path.downloads == nil || !path.downloads.expanded {
+		t.Fatal("striped downloads not negotiated")
+	}
+	req, err := f.client.flowRequest(t.Context(), path, http.MethodHead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := path.h.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	for _, tc := range []struct {
+		name                string
+		count, offset, drop int
+	}{
+		{"middle", 256, 23, 64}, {"data-parity", 256, 221, 64}, {"short", 107, 12, 24}, {"next-stripe", 512, 330, 64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx, err := newDatagram(res.TLS, [16]byte{9, byte(tc.offset)}, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rx, err := newDatagram(res.TLS, [16]byte{9, byte(tc.offset)}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got, want bytes.Buffer
+			r := downloadReceiver{expanded: true, local: &got, pipe: &downloadPipe{1, rx}, delivered: stripePrefix}
+			rx.send = func([]byte) error { return nil }
+			sent := 0
+			tx.send = func(wire []byte) error {
+				i := sent
+				sent++
+				if i >= tc.offset && i < tc.offset+tc.drop {
+					return nil
+				}
+				data, ok := rx.open(bytes.Clone(wire))
+				if !ok {
+					t.Fatal("bad datagram")
+				}
+				return r.receive(data[streamPrefix:])
+			}
+			flight := downloadFlight{path: &downloadPath{expanded: true}, link: &downloadPipe{1, tx}, base: stripePrefix + 1, next: stripePrefix + 1}
+			flight.path.lossy.Store(true)
+			for i := range tc.count {
+				payload := bytes.Repeat([]byte{byte(i)}, downloadPayload-i)
+				want.Write(payload)
+				if !flight.room() {
+					t.Fatal("window full")
+				}
+				if err := flight.push(payload); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := flight.finishBlock(); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got.Bytes(), want.Bytes()) || r.buffered != 0 || r.delivered != stripePrefix+uint64(tc.count) {
+				t.Fatal(got.Len(), want.Len(), r.buffered, r.delivered)
+			}
+			if tc.count%256 == 0 && sent != tc.count*5/4 {
+				t.Fatal("unexpected redundancy", sent)
+			}
+		})
 	}
 }

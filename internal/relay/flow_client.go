@@ -157,6 +157,7 @@ func (n *Native) checkGrant(ctx context.Context, path *flowPathConn) error {
 	negotiate := n.config.UDP && path.grantRTT.Load() == 0
 	if negotiate {
 		req.Header.Set(sessionHeader, "1")
+		req.Header.Set(modeHeader, stripedMode)
 	}
 	start := time.Now()
 	res, err := path.h.RoundTrip(req)

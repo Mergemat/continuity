@@ -15,17 +15,20 @@ const (
 	downloadPrefix  = 8
 	downloadPayload = datagramPayload - streamPrefix - downloadPrefix - 2
 	downloadWindow  = 512
-	downloadBytes   = downloadWindow * downloadPayload
+	expandedWindow  = 2048
+	wideTransfers   = 4
 )
 
 // Both paths carry the same numbered records. Either can arrive first.
 // Keep a byte limit as well as a record limit because TLS frames are larger.
 type downloadReceiver struct {
+	expanded  bool
 	local     io.Writer
 	mu        sync.Mutex
 	delivered uint64
 	pending   map[uint64][]byte
 	buffered  int
+	batch     []byte
 	pipe      *downloadPipe
 	ended     bool
 	failed    error
@@ -53,7 +56,11 @@ func (r *downloadReceiver) accept(p []byte, packet bool) (uint64, error) {
 	if id <= r.delivered {
 		return r.delivered, nil
 	}
-	if r.ended || id-r.delivered > downloadWindow {
+	limit := downloadWindow
+	if r.expanded {
+		limit = expandedWindow
+	}
+	if r.ended || id-r.delivered > uint64(limit) {
 		return 0, flowwire.ErrRecord
 	}
 	if len(data) == 0 {
@@ -68,7 +75,7 @@ func (r *downloadReceiver) accept(p []byte, packet bool) (uint64, error) {
 			r.pending = make(map[uint64][]byte)
 		}
 		if _, stored := r.pending[id]; !stored {
-			if r.buffered+len(data) > downloadBytes {
+			if r.buffered+len(data) > limit*downloadPayload {
 				return 0, flowwire.ErrRecord
 			}
 			r.buffered += len(data)
@@ -77,6 +84,24 @@ func (r *downloadReceiver) accept(p []byte, packet bool) (uint64, error) {
 		return r.delivered, nil
 	}
 	for data != nil {
+		// Coalesce only bytes already available. Releasing a large gap
+		// should not require one local socket write per recovered record.
+		last := r.delivered + 1
+		if len(r.pending[last+1]) > 0 {
+			if r.batch == nil {
+				r.batch = make([]byte, 0, flowwire.MaxPayload)
+			}
+			r.batch = append(r.batch[:0], data...)
+			for {
+				next := r.pending[last+1]
+				if next == nil || len(r.batch)+len(next) > cap(r.batch) {
+					break
+				}
+				r.batch = append(r.batch, next...)
+				last++
+			}
+			data = r.batch
+		}
 		n, err := r.local.Write(data)
 		if err == nil && n != len(data) {
 			err = io.ErrShortWrite
@@ -85,9 +110,11 @@ func (r *downloadReceiver) accept(p []byte, packet bool) (uint64, error) {
 			r.failed = err
 			return 0, err
 		}
-		r.delivered++
-		r.buffered -= len(r.pending[r.delivered])
-		delete(r.pending, r.delivered)
+		for r.delivered < last {
+			r.delivered++
+			r.buffered -= len(r.pending[r.delivered])
+			delete(r.pending, r.delivered)
+		}
 		data = r.pending[r.delivered+1]
 	}
 	return r.delivered, nil
@@ -136,7 +163,7 @@ func (r *downloadReceiver) receive(p []byte) error {
 		}
 	}
 	if r.parity == nil {
-		r.parity = new(parityWindow)
+		r.parity = &parityWindow{expanded: r.expanded}
 	}
 	return r.parity.recover(p, r.deliver)
 }
