@@ -12,6 +12,8 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/Mergemat/continuity/internal/buildinfo"
@@ -71,23 +73,54 @@ func run(ctx context.Context, args []string) error {
 		bridge.Close()
 		return err
 	}
-	defer n.Close()
-	return manage(ctx, cancel, control, os.Stdout, n.Check, func(ready func()) error {
-		return flowbridge.ServeReady(ctx, bridge, n, cfg.Limit, ready)
+	session := relay.Manage(ctx, n)
+	defer session.Close()
+	return manage(ctx, cancel, control, os.Stdout, session.Check, session, func(ready func()) error {
+		return flowbridge.ServeReady(ctx, bridge, session, cfg.Limit, ready)
 	})
 }
 
-func manage(ctx context.Context, cancel context.CancelFunc, control *bufio.Scanner, out io.Writer, verify func(context.Context) error, serve func(func()) error) error {
-	version := "continuity-ready-v1"
-	commands := make(chan struct{}, 1)
+type uplinkControl interface {
+	Prepare(context.Context, string, int, string) error
+	Commit() error
+	Abort()
+}
+
+// The inherited pipe accepts one bounded command at a time. It cannot
+// carry new credentials, ports, route rules or alternate gateway IPs.
+func changeUplink(ctx context.Context, c uplinkControl, line string) string {
+	switch line {
+	case "abort":
+		c.Abort()
+		return "continuity-aborted-v1"
+	case "commit":
+		if c.Commit() == nil {
+			return "continuity-committed-v1"
+		}
+	default:
+		f := strings.Split(line, " ")
+		if len(f) == 4 && f[0] == "prepare" && f[1] != "" && f[3] != "" {
+			if i, e := strconv.Atoi(f[2]); e == nil && i > 0 && f[2] == strconv.Itoa(i) && c.Prepare(ctx, f[1], i, f[3]) == nil {
+				return "continuity-prepared-v1"
+			}
+		}
+	}
+	c.Abort()
+	return "continuity-rejected-v1"
+}
+
+func manage(ctx context.Context, cancel context.CancelFunc, control *bufio.Scanner, out io.Writer, verify func(context.Context) error, updates uplinkControl, serve func(func()) error) error {
+	version := "continuity-ready-v2"
+	commands := make(chan string, 1)
 	go func() {
 		defer cancel()
 		for control.Scan() {
-			if control.Text() != "check" {
+			command := control.Text()
+			if len(command) > 96 || command != "check" && command != "commit" && command != "abort" && !strings.HasPrefix(command, "prepare ") {
 				return
 			}
 			select {
-			case commands <- struct{}{}:
+			case commands <- command:
 			case <-ctx.Done():
 				return
 			}
@@ -104,13 +137,17 @@ func manage(ctx context.Context, cancel context.CancelFunc, control *bufio.Scann
 		return err
 	case <-started:
 	}
+	command := "check"
 	for {
-		if err := verify(ctx); err != nil {
+		response := version
+		if command != "check" {
+			response = changeUplink(ctx, updates, command)
+		} else if err := verify(ctx); err != nil {
 			cancel()
 			<-done
 			return err
 		}
-		if _, err := fmt.Fprintln(out, version); err != nil {
+		if _, err := fmt.Fprintln(out, response); err != nil {
 			cancel()
 			<-done
 			return err
@@ -120,7 +157,7 @@ func manage(ctx context.Context, cancel context.CancelFunc, control *bufio.Scann
 			return err
 		case <-ctx.Done():
 			return <-done
-		case <-commands:
+		case command = <-commands:
 		}
 	}
 }

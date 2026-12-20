@@ -1,6 +1,6 @@
 # Flow/2
 
-One mutually authenticated TLS connection carries bidirectional HTTP/2 streams over TCP. Each stream represents a TCP connection or UDP association to one numeric destination. All streams share congestion control and the underlying network path.
+In steady state, one mutually authenticated TLS connection carries bidirectional HTTP/2 streams over TCP. Each stream represents a TCP connection or UDP association to one numeric destination. All streams share congestion control and the underlying network path.
 
 ## Establishing a connection
 
@@ -50,4 +50,14 @@ A client may configure `alternate_remote` for the other address family on the sa
 
 Celare passes a connected Unix datagram socket on descriptor 3 to `continuity-core --managed-flows`. It owns the TUN, routing rules and DNS. The core receives one routed socket per destination using SCM_RIGHTS and rejects direct requests to port 53. No system routes or DNS settings are changed by the core.
 
-The first stdin line is the client JSON with `interface` set to the physical network interface. The core emits `continuity-ready-v1` after startup and after each successful `check` line. Closing stdin stops the core. The readiness string and the `flow=1` profile switch are independent of the wire version.
+The first stdin line is the client JSON with `interface` set to the physical network interface. The core emits `continuity-ready-v2` after startup and after each successful `check` line. Closing stdin stops the core. The readiness string and the `flow=1` profile switch are independent of the wire version.
+
+### Changing the network interface
+
+A managed core accepts three more commands on the inherited control pipe. They never appear on the gateway connection.
+
+- `prepare NAME INDEX IP` binds a temporary connection to the named interface and index. The address must be the canonical literal of a configured endpoint. The port and in-memory certificate pins stay fixed. The core checks that exact endpoint without falling back, using the original TLS requirements and port grants. It replies `continuity-prepared-v1` after authentication. Ordinary requests continue on the current path throughout preparation.
+- `abort` discards the candidate and returns `continuity-aborted-v1`. A candidate also expires after ten seconds.
+- `commit` rechecks the interface and candidate, moves new requests to the prepared connection and retires the old one. It replies `continuity-committed-v1` without another network round trip. Existing streams on the old connection end. Applications must reconnect them.
+
+A refused change returns `continuity-rejected-v1` and leaves the active path in place. The controller must recheck routes and pairing before committing. A lost commit reply leaves the outcome uncertain. Celare keeps both route scopes until cleanup in that case.

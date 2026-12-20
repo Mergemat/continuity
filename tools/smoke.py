@@ -21,11 +21,23 @@ def managed(directory, client):
         p = subprocess.Popen(args, cwd=directory, pass_fds=(child.fileno(),),
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         try:
-            for command in (json.dumps(dict(client, interface="lo0")), "check"):
+            ready = "continuity-ready-v2"
+            prepare = f"prepare lo0 {socket.if_nametoindex('lo0')} 127.0.0.1"
+            for command, expected in (
+                (json.dumps(dict(client, interface="lo0")), ready),
+                ("check", ready),
+                (prepare, "continuity-prepared-v1"),
+                ("abort", "continuity-aborted-v1"),
+                ("commit", "continuity-rejected-v1"),
+                ("check", ready),
+                (prepare, "continuity-prepared-v1"),
+                ("commit", "continuity-committed-v1"),
+                ("check", ready),
+            ):
                 print(command, file=p.stdin, flush=True)
                 if not select.select([p.stdout], [], [], 10)[0]:
                     raise TimeoutError("core readiness timed out")
-                if p.stdout.readline().strip() != "continuity-ready-v1":
+                if p.stdout.readline().strip() != expected:
                     raise RuntimeError("core did not verify the gateway")
             p.stdin.close()
             if p.wait(timeout=5):

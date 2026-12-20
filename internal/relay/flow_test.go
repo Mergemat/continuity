@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Mergemat/continuity/internal/capacity"
+	"github.com/Mergemat/continuity/internal/flowbridge"
 	"github.com/Mergemat/continuity/internal/identity"
 	"github.com/Mergemat/continuity/internal/ports"
 )
@@ -122,7 +123,7 @@ func (f *fixture) check(t *testing.T) {
 	}
 }
 
-func startFlow(ctx context.Context, n *Native, udp bool) net.Conn {
+func startFlow(ctx context.Context, n flowbridge.Handler, udp bool) net.Conn {
 	a, b := net.Pipe()
 	a.SetDeadline(time.Now().Add(8 * time.Second))
 	if udp {

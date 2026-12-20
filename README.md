@@ -47,6 +47,10 @@ On the Mac, save this as `client.json`, replace the example IP, and run `continu
 
 The example allows public TCP ports 80 and 443 and UDP port 443. To add destination ports, set `tcp_ports` or `udp_ports` on the device entry, for example `"tcp_ports": "22,8000-8100"`, and `"extended_ports": true` on the client. Port 53 is reserved for the local resolver.
 
+## Changing networks
+
+On a supported network change Celare keeps its tunnel and DNS settings while Flow authenticates the new path. If the check fails, Flow keeps using the previous path while it remains available. A successful change closes connections on the old path, so apps may need to retry requests. An IPv6-only gateway still needs IPv6 connectivity.
+
 ## What a network observer can see
 
 Flow/2 uses HTTP/2 over TLS 1.3 with pinned device and server certificates. The gateway IP, port, TLS handshake characteristics, timing and volume are visible. Encrypted content and bounded padding do not guarantee that the connection looks like browsing. The gateway sees destination addresses. Use application encryption such as HTTPS for the onward connection.
