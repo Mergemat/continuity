@@ -21,12 +21,14 @@ func (path *flowPathConn) repliedLocked() {
 func (n *Native) recoverStall(ctx context.Context) error {
 	f := n.flow
 	old := f.live
-	if f.draining != nil || old.serving.Load() == 0 {
+	// An unanswered first OPEN owns the socket even before it is
+	// serving a stream. Keep it on the original path through release.
+	if f.draining != nil || old.users == 0 {
 		return nil
 	}
 	old.mu.Lock()
 	p := old.probe
-	if p == nil || p.accelerated || p.lastReply != old.lastReply ||
+	if p == nil || p.lastReply != old.lastReply ||
 		time.Since(p.started) < min(recoveryBudget, max(time.Second, 3*time.Duration(old.grantRTT.Load()))) {
 		old.mu.Unlock()
 		return nil

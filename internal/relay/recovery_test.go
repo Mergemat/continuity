@@ -27,20 +27,35 @@ func (l *firstPaused) Accept() (net.Conn, error) {
 }
 
 func TestNewFlowsDuringReturnPathStall(t *testing.T) {
+	testReturnPathStall(t, true)
+}
+
+// After an idle period the first OPEN can reach the gateway without
+// receiving headers. New traffic must not wait for that OPEN to expire.
+func TestNewFlowsDuringFirstOpenStall(t *testing.T) {
+	testReturnPathStall(t, false)
+}
+
+func testReturnPathStall(t *testing.T, established bool) {
 	t.Parallel()
 	l := &firstPaused{silentListener: &silentListener{Listener: listenTest(t)}}
 	f := fixtureOn(t, l, 32, nil)
 	f.check(t)
 	first := f.client.flow.live
-	old := startFlow(t.Context(), f.client, false)
-	defer old.Close()
-	if err := roundTrip(old, 256); err != nil {
-		t.Fatal(err)
-	}
 	resume := make(chan struct{})
 	release := sync.OnceFunc(func() { close(resume) })
 	defer release()
-	l.pause.Store(&resume)
+	if !established {
+		l.pause.Store(&resume)
+	}
+	old := startFlow(t.Context(), f.client, false)
+	defer old.Close()
+	if established {
+		if err := roundTrip(old, 256); err != nil {
+			t.Fatal(err)
+		}
+		l.pause.Store(&resume)
+	}
 	old.SetDeadline(time.Now().Add(14 * time.Second))
 	stalled := make(chan error, 1)
 	go func() { stalled <- roundTrip(old, 512) }()
@@ -56,6 +71,9 @@ func TestNewFlowsDuringReturnPathStall(t *testing.T) {
 			t.Fatal("did not reach recovery window")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if (first.serving.Load() > 0) != established {
+		t.Fatal("unexpected stream state before recovery")
 	}
 	if f.handshakes.Load() != 1 {
 		t.Fatal("opened a speculative connection without demand")
@@ -84,7 +102,7 @@ func TestNewFlowsDuringReturnPathStall(t *testing.T) {
 		t.Fatal("new requests stuck behind an unrelated connection")
 	}
 	if first.h.Err() != nil {
-		t.Fatal("closed an established flow early")
+		t.Fatal("closed the original flow early")
 	}
 	release()
 	if err := <-stalled; err != nil {

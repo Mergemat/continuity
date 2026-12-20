@@ -52,7 +52,7 @@ On an established TCP or UDP stream, traffic arms a shared timer. After three se
 
 Stalled OPENs and active streams share the check. The last caller to leave cancels it. The check only closes the socket on timeout with outstanding demand and no newer reply. A shortened check cannot retire a socket that now has an established stream. A slow destination alone does not trigger a reset. Each OPEN has a separate deadline of 12 seconds without established streams or 18 seconds with them.
 
-A new OPEN can take a fresh connection while an established session is silent. This requires a pending gateway check with no newer reply for three measured round trips, bounded to 1–3 seconds from the start of the check. No timer opens a connection on its own.
+A new OPEN can take a fresh connection while the current session is silent, even if the first OPEN after idle is still waiting for response headers. This requires a pending gateway check with no newer reply for three measured round trips, bounded to 1–3 seconds from the start of the check. No timer opens a connection on its own.
 
 The first new caller gives the same address and interface up to three seconds to authenticate again. Concurrent callers share the decision. A reply on the original session cancels the attempt. If the caller cancels, another caller may take over. A network timeout leaves the original session in place. A failed handshake or changed port grant cannot publish a replacement.
 
