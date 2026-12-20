@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -413,5 +414,114 @@ func TestRefreshSlowPathDenial(t *testing.T) {
 	old.slowAt = time.Now()
 	if path, err := f.client.acquireFlow(t.Context(), false); err == nil || path != nil || f.dials.Load() != 0 {
 		t.Fatal("submitted a destination after denied authentication")
+	}
+}
+
+// A timed-out replacement leaves the same impaired session in service.
+// A second failed download after a full idle interval is fresh evidence.
+func TestRefreshAfterSecondFailure(t *testing.T) {
+	t.Parallel()
+	l := &silentListener{Listener: listenTest(t)}
+	f := fixtureOn(t, l, 8, nil)
+	f.check(t)
+	client := f.client
+	flow := client.flow
+	old := flow.live
+	acquire := func() *flowPathConn {
+		t.Helper()
+		p, err := client.acquireFlow(t.Context(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		flow.releasePath(p)
+		return p
+	}
+	old.slowAt = time.Now()
+	l.drop.Store(true)
+	if acquire() != old {
+		t.Fatal("timed-out candidate replaced the session")
+	}
+	l.drop.Store(false)
+	old.slowAt = time.Now()
+	if acquire() != old {
+		t.Fatal("retried immediately")
+	}
+	flow.refreshAfter = flow.refreshAfter.Add(-sessionIdle - time.Second)
+	if acquire() != old {
+		t.Fatal("reused prior evidence")
+	}
+	old.slowAt = time.Now()
+	if acquire() == old || f.dials.Load() != 0 {
+		t.Fatal("ignored new failure or opened a destination")
+	}
+}
+
+// The next request can arrive while an impaired download still owns
+// its stream. Preserve the original until its last owner releases it.
+func TestSlowDownloadHandoff(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, 8, nil)
+	f.check(t)
+	client := f.client
+	flow := client.flow
+	old, err := client.acquireFlow(t.Context(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := downloadInbox{path: old}
+	r, stop := q.start(t.Context(), new(downloadSink))
+	defer stop()
+	record := func(id uint64) []byte { return binary.BigEndian.AppendUint64(nil, id) }
+	if _, err := r.accept(append(record(1), 1), true); err != nil {
+		t.Fatal(err)
+	}
+	// Place nine TLS records half a second apart without sleeping.
+	for id := uint64(2); id <= 10; id++ {
+		if id > 2 {
+			r.lastWrite = r.lastWrite.Add(-500 * time.Millisecond)
+		}
+		if _, err := r.Write(append(record(id), make([]byte, 8192)...)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	next, err := client.acquireFlow(t.Context(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next == old || flow.draining != old || old.h.Err() != nil || f.handshakes.Load() != 2 || f.dials.Load() != 0 {
+		t.Fatal("slow session reused or interrupted", f.handshakes.Load(), f.dials.Load())
+	}
+	extra, err := client.acquireFlow(t.Context(), false)
+	if err != nil || extra != next {
+		t.Fatal("third connection", err)
+	}
+	flow.releasePath(extra)
+	flow.releasePath(next)
+	if old.h.Err() != nil {
+		t.Fatal("closed before release")
+	}
+	flow.releasePath(old)
+	if flow.draining != nil || old.h.Err() == nil {
+		t.Fatal("did not close drained path")
+	}
+}
+
+func TestSlowDownloadRecoversBeforeHandoff(t *testing.T) {
+	path := new(flowPathConn)
+	r := downloadReceiver{local: new(downloadSink), path: path, sawUDP: true, orderedBytes: 65536, readWait: 5 * time.Second}
+	write := func(id uint64) {
+		if _, err := r.Write(append(binary.BigEndian.AppendUint64(nil, id), make([]byte, 16000)...)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(1)
+	if path.activeSlow.Load() != &r {
+		t.Fatal("no active evidence")
+	}
+	for id := uint64(2); id <= 42; id++ {
+		write(id)
+	}
+	if path.activeSlow.Load() != nil {
+		t.Fatal("retained evidence after throughput recovered")
 	}
 }

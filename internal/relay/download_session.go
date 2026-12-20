@@ -22,6 +22,8 @@ const (
 	historyHeader = "Continuity-Download-History"
 	historySize   = "4096"
 	streamHeader  = "Continuity-Stream"
+	receiptHeader = "Continuity-Download-Receipt"
+	dataReceipt   = "data-v1"
 	streamPrefix  = 8
 	sessionIdle   = 15 * time.Second
 )
@@ -105,6 +107,11 @@ func (h *datagramHub) grant(conn *connection, r *http.Request, w http.ResponseWr
 				w.Header().Set(historyHeader, historySize)
 			}
 		}
+		// serveFlow only emits download data after authorization, the
+		// destination dial and the successful response header flush.
+		if headerIs(r.Header, receiptHeader, dataReceipt) {
+			w.Header().Set(receiptHeader, dataReceipt)
+		}
 		conn.downloads.Store(s)
 		w.Header().Set(sessionHeader, base64.RawURLEncoding.EncodeToString(token[:]))
 		go func() {
@@ -156,7 +163,12 @@ func (s *downloadSession) run(ctx context.Context, socket *net.UDPConn, box *dat
 				s.path.validatedAt(issued, time.Now())
 				issued = time.Time{}
 				s.confirm()
-				s.link.write(make([]byte, streamPrefix))
+				// During backoff an early echo proves reachability, but
+				// cannot restore admission. A positive reply would cancel
+				// both scheduled retries on the client.
+				if s.path.available(time.Now()) {
+					s.link.write(make([]byte, streamPrefix))
+				}
 				s.streams.Range(func(_, v any) bool { v.(*downloadSender).activate(); return true })
 				continue
 			}
@@ -175,6 +187,7 @@ func (s *downloadSession) run(ctx context.Context, socket *net.UDPConn, box *dat
 }
 
 type downloadClient struct {
+	receipts bool
 	expanded bool
 	history  bool
 	socket   net.Conn
@@ -187,6 +200,10 @@ type downloadClient struct {
 }
 
 type downloadInbox struct {
+	ready    chan struct{}
+	once     sync.Once
+	ordered  bool
+	path     *flowPathConn
 	expanded bool
 	history  bool
 	pipe     downloadPipe
@@ -207,7 +224,8 @@ func (n *Native) openDownloads(ctx context.Context, path *flowPathConn, res *htt
 		return
 	}
 	client := &downloadClient{
-		socket: socket, link: l, done: make(chan struct{}),
+		receipts: headerIs(res.Header, receiptHeader, dataReceipt),
+		socket:   socket, link: l, done: make(chan struct{}),
 		expanded: headerIs(res.Header, modeHeader, stripedMode),
 		history:  headerIs(res.Header, historyHeader, historySize),
 	}
@@ -285,6 +303,9 @@ func (c *downloadClient) run() {
 		}
 		c.expires.Store(int64(time.Since(c.link.since) + sessionIdle/2))
 		q := v.(*downloadInbox)
+		if c.receipts {
+			q.receipt(data[streamPrefix:])
+		}
 		select {
 		case q.queue <- append([]byte(nil), data[streamPrefix:]...):
 		default:
@@ -292,7 +313,7 @@ func (c *downloadClient) run() {
 	}
 }
 
-func (c *downloadClient) reserve(req *http.Request) *downloadInbox {
+func (c *downloadClient) reserve(req *http.Request, path *flowPathConn) *downloadInbox {
 	if c == nil || c.closed.Load() {
 		return nil
 	}
@@ -305,21 +326,66 @@ func (c *downloadClient) reserve(req *http.Request) *downloadInbox {
 	if c.expanded {
 		capacity = stripeLanes * groupWidth
 	}
-	q := &downloadInbox{expanded: c.expanded, history: c.history, pipe: downloadPipe{id, c.link}, queue: make(chan []byte, capacity)}
+	q := &downloadInbox{
+		expanded: c.expanded, history: c.history, pipe: downloadPipe{id, c.link},
+		queue: make(chan []byte, capacity), ready: make(chan struct{}), path: path,
+	}
 	c.streams.Store(id, q)
 	req.Header.Set(streamHeader, strconv.FormatUint(id, 10))
 	c.probe(false)
 	return q
 }
 
-// Only start delivering buffered packets after the matching POST succeeds.
+// A data receipt belongs to the authenticated TLS session and a unique
+// stream ID. Only the first ordinary record can confirm admission. A
+// challenge, parity row, later record or FIN cannot open the upload gate.
+func (q *downloadInbox) receipt(p []byte) {
+	if len(p) > downloadPrefix && len(p) <= downloadPrefix+downloadPayload && binary.BigEndian.Uint64(p) == 1 {
+		q.decide(true)
+	}
+}
+
+// The HTTP response and the authenticated first record may race. Once
+// ordered delivery starts, never reinterpret that stream as plain TLS.
+func (q *downloadInbox) decide(ordered bool) bool {
+	q.once.Do(func() {
+		q.ordered = ordered
+		if ordered {
+			// The accelerated OPEN watchdog must protect a stream already
+			// delivering bytes even if its HTTP headers are still pending.
+			q.path.serving.Add(1)
+		}
+		close(q.ready)
+	})
+	return q.ordered == ordered
+}
+
+// A packet can already hold the inbox when cancellation removes it.
+// Resolve a pending decision without releasing the upload gate.
+func (q *downloadInbox) retire() {
+	q.once.Do(func() {})
+	if q.ordered {
+		q.path.leaveStream()
+	}
+}
+
 // A stalled local writer cannot stall the session or another stream.
 func (q *downloadInbox) start(ctx context.Context, local io.ReadWriteCloser) (*downloadReceiver, func()) {
-	r := &downloadReceiver{local: local, pipe: &q.pipe, expanded: q.expanded, deepHistory: q.history}
+	r := &downloadReceiver{local: local, path: q.path, pipe: &q.pipe, expanded: q.expanded, deepHistory: q.history}
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		if q.ready != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-q.ready:
+				if !q.ordered {
+					return
+				}
+			}
+		}
 		timer := time.NewTimer(time.Hour)
 		defer timer.Stop()
 		var due <-chan time.Time
@@ -347,5 +413,12 @@ func (q *downloadInbox) start(ctx context.Context, local io.ReadWriteCloser) (*d
 			}
 		}
 	}()
-	return r, func() { cancel(); local.Close(); <-done }
+	return r, func() {
+		if r.path != nil && !r.reportedAt.IsZero() {
+			r.path.activeSlow.CompareAndSwap(r, nil)
+		}
+		cancel()
+		local.Close()
+		<-done
+	}
 }

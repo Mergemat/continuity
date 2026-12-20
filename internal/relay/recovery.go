@@ -26,7 +26,7 @@ func (n *Native) recoverStall(ctx context.Context) error {
 	if f.draining != nil {
 		return nil
 	}
-	if old.users == 0 {
+	if old.users == 0 || old.users == 1 && old.activeSlow.Load() != nil {
 		if old.checks != 0 {
 			return nil
 		}
@@ -95,19 +95,30 @@ func (f *flowClient) releasePath(path *flowPathConn) {
 	}
 }
 
-// Only an unsubmitted destination can replace a slow idle session. The
+// Only an unsubmitted destination can use a replacement session. The
 // caller owns f.gate. Keep the authenticated original if the candidate
 // times out, and never retry a destination or relax admission checks.
 func (n *Native) refreshSlowPath(ctx context.Context, old *flowPathConn) error {
 	f := n.flow
 	old.mu.Lock()
 	failed := old.slowAt
-	old.slowAt = time.Time{}
+	if old.users == 0 {
+		old.slowAt = time.Time{}
+	} else {
+		// A past failure cannot displace an active connection. Require
+		// a current owner with sustained slow delivery on both paths.
+		r := old.activeSlow.Swap(nil)
+		if old.probe != nil || r == nil {
+			old.mu.Unlock()
+			return nil
+		}
+		failed = r.reportedAt
+	}
 	old.mu.Unlock()
-	if failed.IsZero() || time.Since(failed) >= sessionIdle || time.Since(f.refreshed) < 2*sessionIdle {
+	if failed.IsZero() || time.Since(failed) >= sessionIdle || time.Now().Before(f.refreshAfter) {
 		return nil
 	}
-	f.refreshed = time.Now()
+	f.refreshAfter = time.Now().Add(2 * sessionIdle)
 	dial, cancel := context.WithTimeout(ctx, recoveryBudget/2)
 	defer cancel()
 	stop := context.AfterFunc(f.ctx, cancel)
@@ -124,11 +135,18 @@ func (n *Native) refreshSlowPath(ctx context.Context, old *flowPathConn) error {
 	}
 	if err != nil {
 		if pathUnavailable(err) {
+			// No replacement was installed. A new slow failure can
+			// justify another attempt after one full quiet interval.
+			f.refreshAfter = time.Now().Add(sessionIdle)
 			return nil
 		}
 		return err
 	}
 	f.live = fresh
-	old.h.Close()
+	if old.users == 0 {
+		old.h.Close()
+	} else {
+		f.draining = old
+	}
 	return nil
 }

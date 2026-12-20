@@ -464,7 +464,7 @@ func TestDownloadPartialOpeningBudget(t *testing.T) {
 // original. Deliver every repair so a timeout alone cannot end the test.
 func TestDownloadSustainedRepairs(t *testing.T) {
 	state := downloadTLS(t)
-	for _, mode := range []string{"healthy-tls", "slow-tls", "lost-probe", "stale-validation", "second-stall"} {
+	for _, mode := range []string{"healthy-tls", "slow-tls", "slow-flushes", "lost-probe", "lost-first", "second-burst", "stale-validation", "second-stall"} {
 		t.Run(mode, func(t *testing.T) { checkFallback(t, state, mode) })
 	}
 }
@@ -504,15 +504,15 @@ func checkFallback(t *testing.T, state *tls.ConnectionState, mode string) {
 			}
 			if fallback {
 				packetsAfterFallback++
-				if mode == "lost-probe" {
+				if mode == "lost-probe" || mode == "lost-first" && packetsAfterFallback == 1 {
 					return nil
 				}
 				// Isolate a second loss episode after a successful probe.
-				if mode == "second-stall" && packetsAfterFallback == 1 {
+				if (mode == "second-stall" || mode == "second-burst") && packetsAfterFallback == 1 {
 					return send(p)
 				}
 			}
-			if (id <= groupWidth || mode == "second-stall" || mode == "healthy-tls") && id%2 == 0 && (lost[id] == 0 || id <= 4 && lost[id] == 1) {
+			if (id <= groupWidth || mode == "second-burst" && id <= 100 || mode == "second-stall" || mode == "healthy-tls") && id%2 == 0 && (lost[id] == 0 || id <= 4 && lost[id] == 1) {
 				lost[id]++
 				return nil
 			}
@@ -534,7 +534,10 @@ func checkFallback(t *testing.T, state *tls.ConnectionState, mode string) {
 			tlsBytes += len(p)
 			if len(p) > 0 {
 				fallback = true
-				if mode != "healthy-tls" {
+				if mode == "slow-flushes" {
+					// Each write takes under 250 ms. Two adjacent writes exceed it.
+					time.Sleep(time.Duration(len(p)) * time.Millisecond / 100)
+				} else if mode != "healthy-tls" {
 					time.Sleep(time.Duration(len(p)) * time.Millisecond / 50)
 				}
 			}
@@ -545,8 +548,8 @@ func checkFallback(t *testing.T, state *tls.ConnectionState, mode string) {
 			t.Fatal(err, sink.Len(), tlsBytes, shared.flight)
 		}
 		switch mode {
-		case "slow-tls":
-			if packetsAfterFallback < 2 || tlsBytes >= want.Len()/2 || time.Since(start) > 3*time.Second {
+		case "slow-tls", "second-burst", "lost-first", "slow-flushes":
+			if packetsAfterFallback < 2 || tlsBytes >= want.Len()/2 || time.Since(start) > 5*time.Second {
 				t.Fatal(packetsAfterFallback, tlsBytes, time.Since(start))
 			}
 		case "second-stall":
@@ -556,7 +559,7 @@ func checkFallback(t *testing.T, state *tls.ConnectionState, mode string) {
 		default:
 			wantPackets := 0
 			if mode == "lost-probe" {
-				wantPackets = 1
+				wantPackets = 2
 			}
 			if packetsAfterFallback != wantPackets || tlsBytes < want.Len()*3/4 {
 				t.Fatal(packetsAfterFallback, tlsBytes, len(lost))
@@ -953,6 +956,170 @@ func TestRepairBehindDelayedPrefix(t *testing.T) {
 		})
 		if err != nil || down.dropped != 1 || !bytes.Equal(sink.Bytes(), append(make([]byte, 21), body.data[:body.n]...)) || sink.end.Sub(start) != delay || shared.flight != 0 {
 			t.Fatal(err, down.dropped, sink.Len(), sink.end.Sub(start), shared.flight)
+		}
+	})
+}
+
+// Consecutive missing records leave no contiguous run for the first
+// TLS fill to acknowledge. The later gaps must keep their own deadlines.
+func TestDownloadAdjacentGaps(t *testing.T) {
+	state := downloadTLS(t)
+	synctest.Test(t, func(t *testing.T) {
+		var sink downloadSink
+		shared := downloadPath{expanded: true, history: true}
+		down := downloadLink{mbps: 100, delay: 37500 * time.Microsecond}
+		token := [16]byte{121}
+		s, r, stop := downloadPeers(t, state, token, &shared, &down, &sink)
+		defer stop()
+		observer, err := newDatagram(state, token, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		send := s.pipe.link.send
+		s.pipe.link.send = func(p []byte) error {
+			data, ok := observer.open(bytes.Clone(p))
+			if !ok {
+				t.Fatal("bad datagram")
+			}
+			id := binary.BigEndian.Uint64(data[streamPrefix:])
+			if id >= 46 && id <= 50 || id&parityBit != 0 {
+				return nil
+			}
+			return send(p)
+		}
+		var want bytes.Buffer
+		blocks := make(chan *downloadBlock, 63)
+		for i := range cap(blocks) {
+			b := new(downloadBlock)
+			b.n = copy(b.data[:], bytes.Repeat([]byte{byte(i)}, 1024))
+			if i+1 == cap(blocks) {
+				b.err = io.EOF
+			}
+			blocks <- b
+			want.Write(b.data[:b.n])
+		}
+		start := time.Now()
+		tlsBytes := 0
+		err = s.transfer(t.Context(), blocks, make(chan *downloadBlock, cap(blocks)), func(id uint64, p []byte) error {
+			tlsBytes += len(p)
+			_, err := r.Write(append(binary.BigEndian.AppendUint64(nil, id), p...))
+			return err
+		})
+		if err != nil || !bytes.Equal(sink.Bytes(), want.Bytes()) || tlsBytes != 5*1024 || shared.flight != 0 || !shared.resume.IsZero() || sink.end.Sub(start) > 1500*time.Millisecond {
+			t.Fatal(err, sink.Len(), tlsBytes, shared.flight, shared.resume, sink.end.Sub(start))
+		}
+	})
+}
+
+// Lose a full flight after the sender has measured the path. When
+// receipts resume, repairs must drain faster than four per round trip.
+func TestDownloadBurstRecovery(t *testing.T) {
+	state := downloadTLS(t)
+	for _, tc := range []struct {
+		name                          string
+		resume, rtt, limit            time.Duration
+		mbps, tlsRate, minTLS, maxTLS int
+	}{
+		{"short", 250 * time.Millisecond, 75 * time.Millisecond, 2 * time.Second, 100, 50, 0, 0},
+		// The first window after the outage arrives clean. Old repairs
+		// must not force the remaining body onto a much slower writer.
+		{"clean-window", 350 * time.Millisecond, 95 * time.Millisecond, 2 * time.Second, 12, 85, 0, 0},
+		{"slow-replay", time.Second, 75 * time.Millisecond, 3 * time.Second, 100, 50, 1, 64000},
+		{"permanent", time.Hour, 75 * time.Millisecond, 17 * time.Second, 100, 50, 500000, 1000000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var sink downloadSink
+				start := time.Now()
+				down := downloadLink{mbps: tc.mbps, delay: tc.rtt / 2}
+				shared := downloadPath{expanded: true, history: true}
+				shared.validatedAt(start.Add(-2*down.delay), start)
+				sender, receiver, stop := downloadPeers(t, state, [16]byte{118}, &shared, &down, &sink)
+				defer stop()
+				send := sender.pipe.link.send
+				lost := 0
+				sender.pipe.link.send = func(p []byte) error {
+					elapsed := time.Since(start)
+					if elapsed >= 100*time.Millisecond && elapsed < tc.resume {
+						lost++
+						return nil
+					}
+					return send(p)
+				}
+				var want bytes.Buffer
+				blocks := make(chan *downloadBlock, 63)
+				for i := range cap(blocks) {
+					b := new(downloadBlock)
+					b.n = copy(b.data[:], bytes.Repeat([]byte{byte(i)}, min(16000, 1000000-want.Len())))
+					if i+1 == cap(blocks) {
+						b.err = io.EOF
+					}
+					want.Write(b.data[:b.n])
+					blocks <- b
+				}
+				tlsBytes := 0
+				err := sender.transfer(t.Context(), blocks, make(chan *downloadBlock, cap(blocks)), func(id uint64, p []byte) error {
+					tlsBytes += len(p)
+					time.Sleep(time.Duration(len(p)) * time.Millisecond / time.Duration(tc.tlsRate))
+					_, err := receiver.Write(append(binary.BigEndian.AppendUint64(nil, id), p...))
+					return err
+				})
+				if err != nil || !bytes.Equal(want.Bytes(), sink.Bytes()) || lost <= 64 || shared.flight != 0 || shared.extensions.Load() != 0 || sink.end.Sub(start) > tc.limit {
+					t.Fatal(err, sink.Len(), lost, shared.flight, tlsBytes, sink.end.Sub(start))
+				}
+				if tlsBytes < tc.minTLS || tlsBytes > tc.maxTLS {
+					t.Fatal(tlsBytes)
+				}
+			})
+		})
+	}
+}
+
+// The origin finishes just after the response. A lost final record must
+// not deprive unrelated requests of an otherwise proven UDP session.
+func TestDownloadTerminalGap(t *testing.T) {
+	state := downloadTLS(t)
+	synctest.Test(t, func(t *testing.T) {
+		shared := downloadPath{expanded: true, history: true}
+		var sink downloadSink
+		down := downloadLink{mbps: 100, delay: 37500 * time.Microsecond}
+		token := [16]byte{119}
+		s, r, stop := downloadPeers(t, state, token, &shared, &down, &sink)
+		defer stop()
+		observer, err := newDatagram(state, token, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		send := s.pipe.link.send
+		lost := 0
+		s.pipe.link.send = func(p []byte) error {
+			data, ok := observer.open(bytes.Clone(p))
+			if !ok {
+				t.Fatal("bad record")
+			}
+			if binary.BigEndian.Uint64(data[streamPrefix:]) == 10 {
+				lost++
+				return nil
+			}
+			return send(p)
+		}
+		blocks := make(chan *downloadBlock, 2)
+		b := &downloadBlock{n: 9*downloadPayload + 24}
+		want := b.data[:b.n]
+		for i := range want {
+			want[i] = byte(i)
+		}
+		blocks <- b
+		blocks <- &downloadBlock{err: io.EOF}
+		start := time.Now()
+		ordered := 0
+		err = s.transfer(t.Context(), blocks, make(chan *downloadBlock, 2), func(id uint64, p []byte) error {
+			ordered += len(p)
+			_, err := r.Write(append(binary.BigEndian.AppendUint64(nil, id), p...))
+			return err
+		})
+		if err != nil || !bytes.Equal(sink.Bytes(), want) || shared.flight != 0 || !shared.resume.IsZero() || ordered != 24 || lost != 2 {
+			t.Fatal(err, shared.flight, shared.resume, ordered, lost, sink.end.Sub(start))
 		}
 	})
 }

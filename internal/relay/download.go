@@ -14,6 +14,7 @@ const (
 	// keep the number, but datagramLink always uses a new packet counter.
 	ackSize         = 24
 	earlyReceipts   = 8
+	ackBatch        = 8
 	downloadPrefix  = 8
 	downloadPayload = datagramPayload - streamPrefix - downloadPrefix - 2
 	downloadWindow  = 512
@@ -28,6 +29,9 @@ type downloadReceiver struct {
 	expanded    bool
 	deepHistory bool
 	local       io.Writer
+	path        *flowPathConn
+	sawUDP      bool
+	reportedAt  time.Time // Published once through path.activeSlow.
 	mu          sync.Mutex
 	delivered   uint64
 	pending     map[uint64][]byte
@@ -81,6 +85,20 @@ func (r *downloadReceiver) accept(p []byte, packet bool) (uint64, error) {
 		}
 		r.ended = true
 		return r.delivered, nil
+	}
+	if packet {
+		r.sawUDP = true
+	} else if r.path != nil && r.sawUDP {
+		// Publish once while this stream still owns the path. The next
+		// request may arrive before cancellation reaches the relay.
+		if r.reportedAt.IsZero() {
+			if r.slowOrdered() {
+				r.reportedAt = time.Now()
+				r.path.activeSlow.Store(r)
+			}
+		} else if !r.slowOrdered() {
+			r.path.activeSlow.CompareAndSwap(r, nil)
+		}
 	}
 	if id != r.delivered+1 {
 		if r.pending == nil {
@@ -159,7 +177,11 @@ func (r *downloadReceiver) Write(data []byte) (int, error) {
 // Called after both readers stop. A failed transfer needs evidence of
 // delivery on both channels followed by prolonged slow TLS progress.
 func (r *downloadReceiver) slowFailure() bool {
-	return r.highest != 0 && r.orderedBytes >= 64<<10 && r.readWait >= 4*time.Second &&
+	return r.highest != 0 && r.slowOrdered()
+}
+
+func (r *downloadReceiver) slowOrdered() bool {
+	return r.orderedBytes >= 64<<10 && r.readWait >= 4*time.Second &&
 		r.orderedBytes < uint64(r.readWait/time.Millisecond)*128
 }
 
@@ -217,7 +239,7 @@ func (r *downloadReceiver) deliver(p []byte) error {
 	binary.BigEndian.PutUint64(r.ack[8:], id)
 	binary.BigEndian.PutUint64(r.ack[16:], r.history>>(r.highest-id))
 	r.unreported++
-	if id <= 4 || r.deepHistory && id <= earlyReceipts || reordered || delivered > id || r.unreported >= 8 {
+	if id <= 4 || r.deepHistory && id <= earlyReceipts || reordered || delivered > id || r.unreported >= ackBatch {
 		return r.flushAck()
 	}
 	return nil

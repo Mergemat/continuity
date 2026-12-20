@@ -26,33 +26,34 @@ const (
 )
 
 type flowPathConn struct {
-	checks    int // Active grant checks, under flowClient.gate.
-	downloads *downloadClient
-	h         *http.ClientConn
-	upload    *backlog
-	addr      string
-	cover     *flowwire.Cover
-	mu        sync.Mutex
-	probe     *flowProbe
-	quiet     *time.Timer
-	lastReply time.Time
-	slowAt    time.Time
-	grantRTT  atomic.Int64
-	serving   atomic.Int64
-	users     int // Application owners from selection through shutdown, under flowClient.gate.
+	checks     int // Active grant checks, under flowClient.gate.
+	downloads  *downloadClient
+	h          *http.ClientConn
+	upload     *backlog
+	addr       string
+	cover      *flowwire.Cover
+	mu         sync.Mutex
+	probe      *flowProbe
+	quiet      *time.Timer
+	lastReply  time.Time
+	slowAt     time.Time
+	activeSlow atomic.Pointer[downloadReceiver]
+	grantRTT   atomic.Int64
+	serving    atomic.Int64
+	users      int // Application owners from selection through shutdown, under flowClient.gate.
 }
 
 type flowClient struct {
-	ctx       context.Context
-	cancel    context.CancelFunc
-	gate      chan struct{}
-	live      *flowPathConn
-	draining  *flowPathConn
-	addresses []netip.AddrPort
-	index     int
-	failed    error
-	retry     time.Time
-	refreshed time.Time
+	ctx          context.Context
+	cancel       context.CancelFunc
+	gate         chan struct{}
+	live         *flowPathConn
+	draining     *flowPathConn
+	addresses    []netip.AddrPort
+	index        int
+	failed       error
+	retry        time.Time
+	refreshAfter time.Time
 }
 
 func newFlowNative(parent context.Context, c NativeConfig, cfg *tls.Config, index int) (*Native, error) {
@@ -162,6 +163,7 @@ func (n *Native) checkGrant(ctx context.Context, path *flowPathConn) error {
 		req.Header.Set(sessionHeader, "1")
 		req.Header.Set(modeHeader, stripedMode)
 		req.Header.Set(historyHeader, historySize)
+		req.Header.Set(receiptHeader, dataReceipt)
 	}
 	start := time.Now()
 	res, err := path.h.RoundTrip(req)
@@ -331,12 +333,30 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 		packets = &datagramReader{ReadWriteCloser: c, client: true}
 		source = packets
 	} else if n.config.UDP {
-		inbox = path.downloads.reserve(req)
+		inbox = path.downloads.reserve(req, path)
 		if inbox != nil {
+			defer inbox.retire()
 			defer path.downloads.streams.Delete(inbox.pipe.id)
 		}
 	}
-	ready := make(chan struct{})
+	var ordered *downloadReceiver
+	var receiveErr error
+	var ready chan struct{}
+	if inbox != nil {
+		ready = inbox.ready
+		var stopPackets func()
+		ordered, stopPackets = inbox.start(ctx, c)
+		defer func() {
+			stopPackets()
+			if receiveErr != nil && ordered.slowFailure() {
+				path.mu.Lock()
+				path.slowAt = time.Now()
+				path.mu.Unlock()
+			}
+		}()
+	} else {
+		ready = make(chan struct{})
+	}
 	done := make(chan error, 1)
 	go func() {
 		// Yield before feeding the HTTP/2 body pipe so other streams can write.
@@ -370,32 +390,31 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 	if res.ProtoMajor != 2 || res.StatusCode != 200 || !headerIs(res.Header, flowHeader, flowVersion) {
 		return ErrDenied
 	}
-	path.serving.Add(1)
-	defer path.leaveStream()
+	hasStream := len(res.Header.Values(streamHeader)) != 0
+	if hasStream && (inbox == nil || !headerIs(res.Header, streamHeader, req.Header.Get(streamHeader))) {
+		return ErrDenied
+	}
+	if inbox != nil {
+		if !inbox.decide(hasStream) {
+			return ErrDenied
+		}
+	} else {
+		close(ready)
+	}
+	if !hasStream {
+		path.serving.Add(1)
+		defer path.leaveStream()
+	}
 	path.activity(n, true)
 	*established = true
-	close(ready)
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
 	var sink io.Writer = c
-	var receiveErr error
 	if packets != nil && res.Header.Get(datagramHeader) != "" {
 		stopPackets := n.startDatagrams(ctx, path, res, packets, c)
 		defer stopPackets()
-	} else if res.Header.Get(streamHeader) != "" {
-		if inbox == nil || !headerIs(res.Header, streamHeader, req.Header.Get(streamHeader)) {
-			return ErrDenied
-		}
-		ordered, stopPackets := inbox.start(ctx, c)
+	} else if hasStream {
 		sink = ordered
-		defer func() {
-			stopPackets()
-			if receiveErr != nil && ordered.slowFailure() {
-				path.mu.Lock()
-				path.slowAt = time.Now()
-				path.mu.Unlock()
-			}
-		}()
 	} else if inbox != nil && inbox.history {
 		// The current stream stays on TLS. A new challenge can restore
 		// the datagram grant for later requests without replaying this one.

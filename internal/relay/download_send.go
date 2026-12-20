@@ -53,6 +53,7 @@ type downloadSegment struct {
 // The sending goroutine owns the window. Records stay here until the Mac
 // reports a contiguous write, even when a selective ACK arrived earlier.
 type downloadFlight struct {
+	repairReceipt   time.Time
 	initial         ackBurst
 	opening         time.Duration
 	firstUDP        uint64
@@ -66,6 +67,7 @@ type downloadFlight struct {
 	outstanding     int
 	confirmed       uint64
 	repaired        uint64
+	highestRepaired uint64
 	path            *downloadPath
 	srtt, variation time.Duration
 }
@@ -177,6 +179,7 @@ func (f *downloadFlight) received(id uint64, elapsed time.Duration) {
 	f.confirmed++
 	if slot.repairs > 0 {
 		f.repaired++
+		f.highestRepaired = max(f.highestRepaired, id)
 	}
 	f.path.delivered(elapsed, slot.repairs > 0)
 }
@@ -201,6 +204,9 @@ func (f *downloadFlight) acknowledge(a downloadAck) {
 	}
 	if a.seen >= f.base {
 		seen := f.slot(a.seen)
+		if !seen.received && seen.repairs > 0 {
+			f.repairReceipt = a.at
+		}
 		var elapsed time.Duration
 		if !seen.received && seen.repairs == 0 {
 			elapsed = time.Since(seen.sent)
@@ -281,6 +287,78 @@ func (f *downloadFlight) nextRepair() *downloadSegment {
 	}
 	f.repair = 0
 	return nil
+}
+
+// A TLS fill releases network credit without signalling UDP delivery.
+// Keep the slot until the receiver acknowledges the contiguous prefix.
+func (f *downloadFlight) fill(id uint64, stream func(uint64, []byte) error) error {
+	slot := f.slot(id)
+	if err := stream(id, slot.data[downloadPrefix:]); err != nil {
+		return err
+	}
+	slot.received, slot.queued = true, false
+	slot.sent = time.Now()
+	f.outstanding--
+	f.path.abandon(1, false)
+	return nil
+}
+
+// When replay itself is slow, continue on TLS while one paced copy
+// checks for recovery. Retain every slot until cumulative feedback
+// confirms the prefix. A selective receipt alone cannot release it.
+func (f *downloadFlight) drainBacklog(stream func(uint64, []byte) error, acks <-chan downloadAck) (bool, error) {
+	start := time.Now()
+	var probe uint64
+	var sent time.Time
+	for id := f.base; id < f.next && f.outstanding > 64; id++ {
+		slot := f.slot(id)
+		if slot.received {
+			continue
+		}
+		now := time.Now()
+		if probe == 0 && now.Sub(start) >= maxYield && slot.repairs < 3 {
+			if !f.path.reserveOpeningRetry(now, f.outstanding, 1) || f.link.write(slot.data) != nil {
+				return false, nil
+			}
+			probe, sent = id, now
+		}
+		if err := f.fill(id, stream); err != nil {
+			return false, err
+		}
+		if probe == 0 {
+			continue
+		}
+		if time.Since(sent) >= time.Second {
+			return false, nil
+		}
+		for n := len(acks); n > 0; n-- {
+			a := <-acks
+			if a.seen == probe && !a.at.Before(sent) && a.delivered >= probe && a.delivered < f.next {
+				f.repairReceipt = a.at
+				f.acknowledge(a)
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// Measure time inside ordered writes only. A slow path can exhaust
+// the queue budget over multiple small flushes, with no single stall.
+type fallbackWrites struct {
+	blocked time.Duration
+	bytes   int
+}
+
+func (w *fallbackWrites) slow(n int, elapsed time.Duration) bool {
+	w.blocked += elapsed
+	w.bytes += n
+	if w.blocked < maxYield && w.bytes < initialBurst {
+		return false
+	}
+	slow := elapsed >= maxYield || w.blocked >= maxYield && w.bytes <= initialBurst
+	*w = fallbackWrites{}
+	return slow
 }
 
 type downloadBlock struct {
@@ -364,17 +442,22 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 	// counter alone as proof. Ignore duplicate ACKs after switching.
 	var probe uint64
 	var bridged bool
-	// A fallback may itself stall. Test UDP at most once, and only
-	// after this stream has already confirmed datagram delivery.
-	var watchFallback, slowWrite, tried bool
-	var until, openingDeadline time.Time
+	// A TLS write that exhausts the queue budget can trigger a fresh
+	// numbered copy. Retry once only after another stall and expiry of
+	// the first receipt window. Never cycle after successful recovery.
+	var watchFallback, slowWrite bool
+	var writes fallbackWrites
+	var attempts int
+	var until, recoveredUntil, openingDeadline time.Time
 	feedback := func(a downloadAck) {
 		if probe != 0 {
 			if !a.at.Before(until) || !time.Now().Before(until) {
 				acks = nil
 				probe = 0
 			} else if a.seen == probe {
+				recoveredUntil = a.at.Add(time.Second)
 				f.link = &s.pipe
+				watchFallback, slowWrite = false, false
 				probe = 0
 			}
 			return
@@ -382,7 +465,7 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 		f.acknowledge(a)
 	}
 	fallback := func() error {
-		watchFallback = !tried && f.path.history && f.confirmed > 0
+		watchFallback = attempts == 0 && f.path.history
 		s.path.abandon(f.outstanding, !f.isolatedGap())
 		f.outstanding = 0
 		if err := f.replayMissing(stream); err != nil {
@@ -415,9 +498,17 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 		for n := len(acks); n > 0 && acks != nil; n-- {
 			feedback(<-acks)
 		}
-		// Stop spending round trips on a collapsed startup window.
-		// Count only confirmed records, never a burst of missing ACKs.
-		if f.link != nil && f.path.history && f.confirmed >= 32 && f.repaired*3 >= f.confirmed && f.path.current() <= 2*initialWindow {
+		// Old losses alone cannot justify abandoning a path that
+		// delivered a full initial window beyond the last repair.
+		// After a measured TLS stall, allow a second burst to clear
+		// before choosing that path again. Individual repair limits and
+		// loss of feedback still force fallback immediately.
+		samples := uint64(groupWidth)
+		if attempts != 0 && time.Now().Before(recoveredUntil) {
+			samples *= 4
+		}
+		if f.link != nil && f.path.history && f.confirmed >= samples && f.repaired*3 >= f.confirmed &&
+			f.base <= f.highestRepaired+initialWindow && f.path.current() <= 2*initialWindow {
 			if err := fallback(); err != nil {
 				return err
 			}
@@ -445,7 +536,8 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 				if f.link == nil {
 					n := len(data)
 					if slowWrite {
-						slowWrite, watchFallback, tried = false, false, true
+						attempts++
+						slowWrite, watchFallback = false, attempts < 2
 						now := time.Now()
 						if s.path.reserveOpeningRetry(now, 0, 1) {
 							// The same numbered bytes travel on TLS even if the
@@ -467,7 +559,7 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 					if err := stream(f.next, data[:n]); err != nil {
 						return err
 					}
-					if watchFallback && time.Since(start) >= maxYield {
+					if watchFallback && writes.slow(n, time.Since(start)) && (attempts == 0 || !time.Now().Before(until)) {
 						slowWrite = true
 					}
 					f.next++
@@ -643,12 +735,15 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 				}
 				continue
 			}
-			// One or two later receipts prove a gap but cannot trigger
-			// fast repair. Fill it once on TLS after a timed repair.
-			// Without a later receipt keep repairing on UDP, since
-			// the TLS writer may itself be blocked.
-			if !bridged && f.path.history && f.next <= stripePrefix+1 && f.next-f.base >= 2 && f.next-f.base <= 3 &&
-				f.outstanding == 1 && f.confirmed >= 3 && f.srtt > 0 && oldest.repairs > 0 && !oldest.received && len(data) == 0 {
+			// With one or two later receipts the tail cannot trigger
+			// fast repair. At EOF even the last record can use TLS:
+			// the ordered FIN already has to follow it. Never let
+			// this lone missing receipt pause unrelated downloads.
+			tail := f.next - f.base
+			terminal := tail == 1 && current != nil && current.err == io.EOF
+			gap := !bridged && f.next <= stripePrefix+1 && tail >= 2 && tail <= 3
+			if (terminal || gap) && f.path.history && f.outstanding == 1 && f.confirmed >= 3 &&
+				f.srtt > 0 && oldest.repairs > 0 && !oldest.received && len(data) == 0 {
 				bridged = true
 				f.path.abandon(1, false)
 				f.outstanding = 0
@@ -665,14 +760,23 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 			// already sent the rest of the opening window.
 			if !bridged && f.path.history && f.base <= stripePrefix && oldest.repairs >= 3 && !oldest.received &&
 				int(f.next-f.base)-f.outstanding >= 3 {
-				if err := stream(f.base, oldest.data[downloadPrefix:]); err != nil {
+				// Adjacent gaps can prevent the first fill from releasing
+				// even one later record. With a short response and no
+				// more bytes ready, fill at most one ACK batch in order
+				// instead of waiting for an impossible cumulative ACK.
+				if f.next <= stripePrefix+1 && len(data) == 0 && f.outstanding > 1 && f.outstanding <= ackBatch {
+					bridged = true
+					f.path.abandon(f.outstanding, false)
+					f.outstanding = 0
+					if err := f.replayMissing(stream); err != nil {
+						return err
+					}
+					continue
+				}
+				if err := f.fill(f.base, stream); err != nil {
 					return err
 				}
 				bridged = true
-				oldest.received = true
-				oldest.sent = time.Now()
-				f.outstanding--
-				f.path.abandon(1, false)
 				continue
 			}
 			if !partial && !oldest.received && oldest.repairs < 3 && f.srtt > 0 {
@@ -682,10 +786,11 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 				queued := 0
 				limit := 4
 				minAge := f.timeout()
-				// A sparse tail cannot generate later ACKs. Count only
-				// unconfirmed records, even when a gap retains a full
-				// window. Pace the overdue burst together.
-				if f.path.expanded && f.outstanding <= 64 {
+				// Repair up to one bitmap on the shared pacing clock.
+				// For larger losses expand only the first attempt and
+				// require fresh feedback on a repair within one RTT.
+				progressing := f.path.history && oldest.repairs == 0 && now.Sub(f.repairReceipt) < f.srtt
+				if f.path.expanded && (f.outstanding <= 64 || progressing) {
 					limit = 64
 					minAge -= min(15*time.Millisecond, minAge/8)
 				}
@@ -703,6 +808,17 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 					queued++
 				}
 				if queued > 0 {
+					continue
+				}
+			}
+			if attempts == 0 && f.path.history && f.outstanding > 64 && f.srtt > 0 && !oldest.received && oldest.repairs >= 3 {
+				ok, err := f.drainBacklog(stream, acks)
+				if err != nil {
+					return err
+				}
+				if ok {
+					recoveredUntil = f.repairReceipt.Add(time.Second)
+					attempts++
 					continue
 				}
 			}

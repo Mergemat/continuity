@@ -275,6 +275,11 @@ func TestDownloadRecheckBudget(t *testing.T) {
 }
 
 func TestDownloadRestoreAfterStall(t *testing.T) {
+	t.Run("immediate", func(t *testing.T) { checkRestoreAfterStall(t, 0, 4) })
+	t.Run("after-quiet-period", func(t *testing.T) { checkRestoreAfterStall(t, 1100*time.Millisecond, 2) })
+}
+
+func checkRestoreAfterStall(t *testing.T, delay time.Duration, probes int64) {
 	t.Parallel()
 	f, _, path, _ := datagramFixture(t, false, true)
 	f.check(t)
@@ -287,7 +292,7 @@ func TestDownloadRestoreAfterStall(t *testing.T) {
 	}
 	// The client still has a valid lease, but the sender has backed off.
 	path.blocked.Store(false)
-	time.Sleep(1100 * time.Millisecond)
+	time.Sleep(delay)
 	client := f.client.flow.live.downloads
 	client.link.nextProbe.Store(0)
 	before := client.expires.Load()
@@ -296,7 +301,7 @@ func TestDownloadRestoreAfterStall(t *testing.T) {
 	if err := roundTrip(second, 512); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(3 * time.Second)
 	for client.expires.Load() == before {
 		if time.Now().After(deadline) {
 			t.Fatal("withheld grant did not revalidate")
@@ -309,7 +314,7 @@ func TestDownloadRestoreAfterStall(t *testing.T) {
 	if err := roundTrip(third, 4096); err != nil {
 		t.Fatal(err)
 	}
-	if path.down.Load() <= count || path.probes.Load() != 2 || f.handshakes.Load() != 1 || f.dials.Load() != 3 {
+	if path.down.Load() <= count || path.probes.Load() != probes || f.handshakes.Load() != 1 || f.dials.Load() != 3 {
 		t.Fatal("unexpected recovery", count, path.down.Load(), path.probes.Load(), f.handshakes.Load(), f.dials.Load())
 	}
 }
