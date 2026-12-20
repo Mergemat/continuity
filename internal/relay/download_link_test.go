@@ -374,3 +374,21 @@ func TestDownloadThroughput(t *testing.T) {
 		})
 	}
 }
+
+// The radio's round trip has increased by 50 ms. A fixed increase
+// must not ratchet the pacing rate down on each delivery round.
+func TestDownloadDelayShift(t *testing.T) {
+	state := downloadTLS(t)
+	body := bytes.Repeat([]byte("abcdefgh"), 500000)
+	synctest.Test(t, func(t *testing.T) {
+		p := downloadPath{expanded: true, history: true, window: 100, spacing: 3 * time.Millisecond, base: 250 * time.Millisecond, last: time.Now(), sampled: true}
+		for pass, limit := range []time.Duration{5 * time.Second, 2 * time.Second} {
+			down := downloadLink{mbps: 100}
+			elapsed := runDownload(t, state, [16]byte{87, byte(pass)}, &p, &down, body)
+			t.Logf("pass=%d elapsed=%v drops=%d spacing=%v", pass, elapsed, down.dropped, p.spacing)
+			if elapsed > limit || down.dropped != 0 || p.flight != 0 || p.base < 300*time.Millisecond {
+				t.Fatal("stale path estimate", p.base, p.spacing, elapsed)
+			}
+		}
+	})
+}

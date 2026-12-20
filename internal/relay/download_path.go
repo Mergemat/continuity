@@ -10,6 +10,9 @@ import (
 // All downloads on a validated socket compete for the same capacity.
 // Waiting senders retain their own ACK, timeout and cancellation handling.
 type downloadPath struct {
+	previous              time.Duration
+	cooldown              int
+	shifted               bool
 	sampled               bool
 	spacing               time.Duration
 	expanded              bool
@@ -66,6 +69,7 @@ func (p *downloadPath) reserve(now time.Time) (<-chan struct{}, time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.window == 0 || p.flight == 0 && now.Sub(p.last) >= sessionIdle {
+		p.previous, p.cooldown, p.shifted = 0, 0, false
 		p.window = initialWindow
 		p.round, p.repairs = 0, 0
 		p.clean = 0
@@ -110,6 +114,7 @@ func (p *downloadPath) abandon(n int, stalled bool) {
 			p.clean = 0
 			p.lossy.Store(false)
 		}
+		p.previous, p.cooldown, p.shifted = 0, 0, false
 		p.window = initialWindow
 		p.round, p.repairs = 0, 0
 		p.best = 0
@@ -145,6 +150,18 @@ func (p *downloadPath) delivered(elapsed time.Duration, repaired bool) {
 	}
 	p.round++
 	if p.round >= p.window {
+		previous := p.previous
+		// A change in propagation delay is not a queue that grows on
+		// every round. Require two settled samples and little loss before
+		// replacing the stale minimum. A faster path still wins immediately.
+		if p.expanded && p.best > 0 {
+			floor := min(p.best, previous)
+			if floor > p.base+32*time.Millisecond && p.repairs*8 < p.round && p.best <= previous+8*time.Millisecond {
+				p.base = floor
+				p.shifted = true
+			}
+			p.previous = p.best
+		}
 		switch {
 		case p.repairs*4 >= p.round || p.best > p.base+p.base/2+10*time.Millisecond:
 			p.window = max(initialWindow, p.window*7/10)
@@ -152,21 +169,40 @@ func (p *downloadPath) delivered(elapsed time.Duration, repaired bool) {
 			p.window = max(initialWindow, p.window*9/10)
 		default:
 			p.window = min(p.ceiling(), p.target())
-			// A shallow queue can overflow well before delay grows
-			// by 25% of a long RTT. Track a separate pacing interval.
 			if p.spacing > 0 {
-				p.window = min(p.window, max(initialWindow, int(p.base/p.spacing)*5/4))
-				if p.best > p.base+12*time.Millisecond {
-					p.spacing = min(p.base/initialWindow, p.spacing+p.spacing/10)
-				} else if p.best > 0 && p.best < p.base+6*time.Millisecond {
-					p.spacing -= p.spacing / 128
-				}
+				p.adjustSpacing(previous)
 			}
 		}
 		p.round, p.repairs = 0, 0
 		p.best = 0
 	}
 	p.release(1)
+}
+
+// Called with mu held after a delivery round. Respond to new growth
+// instead of applying the same penalty repeatedly to a stable delay.
+func (p *downloadPath) adjustSpacing(previous time.Duration) {
+	budget := int(p.base / p.spacing)
+	p.window = min(p.window, max(initialWindow, budget*5/4))
+	threshold := p.base + 12*time.Millisecond
+	if p.best > threshold && (previous <= threshold || p.best > previous+3*time.Millisecond) {
+		p.cooldown = 4
+		p.spacing = min(p.base/initialWindow, p.spacing+p.spacing/10)
+		return
+	}
+	if p.best == 0 || p.best >= p.base+6*time.Millisecond {
+		return
+	}
+	if p.cooldown > 0 {
+		p.cooldown--
+	}
+	// Recover a stale low estimate only after four healthy rounds.
+	// Never accelerate through explicit congestion backoff.
+	if p.shifted && p.reduced.IsZero() && p.cooldown == 0 && p.repairs*8 <= p.round && p.window >= budget && p.spacing >= 200*time.Microsecond {
+		p.spacing -= p.spacing / 8
+		return
+	}
+	p.spacing -= p.spacing / 128
 }
 
 func (p *downloadPath) current() int {
@@ -231,7 +267,10 @@ func (b *ackBurst) observe(p *downloadPath, a downloadAck, slot *downloadSegment
 			}
 			return
 		}
-		p.spacing = step
+		// A noisy first train can otherwise cap every later transfer.
+		if max(x, y) <= min(x, y)*11/10 {
+			p.spacing = step
+		}
 	}
 	if p.sampled || p.window > 2*initialWindow {
 		return
