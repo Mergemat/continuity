@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -86,4 +87,47 @@ func TestBulkCancellation(t *testing.T) {
 			t.Fatal("left a timer or held the queue")
 		}
 	})
+}
+
+// Hold the first bulk upload in the queue check. A second stream must
+// still be able to open and exchange data over the same session.
+func TestUploadPressure(t *testing.T) {
+	f := newFixture(t, 8, nil)
+	f.check(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	first := sync.OnceFunc(func() { close(entered); <-release })
+	f.client.flow.live.upload = newWriteGate(func() bool { first(); return false })
+	bulk := startFlow(t.Context(), f.client, false)
+	defer bulk.Close()
+	done := make(chan error, 1)
+	go func() { done <- roundTrip(bulk, initialBurst*4) }()
+	select {
+	case <-entered:
+	case e := <-done:
+		t.Fatal("bulk upload bypassed queue", e)
+	case <-time.After(3 * time.Second):
+		t.Fatal("upload never reached queue")
+	}
+	for _, udp := range []bool{false, true} {
+		c := startFlow(t.Context(), f.client, udp)
+		defer c.Close()
+		// Cross the burst boundary on UDP. Every datagram must bypass the wait.
+		for sent := 0; sent <= initialBurst; sent += 1024 {
+			if err := roundTrip(c, 1024); err != nil {
+				t.Fatal(err)
+			}
+			if !udp {
+				break
+			}
+		}
+	}
+	unblock()
+	if e := <-done; e != nil {
+		t.Fatal(e)
+	}
+	if f.handshakes.Load() != 1 || f.dials.Load() != 3 {
+		t.Fatal("unexpected connection or retry")
+	}
 }

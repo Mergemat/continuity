@@ -140,10 +140,7 @@ func serveStream(ctx context.Context, local io.ReadWriteCloser, body io.ReadClos
 		}
 		uploaded <- err
 	}()
-	var download io.Reader = local
-	if !udp && conn.queue != nil {
-		download = &bulkReader{src: local, ctx: ctx, queue: conn.queue, remaining: initialBurst}
-	}
+	download := conn.queue.reader(ctx, local, udp)
 	err := sendFlow(ctx, download, w, conn.cover, udp, ctl, nil)
 	if err == nil {
 		ctl.SetWriteDeadline(time.Now().Add(15 * time.Second))

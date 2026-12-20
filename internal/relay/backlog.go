@@ -6,19 +6,22 @@ import (
 	"time"
 )
 
-// Keep bulk writes out of the shared HTTP/2 writer while the kernel still
-// has a backlog. This only looks at bytes that have not left the machine.
-// Data in flight is governed by TCP, including its congestion window.
+// Keep bulk writes out of the shared HTTP/2 writer when the socket
+// has a backlog. TCP still governs the window for data in flight.
 type backlog struct {
-	unsent func() int
-	turn   chan struct{}
+	busy func() bool
+	turn chan struct{}
 }
 
 func newBacklog(unsent func() int) *backlog {
 	if unsent == nil {
 		return nil
 	}
-	return &backlog{unsent: unsent, turn: make(chan struct{}, 1)}
+	return newWriteGate(func() bool { return unsent() > queuedBytes })
+}
+
+func newWriteGate(busy func() bool) *backlog {
+	return &backlog{busy: busy, turn: make(chan struct{}, 1)}
 }
 
 const (
@@ -28,7 +31,7 @@ const (
 )
 
 // At most one stream per connection samples the socket. The budget includes
-// waiting for other downloads. After that, normal HTTP/2 backpressure applies.
+// waiting for other streams. After that, normal HTTP/2 backpressure applies.
 func (q *backlog) yield(ctx context.Context) error {
 	start := time.Now()
 	select {
@@ -40,7 +43,7 @@ func (q *backlog) yield(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if time.Since(start) >= maxYield || q.unsent() <= queuedBytes {
+	if time.Since(start) >= maxYield || !q.busy() {
 		return nil
 	}
 	delay := 250 * time.Microsecond
@@ -53,12 +56,21 @@ func (q *backlog) yield(ctx context.Context) error {
 		case <-timer.C:
 		}
 		left := maxYield - time.Since(start)
-		if left <= 0 || q.unsent() <= queuedBytes {
+		if left <= 0 || !q.busy() {
 			return nil
 		}
 		delay = min(2*delay, 4*time.Millisecond, left)
 		timer.Reset(delay)
 	}
+}
+
+// Each TCP stream gets an initial burst before it joins the shared
+// queue. Delaying a datagram can make it useless to the receiver.
+func (q *backlog) reader(ctx context.Context, src io.Reader, udp bool) io.Reader {
+	if q == nil || udp {
+		return src
+	}
+	return &bulkReader{src: src, ctx: ctx, queue: q, remaining: initialBurst}
 }
 
 type bulkReader struct {

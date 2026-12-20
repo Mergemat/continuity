@@ -27,6 +27,7 @@ const (
 
 type flowPathConn struct {
 	h         *http.ClientConn
+	upload    *backlog
 	addr      string
 	cover     *flowwire.Cover
 	mu        sync.Mutex
@@ -101,12 +102,19 @@ func (n *Native) dialFlow(ctx context.Context, addr netip.AddrPort) (*flowPathCo
 			return nil, err
 		}
 	}
+	path := &flowPathConn{addr: addr.String(), cover: flowwire.NewCover()}
 	// Let net/http construct its standard HTTPS protocol offer. Admission
 	// still requires the pinned TLS 1.3 peer and negotiated h2, before data.
 	tr := http.Transport{
-		ForceAttemptHTTP2:      true,
-		TLSClientConfig:        cfg,
-		DialContext:            d.DialContext,
+		ForceAttemptHTTP2: true,
+		TLSClientConfig:   cfg,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			c, err := d.DialContext(ctx, network, address)
+			if err == nil {
+				path.upload = uploadBacklog(c)
+			}
+			return c, err
+		},
 		DisableCompression:     true,
 		MaxResponseHeaderBytes: 8192,
 		HTTP2: &http.HTTP2Config{
@@ -119,7 +127,7 @@ func (n *Native) dialFlow(ctx context.Context, addr netip.AddrPort) (*flowPathCo
 	if err != nil {
 		return nil, err
 	}
-	path := &flowPathConn{h: h, addr: addr.String(), cover: flowwire.NewCover()}
+	path.h = h
 	if err := n.checkGrant(ctx, path); err != nil {
 		h.Close()
 		return nil, err
@@ -275,7 +283,9 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 	ready := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		err := sendFlow(ctx, trafficReader{c, n, path, false}, writer, path.cover, udp, nil, ready)
+		// Yield before feeding the HTTP/2 body pipe so other streams can write.
+		src := path.upload.reader(ctx, trafficReader{c, n, path, false}, udp)
+		err := sendFlow(ctx, src, writer, path.cover, udp, nil, ready)
 		writer.CloseWithError(err)
 		if err != nil {
 			cancel()
