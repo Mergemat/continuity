@@ -4,6 +4,8 @@ In steady state, one mutually authenticated TLS connection carries bidirectional
 
 ## Establishing a connection
 
+On first use of a single-address profile, if TCP is still connecting after 500 ms, the client allows one more TCP attempt on the same interface to the same gateway. Only the first successful socket proceeds to TLS. The client cancels the other attempt and closes any late socket. An immediate failure ends the attempt. Dual-stack profiles try addresses sequentially. Reconnects after admission, stall recovery and uplink changes keep a single dial per address.
+
 Peers require TLS 1.3, ALPN `h2`, a supported hybrid ML-KEM group, and pinned leaf certificates in both directions. The client verifies the gateway IP against the server certificate. Session tickets and early data are disabled. The client uses the standard Go HTTPS ALPN offer. If the peer selects HTTP/1.1, verification stops before the first HTTP request. No downgrade or plaintext retry is allowed.
 
 The client sends `HEAD /flow` with `Continuity-Flow: 2`. Optional `Continuity-UDP: 1` and `Continuity-Ports: 1` request UDP and extended port grants. A successful response has status 204 and echoes the selected headers. Additional ports appear in `Continuity-TCP-Ports` and `Continuity-UDP-Ports`. It rejects changes to the granted port sets for the lifetime of the core.

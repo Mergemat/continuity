@@ -109,13 +109,16 @@ func (n *Native) dialFlow(ctx context.Context, addr netip.AddrPort) (*flowPathCo
 		}
 	}
 	path := &flowPathConn{addr: addr.String(), cover: flowwire.NewCover()}
+	// Dual-stack profiles already have a fallback. Recovery and handoff
+	// already have a grant and keep their single dial.
+	firstConnect := n.grant.Load() == nil && len(n.flow.addresses) == 1
 	// Let net/http construct its standard HTTPS protocol offer. Admission
 	// still requires the pinned TLS 1.3 peer and negotiated h2, before data.
 	tr := http.Transport{
 		ForceAttemptHTTP2: true,
 		TLSClientConfig:   cfg,
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			c, err := d.DialContext(ctx, network, address)
+			c, err := dialGateway(ctx, d, network, address, firstConnect)
 			if err == nil {
 				path.upload = uploadBacklog(c)
 			}
@@ -217,7 +220,7 @@ func (n *Native) acquireFlow(ctx context.Context, probe bool) (*flowPathConn, er
 	}
 	for i, a := range f.addresses {
 		// Leave room in the supervisor's check deadline for a second
-		// address. Never start two connections or retry a submitted OPEN.
+		// address. Never race families or retry a submitted OPEN.
 		budget := 6 * time.Second
 		if i == 0 && len(f.addresses) > 1 {
 			budget = 1500 * time.Millisecond
