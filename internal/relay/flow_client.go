@@ -309,6 +309,8 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 		req.Header.Set(datagramHeader, "1")
 		packets = &datagramReader{ReadWriteCloser: c, client: true}
 		source = packets
+	} else if n.config.UDP {
+		req.Header.Set(downloadHeader, "1")
 	}
 	ready := make(chan struct{})
 	done := make(chan error, 1)
@@ -351,11 +353,20 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 	close(ready)
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
+	var sink io.Writer = c
 	if packets != nil && res.Header.Get(datagramHeader) != "" {
-		stopPackets := n.startDatagrams(ctx, path, res, packets, c)
+		stopPackets := n.startDatagrams(ctx, path, res, packets, c, nil)
+		defer stopPackets()
+	} else if !udp && res.Header.Get(downloadHeader) != "" {
+		if !n.config.UDP || len(res.Header.Values(downloadHeader)) != 1 {
+			return ErrDenied
+		}
+		ordered := &downloadReceiver{local: c}
+		sink = ordered
+		stopPackets := n.startDatagrams(ctx, path, res, nil, c, ordered)
 		defer stopPackets()
 	}
-	if err := receiveFlow(trafficReader{res.Body, n, path, true}, c, udp, true); err != nil {
+	if err := receiveFlow(trafficReader{res.Body, n, path, true}, sink, udp, true); err != nil {
 		return err
 	}
 	// A peer FIN leaves the upload open. Continue to observe a stream reset.

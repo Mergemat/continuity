@@ -27,13 +27,15 @@ func udpLoopback(t *testing.T, addr string) *net.UDPConn {
 // Give the test control over UDP loss separately from the TLS listener.
 type udpPath struct {
 	blocked  atomic.Bool
+	dropDown atomic.Bool
+	dropAck  atomic.Bool
 	up, down atomic.Int64
 }
 
 func datagramFixture(t *testing.T, blocked bool) (*fixture, *silentListener, *udpPath, *datagramHub) {
 	t.Helper()
 	tcp := &silentListener{Listener: listenTest(t)}
-	hub := &datagramHub{socket: udpLoopback(t, "127.0.0.1:0")}
+	hub := &datagramHub{packets: true, socket: udpLoopback(t, "127.0.0.1:0"), downloads: true}
 	proxy := udpLoopback(t, tcp.Addr().String())
 	server := hub.socket.LocalAddr().(*net.UDPAddr).AddrPort()
 	path := new(udpPath)
@@ -50,9 +52,15 @@ func datagramFixture(t *testing.T, blocked bool) (*fixture, *silentListener, *ud
 			if src == server {
 				dest = client
 				path.down.Add(1)
+				if path.dropDown.Swap(false) {
+					continue
+				}
 			} else {
 				client = src
 				path.up.Add(1)
+				if path.dropAck.Load() {
+					continue
+				}
 			}
 			if !path.blocked.Load() {
 				proxy.WriteToUDPAddrPort(b[:n], dest)
@@ -275,7 +283,7 @@ func TestDatagramDelivery(t *testing.T) {
 func TestDatagramParallel(t *testing.T) {
 	t.Parallel()
 	ln := listenTest(t)
-	hub := &datagramHub{socket: udpLoopback(t, ln.Addr().String())}
+	hub := &datagramHub{packets: true, socket: udpLoopback(t, ln.Addr().String())}
 	f := fixtureWithHub(t, ln, 32, nil, nil, hub)
 	f.check(t)
 	results := make(chan error, 16)

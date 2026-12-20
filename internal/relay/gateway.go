@@ -30,6 +30,7 @@ type Device struct {
 }
 
 type ServerConfig struct {
+	Downloads bool     `json:"downloads,omitempty"`
 	Datagrams bool     `json:"datagrams,omitempty"`
 	Listen    string   `json:"listen"`
 	Identity  string   `json:"identity"`
@@ -98,13 +99,13 @@ func Serve(ctx context.Context, c ServerConfig) error {
 	}
 	defer conn.Close()
 	var hub *datagramHub
-	if c.Datagrams {
+	if c.Datagrams || c.Downloads {
 		socket, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(addr))
 		if err != nil {
 			return err
 		}
 		defer socket.Close()
-		hub = &datagramHub{socket: socket}
+		hub = &datagramHub{socket: socket, downloads: c.Downloads, packets: c.Datagrams}
 	}
 	return serveGateway(ctx, cfg, gatewayListener{conn}, devices, dialDestination, hub)
 }

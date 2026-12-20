@@ -93,10 +93,18 @@ func (g *gateway) serveFlow(w http.ResponseWriter, r *http.Request, device ident
 		return
 	}
 	defer local.Close()
-	if packet && g.datagrams != nil && headerIs(r.Header, datagramHeader, "1") {
+	var download *downloadSender
+	if packet && g.datagrams != nil && g.datagrams.packets && headerIs(r.Header, datagramHeader, "1") {
 		var unregister func()
-		local, unregister = g.datagrams.register(ctx, w, r, local)
+		local, unregister = g.datagrams.register(ctx, w, r, local, nil)
 		defer unregister()
+	} else if !packet && udp && g.datagrams != nil && g.datagrams.downloads && headerIs(r.Header, downloadHeader, "1") {
+		candidate := newDownloadSender()
+		_, unregister := g.datagrams.register(ctx, w, r, local, candidate)
+		defer unregister()
+		if w.Header().Get(downloadHeader) != "" {
+			download = candidate
+		}
 	}
 	padHeaders(w.Header(), conn.cover)
 	w.Header().Set(flowHeader, flowVersion)
@@ -105,7 +113,7 @@ func (g *gateway) serveFlow(w http.ResponseWriter, r *http.Request, device ident
 	if ctl.Flush() != nil {
 		return
 	}
-	serveStream(ctx, local, r.Body, w, ctl, packet, conn)
+	serveStream(ctx, local, r.Body, w, ctl, packet, conn, download)
 }
 
 func headerIs(h http.Header, key, value string) bool {

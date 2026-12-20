@@ -38,7 +38,9 @@ Save this as `gateway.json` on the server. Allow inbound TCP on the chosen port 
 }
 ```
 
-For HTTP/3 and other UDP apps, add `"datagrams": true` next to `"listen"` and allow inbound UDP on the same port. Choose a port where both TCP and UDP are free. The gateway fails to start if it cannot bind either socket. Leave this option out for a TCP-only listener.
+For HTTP/3 and other UDP apps, add `"datagrams": true` next to `"listen"` and allow inbound UDP on the same port. Choose a port where both TCP and UDP are free. The gateway fails to start if it cannot bind either socket. Omit both UDP options for a TCP-only listener.
+
+For experiments with ordinary TCP downloads, `"downloads": true` allows the gateway to send part of a response over UDP. It requires a UDP-enabled client and device, with UDP open on the gateway port. The app still uses TCP. Uploads and connection setup stay on TLS. This option defaults to off while we test performance on different networks.
 
 On the Mac, save this as `client.json`, replace the example IP, and run `continuity check client.json`.
 
