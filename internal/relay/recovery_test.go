@@ -1,0 +1,340 @@
+package relay
+
+import (
+	"context"
+	"crypto/tls"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Mergemat/continuity/internal/ports"
+)
+
+// An existing TCP flow can lose its return path while the same address
+// still accepts new connections. Pause only the original server writer.
+type firstPaused struct {
+	*silentListener
+	accepts atomic.Int64
+}
+
+func (l *firstPaused) Accept() (net.Conn, error) {
+	if l.accepts.Add(1) == 1 {
+		return l.silentListener.Accept()
+	}
+	return l.Listener.Accept()
+}
+
+func TestNewFlowsDuringReturnPathStall(t *testing.T) {
+	t.Parallel()
+	l := &firstPaused{silentListener: &silentListener{Listener: listenTest(t)}}
+	f := fixtureOn(t, l, 32, nil)
+	f.check(t)
+	first := f.client.flow.live
+	old := startFlow(t.Context(), f.client, false)
+	defer old.Close()
+	if err := roundTrip(old, 256); err != nil {
+		t.Fatal(err)
+	}
+	resume := make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	l.pause.Store(&resume)
+	old.SetDeadline(time.Now().Add(14 * time.Second))
+	stalled := make(chan error, 1)
+	go func() { stalled <- roundTrip(old, 512) }()
+	timeout := time.Now().Add(quietDelay + 4*time.Second)
+	for {
+		first.mu.Lock()
+		checking := first.probe != nil && time.Since(first.probe.started) >= time.Second
+		first.mu.Unlock()
+		if checking {
+			break
+		}
+		if time.Now().After(timeout) {
+			t.Fatal("did not reach recovery window")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if f.handshakes.Load() != 1 {
+		t.Fatal("opened a speculative connection without demand")
+	}
+	const clients = 12
+	results := make(chan error, clients)
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	for i := range clients {
+		go func() {
+			c := startFlow(ctx, f.client, i%2 == 0)
+			defer c.Close()
+			c.SetDeadline(start.Add(2 * time.Second))
+			results <- roundTrip(c, 512)
+		}()
+	}
+	var successes int
+	for range clients {
+		if <-results == nil {
+			successes++
+		}
+	}
+	t.Logf("%d/%d new exchanges completed in %v with %d handshakes", successes, clients, time.Since(start), f.handshakes.Load())
+	if successes != clients {
+		t.Fatal("new requests stuck behind an unrelated connection")
+	}
+	if first.h.Err() != nil {
+		t.Fatal("closed an established flow early")
+	}
+	release()
+	if err := <-stalled; err != nil {
+		t.Fatal("original response lost", err)
+	}
+	if err := roundTrip(old, 128); err != nil {
+		t.Fatal("resumed stream broken", err)
+	}
+	old.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for first.h.Err() == nil && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if first.h.Err() == nil {
+		t.Fatal("kept an idle second connection")
+	}
+	if err := f.client.Check(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if f.handshakes.Load() != 2 || f.dials.Load() != clients+1 {
+		t.Fatalf("handshakes %d, opens %d", f.handshakes.Load(), f.dials.Load())
+	}
+}
+
+// Hold the second handshake so cancellation, shutdown and a late reply
+// race the actual TLS connection, not a simulated success flag.
+func TestRecoveryHandshake(t *testing.T) {
+	for _, mode := range []string{"reply", "cancel", "close", "denied", "changed grant", "old closed"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			handshake, unblock := make(chan struct{}), make(chan struct{})
+			finish := sync.OnceFunc(func() { close(unblock) })
+			defer finish()
+			var count atomic.Int64
+			l := &firstPaused{silentListener: &silentListener{Listener: listenTest(t)}}
+			f := fixtureWithHello(t, l, 8, nil, func(*tls.ClientHelloInfo) (*tls.Config, error) {
+				if count.Add(1) == 2 {
+					close(handshake)
+					<-unblock
+					if mode == "denied" {
+						return nil, ErrDenied
+					}
+				}
+				return nil, nil
+			})
+			f.check(t)
+			first := f.client.flow.live
+			c := startFlow(t.Context(), f.client, true)
+			defer c.Close()
+			if err := roundTrip(c, 64); err != nil {
+				t.Fatal(err)
+			}
+			resume := make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			l.pause.Store(&resume)
+			ageProbe(t, f.client, first)
+			grant := f.client.grant.Load()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			fresh := startFlow(ctx, f.client, false)
+			defer fresh.Close()
+			result := make(chan error, 1)
+			go func() { result <- roundTrip(fresh, 64) }()
+			select {
+			case <-handshake:
+			case <-time.After(2 * time.Second):
+				t.Fatal("no recovery handshake")
+			}
+			switch mode {
+			case "reply":
+				release()
+			case "cancel":
+				cancel()
+			case "close":
+				go f.client.Close()
+			case "denied":
+				finish()
+			case "changed grant":
+				// A replacement must match the port set already installed by the core.
+				changed, err := ports.Parse("8443", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.client.grant.Store(&changed)
+				finish()
+			case "old closed":
+				first.h.Close()
+				finish()
+			}
+			select {
+			case err := <-result:
+				wantOK := mode == "reply" || mode == "old closed"
+				if (err == nil) != wantOK {
+					t.Fatalf("unexpected recovery result %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("pending open stuck during", mode)
+			}
+			finish()
+			if mode == "denied" || mode == "changed grant" {
+				if path, err := f.client.acquireFlow(t.Context(), false); err == nil || path != nil {
+					t.Fatal("queued request bypassed failed recovery")
+				}
+				if count.Load() != 2 {
+					t.Fatal("repeated a rejected handshake")
+				}
+				f.client.grant.Store(grant)
+			}
+			release()
+			if mode == "cancel" {
+				next := startFlow(t.Context(), f.client, false)
+				defer next.Close()
+				if err := roundTrip(next, 128); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode != "close" && mode != "old closed" {
+				if err := roundTrip(c, 64); err != nil {
+					t.Fatal("damaged original path", err)
+				}
+			}
+			want := int64(1)
+			if mode == "reply" || mode == "cancel" || mode == "old closed" {
+				want++
+			}
+			if f.dials.Load() != want {
+				t.Fatalf("got %d destination opens, want %d", f.dials.Load(), want)
+			}
+		})
+	}
+}
+
+func ageProbe(t *testing.T, client *Native, path *flowPathConn) {
+	t.Helper()
+	// The full timer path is exercised by TestNewFlowsDuringReturnPathStall.
+	// Here start a real shared check and advance only its recorded start.
+	go func() { path.mu.Lock(); client.startProbeLocked(path, nil, establishedTimeout) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		path.mu.Lock()
+		p := path.probe
+		if p != nil {
+			p.started = time.Now().Add(-4 * time.Second)
+		}
+		path.mu.Unlock()
+		if p != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no probe")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestRecoveryDoesNotStackConnections(t *testing.T) {
+	t.Parallel()
+	later := &silentListener{Listener: listenTest(t)}
+	l := &firstPaused{silentListener: &silentListener{Listener: later}}
+	f := fixtureOn(t, l, 8, nil)
+	f.check(t)
+	first := f.client.flow.live
+	pause := func(l *silentListener) {
+		resume := make(chan struct{})
+		l.pause.Store(&resume)
+		t.Cleanup(func() { close(resume) })
+	}
+	for _, listener := range []*silentListener{l.silentListener, later} {
+		c := startFlow(t.Context(), f.client, false)
+		defer c.Close()
+		if err := roundTrip(c, 128); err != nil {
+			t.Fatal(err)
+		}
+		pause(listener)
+		ageProbe(t, f.client, f.client.flow.live)
+	}
+	second := f.client.flow.live
+	if first == second {
+		t.Fatal("no replacement")
+	}
+	path, err := f.client.acquireFlow(t.Context(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.client.flow.releasePath(path)
+	if path != second || f.handshakes.Load() != 2 {
+		t.Fatal("stacked a third socket")
+	}
+	f.client.Close()
+	if first.h.Err() == nil || second.h.Err() == nil {
+		t.Fatal("shutdown left a connection open")
+	}
+}
+
+// The last established stream can leave while an earlier OPEN is
+// waiting for response headers. That OPEN still owns the old socket.
+func TestRecoveryRetainsPendingOpen(t *testing.T) {
+	t.Parallel()
+	l := &firstPaused{silentListener: &silentListener{Listener: listenTest(t)}}
+	f := fixtureOn(t, l, 8, nil)
+	f.check(t)
+	first := f.client.flow.live
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	established := startFlow(ctx, f.client, false)
+	defer established.Close()
+	if err := roundTrip(established, 64); err != nil {
+		t.Fatal(err)
+	}
+	resume := make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	l.pause.Store(&resume)
+	pending := startFlow(t.Context(), f.client, false)
+	defer pending.Close()
+	reply := make(chan error, 1)
+	go func() { reply <- roundTrip(pending, 64) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for f.dials.Load() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("pending OPEN did not reach gateway")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	ageProbe(t, f.client, first)
+	next := startFlow(t.Context(), f.client, false)
+	defer next.Close()
+	if err := roundTrip(next, 64); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	flow := f.client.flow
+	for {
+		flow.gate <- struct{}{}
+		retained := first.users == 1 && flow.draining == first
+		<-flow.gate
+		if retained {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("lost the unacknowledged OPEN")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	release()
+	if err := <-reply; err != nil {
+		t.Fatal(err)
+	}
+	if f.dials.Load() != 3 || f.handshakes.Load() != 2 {
+		t.Fatal("replayed or replaced a pending OPEN")
+	}
+}

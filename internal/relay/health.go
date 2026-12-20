@@ -13,6 +13,10 @@ const (
 )
 
 type flowProbe struct {
+	started     time.Time
+	attempted   bool
+	rejected    error
+	stopDial    context.CancelFunc
 	accelerated bool
 	established bool
 	lastReply   time.Time
@@ -102,6 +106,7 @@ func (path *flowPathConn) finishProbe(probe *flowProbe, timeout bool) bool {
 func (n *Native) startProbeLocked(path *flowPathConn, req *http.Request, timeout time.Duration) {
 	ctx, cancel := context.WithTimeout(n.flow.ctx, timeout)
 	probe := &flowProbe{
+		started:     time.Now(),
 		accelerated: timeout < establishedTimeout,
 		established: req == nil,
 		lastReply:   path.lastReply,
@@ -124,6 +129,8 @@ func (n *Native) startProbeLocked(path *flowPathConn, req *http.Request, timeout
 func (path *flowPathConn) cancelUnusedProbe() {
 	if p := path.probe; p != nil && !p.established && len(p.pending) == 0 {
 		path.probe = nil
+		// A replacement dial belongs to an unsubmitted OPEN. Losing
+		// the last old stream must not cancel that separate caller.
 		p.cancel()
 	}
 }
@@ -173,7 +180,7 @@ func (path *flowPathConn) activity(n *Native, incoming bool) {
 		return
 	}
 	if incoming {
-		path.lastReply = time.Now()
+		path.repliedLocked()
 	}
 	if path.quiet != nil {
 		return

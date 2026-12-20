@@ -1,6 +1,6 @@
 # Flow/2
 
-In steady state, one mutually authenticated TLS connection carries bidirectional HTTP/2 streams over TCP. Each stream represents a TCP connection or UDP association to one numeric destination. All streams share congestion control and the underlying network path.
+In steady state, one mutually authenticated TLS connection carries bidirectional HTTP/2 streams over TCP. Each stream represents a TCP connection or UDP association to one numeric destination. Streams on a connection share congestion control and the underlying network path.
 
 ## Establishing a connection
 
@@ -48,7 +48,13 @@ When an OPEN stalls without established streams, the client checks the gateway o
 
 On an established TCP or UDP stream, traffic arms a shared timer. After three seconds without incoming data, the client gives the gateway twelve seconds to answer a HEAD request. Outgoing traffic alone cannot postpone the check. A successful check does not arm another timer. A path that fails while completely idle may go undetected until new traffic arrives.
 
-Stalled OPENs and active streams share the check. The last caller to leave cancels it. Only a timeout with outstanding demand and no newer reply can retire the socket. A shortened check cannot retire a socket that now has an established stream. A slow destination alone does not trigger a reset. Each OPEN has a separate deadline of 12 seconds without established streams or 18 seconds with them.
+Stalled OPENs and active streams share the check. The last caller to leave cancels it. The check only closes the socket on timeout with outstanding demand and no newer reply. A shortened check cannot retire a socket that now has an established stream. A slow destination alone does not trigger a reset. Each OPEN has a separate deadline of 12 seconds without established streams or 18 seconds with them.
+
+A new OPEN can take a fresh connection while an established session is silent. This requires a pending gateway check with no newer reply for three measured round trips, bounded to 1–3 seconds from the start of the check. No timer opens a connection on its own.
+
+The first new caller gives the same address and interface up to three seconds to authenticate again. Concurrent callers share the decision. A reply on the original session cancels the attempt. If the caller cancels, another caller may take over. A network timeout leaves the original session in place. A failed handshake or changed port grant cannot publish a replacement.
+
+After successful authentication, only new requests use the replacement. Any previously submitted OPEN stays on the original connection, even if its response is still pending. That connection closes on failure or when its last stream finishes. The client keeps at most one such connection and never maintains an idle spare.
 
 A lost TCP connection ends all its streams. The next new destination can open a replacement connection. Existing TCP streams cannot migrate to a replacement.
 

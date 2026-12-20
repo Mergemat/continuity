@@ -36,6 +36,7 @@ type flowPathConn struct {
 	lastReply time.Time
 	grantRTT  atomic.Int64
 	serving   atomic.Int64
+	users     int // Application owners from selection through shutdown, under flowClient.gate.
 }
 
 type flowClient struct {
@@ -43,6 +44,7 @@ type flowClient struct {
 	cancel    context.CancelFunc
 	gate      chan struct{}
 	live      *flowPathConn
+	draining  *flowPathConn
 	addresses []netip.AddrPort
 	index     int
 	failed    error
@@ -66,6 +68,10 @@ func (f *flowClient) close() {
 	if f.live != nil {
 		f.live.h.Close()
 		f.live = nil
+	}
+	if f.draining != nil {
+		f.draining.h.Close()
+		f.draining = nil
 	}
 }
 
@@ -160,12 +166,12 @@ func (n *Native) checkGrant(ctx context.Context, path *flowPathConn) error {
 	}
 	path.grantRTT.Store(int64(time.Since(start)))
 	path.mu.Lock()
-	path.lastReply = time.Now()
+	path.repliedLocked()
 	path.mu.Unlock()
 	return nil
 }
 
-// One authenticated connection per active profile. Only new destinations
+// One current connection per active profile. Only new destinations
 // can use a replacement. A failed OPEN may have reached its destination.
 func (n *Native) acquireFlow(ctx context.Context, probe bool) (*flowPathConn, error) {
 	f := n.flow
@@ -177,6 +183,13 @@ func (n *Native) acquireFlow(ctx context.Context, probe bool) (*flowPathConn, er
 	case f.gate <- struct{}{}:
 	}
 	if f.live != nil && f.live.h.Err() == nil && f.ctx.Err() == nil && ctx.Err() == nil {
+		if !probe {
+			if err := n.recoverStall(ctx); err != nil {
+				<-f.gate
+				return nil, err
+			}
+			f.live.users++
+		}
 		path := f.live
 		<-f.gate
 		if probe {
@@ -216,6 +229,9 @@ func (n *Native) acquireFlow(ctx context.Context, probe bool) (*flowPathConn, er
 		cancel()
 		if err == nil {
 			f.live = c
+			if !probe {
+				c.users++
+			}
 			// Remember the working family until this profile stops.
 			if i > 0 {
 				f.addresses[0], f.addresses[i] = a, f.addresses[0]
@@ -250,6 +266,7 @@ func (n *Native) forwardFlow(ctx context.Context, c io.ReadWriteCloser, dst neti
 	path, err := n.acquireFlow(ctx, false)
 	if err == nil {
 		err = n.runFlow(ctx, path, c, dst, udp, &established)
+		n.flow.releasePath(path)
 	}
 	if n.config.Stats {
 		stats := map[string]any{"udp": udp, "durationMs": time.Since(start).Milliseconds(), "lastPath": "h2"}
