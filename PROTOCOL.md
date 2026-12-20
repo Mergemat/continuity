@@ -21,7 +21,7 @@ The client sends extended CONNECT to `/flow` with protocol `continuity-flow` and
 | 2 | 2 | Destination port in network byte order |
 | 4 | 16 | IPv6 address or IPv4 followed by 12 zero bytes |
 
-The gateway checks each request against the device certificate, destination policy, and available capacity before dialing. It sends status 200 with `Continuity-Flow: 1` after opening the destination. The client can send initial data alongside OPEN. It never retries a submitted OPEN or replays application bytes.
+The gateway checks each request against the device certificate, destination policy, and available capacity before dialing. It sends status 200 with `Continuity-Flow: 1` after opening the destination. The client can send one reliable record of up to 2,048 payload bytes alongside OPEN. It waits for the response before sending more, keeping connection credit available for other destinations. It never retries a submitted OPEN or replays application bytes.
 
 ## Moving data
 

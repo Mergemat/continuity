@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Mergemat/continuity/internal/capacity"
 	"github.com/Mergemat/continuity/internal/identity"
 	"github.com/Mergemat/continuity/internal/link"
 	"github.com/Mergemat/continuity/internal/ports"
@@ -17,6 +18,11 @@ import (
 )
 
 const udpIdle = 90 * time.Second
+
+// Share connection credit across concurrent OPENs. Four KiB per slot
+// covers the early payload, request headers and room for a stalled peer.
+// QUIC allocates stream buffers as data arrives.
+const initialWindow = capacity.Max * (4 << 10)
 
 type NativeConfig struct {
 	Identity          string `json:"identity"`
@@ -183,7 +189,7 @@ func (c idleDatagram) Write(b []byte) (int, error) {
 }
 
 func dialUDPLink(ctx context.Context, addr netip.AddrPort, cfg *tls.Config, device string, index int) (*quic.Conn, error) {
-	opts := &quic.Config{EnableDatagrams: true, MaxIdleTimeout: udpIdle}
+	opts := &quic.Config{EnableDatagrams: true, MaxIdleTimeout: udpIdle, InitialConnectionReceiveWindow: initialWindow, MaxIncomingStreams: -1}
 	d := new(net.Dialer)
 	if device != "" {
 		if err := link.BindDeviceIndex(d, device, index); err != nil {

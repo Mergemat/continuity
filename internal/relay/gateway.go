@@ -125,7 +125,7 @@ func serveGateway(ctx context.Context, cfg *tls.Config, conn net.PacketConn, dev
 		ReadHeaderTimeout: 5 * time.Second,
 		MaxHeaderBytes:    8192,
 		Logger:            slog.New(slog.DiscardHandler),
-		QUICConfig:        &quic.Config{MaxIncomingStreams: capacity.Max + 1, MaxIdleTimeout: udpIdle},
+		QUICConfig:        &quic.Config{MaxIncomingStreams: capacity.Max + 1, MaxIdleTimeout: udpIdle, InitialConnectionReceiveWindow: initialWindow},
 		ConnContext: func(ctx context.Context, q *quic.Conn) context.Context {
 			return context.WithValue(ctx, connectionKey{}, &connection{q.Context(), flowwire.NewCover()})
 		}}

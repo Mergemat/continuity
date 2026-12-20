@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/Mergemat/continuity/internal/flowwire"
@@ -76,10 +75,7 @@ func pumpFlow(parent, connectionCtx context.Context, s flowStream, local io.Read
 	defer disconnect()
 	stop := context.AfterFunc(ctx, abort)
 	defer stop()
-	var accepted atomic.Bool
-	if confirm == nil {
-		accepted.Store(true)
-	}
+	ready := make(chan struct{})
 	var workers sync.WaitGroup
 	var first error
 	var failed sync.Once
@@ -103,10 +99,23 @@ func pumpFlow(parent, connectionCtx context.Context, s flowStream, local io.Read
 		b := make([]byte, size)
 		firstPacket := true
 		for {
-			n, err := local.Read(b[flowwire.Header:])
+			payload := b[flowwire.Header:]
+			// Allow one bounded record alongside OPEN. A batch of pending
+			// uploads must leave connection credit for the remaining OPENs.
+			if firstPacket && !udp && confirm != nil {
+				payload = payload[:flowwire.MaxPacket]
+			}
+			n, err := local.Read(payload)
 			if n > 0 && n <= limit {
-				if e := writeFlow(s, cover, b, n, udp && !firstPacket && accepted.Load()); e != nil {
+				if e := writeFlow(s, cover, b, n, udp && !firstPacket); e != nil {
 					return e
+				}
+				if firstPacket && confirm != nil {
+					select {
+					case <-ready:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
 				}
 				firstPacket = false
 			}
@@ -131,13 +140,11 @@ func pumpFlow(parent, connectionCtx context.Context, s flowStream, local io.Read
 		}
 		return e
 	}
-	ready := make(chan struct{})
 	work(func() error {
 		if confirm != nil {
 			if err := confirm(); err != nil {
 				return err
 			}
-			accepted.Store(true)
 		}
 		close(ready)
 		b := make([]byte, flowwire.MaxWire)

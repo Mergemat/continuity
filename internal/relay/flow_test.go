@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Mergemat/continuity/internal/capacity"
 	"github.com/Mergemat/continuity/internal/identity"
 	"github.com/Mergemat/continuity/internal/ports"
 )
@@ -159,19 +160,29 @@ func TestFlow(t *testing.T) {
 }
 
 func TestBlockedDestination(t *testing.T) {
+	// Leave headroom on constrained hosts. Exercise the full production
+	// ceiling wherever the available budget permits it.
+	limit := capacity.Current()
+	if limit < capacity.Max {
+		limit /= 2
+	}
+	if limit < 2 {
+		t.Skip("cannot admit two destinations")
+	}
+	siblings := limit - 1
 	started := make(chan struct{})
 	stalled, peer := net.Pipe()
 	defer stalled.Close()
 	var first atomic.Bool
 	var arrived atomic.Int32
 	release := make(chan struct{})
-	f := newFixture(t, 256, func(ctx context.Context, dst netip.AddrPort, udp bool) (io.ReadWriteCloser, error) {
+	f := newFixture(t, limit, func(ctx context.Context, dst netip.AddrPort, udp bool) (io.ReadWriteCloser, error) {
 		if first.CompareAndSwap(false, true) {
 			close(started)
 			return pipe{peer}, nil
 		}
 		// All destinations must be admitted before any can finish.
-		if arrived.Add(1) == 128 {
+		if arrived.Add(1) == int32(siblings) {
 			close(release)
 		}
 		select {
@@ -183,6 +194,7 @@ func TestBlockedDestination(t *testing.T) {
 	})
 	f.check(t)
 	slow := startFlow(t.Context(), f.client, false)
+	slow.SetDeadline(time.Time{})
 	defer slow.Close()
 	finished := make(chan error, 1)
 	go func() { _, err := slow.Write(make([]byte, 16<<20)); finished <- err }()
@@ -193,11 +205,16 @@ func TestBlockedDestination(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	var ok atomic.Int32
-	for i := range 128 {
+	for i := range siblings {
 		wg.Go(func() {
-			a := startFlow(t.Context(), f.client, i%4 == 0)
+			udp := i%4 == 0
+			a := startFlow(t.Context(), f.client, udp)
 			defer a.Close()
-			if err := roundTrip(a, 640); err == nil {
+			size := 16 << 10
+			if udp {
+				size = 1400
+			}
+			if err := roundTrip(a, size); err == nil {
 				ok.Add(1)
 			}
 		})
@@ -208,8 +225,8 @@ func TestBlockedDestination(t *testing.T) {
 		t.Fatalf("stalled upload ended: %v", err)
 	default:
 	}
-	t.Logf("%d/128 siblings completed, %d handshakes, %d destinations", ok.Load(), f.handshakes.Load(), f.dials.Load())
-	if ok.Load() != 128 || f.handshakes.Load() != 1 || f.dials.Load() != 129 {
+	t.Logf("%d/%d siblings completed, %d handshakes, %d destinations", ok.Load(), siblings, f.handshakes.Load(), f.dials.Load())
+	if int(ok.Load()) != siblings || f.handshakes.Load() != 1 || int(f.dials.Load()) != limit {
 		t.Fatal("cross-stream interference")
 	}
 	slow.Close()
