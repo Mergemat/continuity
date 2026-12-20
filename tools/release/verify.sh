@@ -72,4 +72,4 @@ for cpu in arm64 x86_64; do
     done
 done
 CONTINUITY_CORE_BINARY="$work/macos-universal/continuity-core" \
-    go test -count=1 -timeout=150s -run '^Test(Extended|Failover)?PacketProcess$' ./cmd/continuity-core
+    go test -count=1 -timeout=150s -run '^Test(Extended|Failover|Session|ExtendedSession)?PacketProcess$' ./cmd/continuity-core
