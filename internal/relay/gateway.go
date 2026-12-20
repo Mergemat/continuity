@@ -94,7 +94,7 @@ func Serve(ctx context.Context, c ServerConfig) error {
 		return err
 	}
 	defer conn.Close()
-	return serveGateway(ctx, cfg, conn, devices, dialDestination)
+	return serveGateway(ctx, cfg, gatewayListener{conn}, devices, dialDestination)
 }
 
 func dialDestination(ctx context.Context, dst netip.AddrPort, udp bool) (io.ReadWriteCloser, error) {

@@ -30,7 +30,7 @@ Every record starts with two unsigned 16-bit network-order integers. The first c
 - TCP bytes arrive in order. A clean request EOF ends the upload. The server sends a four-byte FIN record (total length 4, payload length 0) before a clean download half-close. This lets the client finish its upload. An incomplete record fails the stream.
 - Each UDP packet occupies one record, up to 2,048 payload bytes. Transport retransmissions preserve order and can delay newer packets. All streams share TCP loss recovery, including flows to unrelated destinations.
 - Each direction uses a 2 MiB per-stream receive window within an 8 MiB connection window. Even 1,024 pending streams use at most 4.25 MiB including OPEN records. This leaves connection credit for other traffic during a burst of new destinations.
-- The Linux listener requests BBR for its own sockets. If the host does not provide BBR, the kernel keeps its configured default. No system-wide settings change.
+- The Linux gateway requests BBR on its listener and sets `TCP_NOTSENT_LOWAT` to 1 on each accepted socket. This asks Linux to signal write readiness when the unsent queue drains, giving HTTP/2 a chance to schedule smaller replies during bulk transfers. A write can still queue a full record. The threshold does not cap data in flight or remove TCP loss recovery delays. Unsupported options leave the host defaults in place. No system-wide settings change.
 
 ## Observable metadata
 

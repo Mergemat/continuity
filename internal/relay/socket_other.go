@@ -2,6 +2,11 @@
 
 package relay
 
-import "syscall"
+import (
+	"net"
+	"syscall"
+)
+
+type gatewayListener struct{ net.Listener }
 
 func configureSocket(_, _ string, _ syscall.RawConn) error { return nil }
