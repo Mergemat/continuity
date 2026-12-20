@@ -56,7 +56,7 @@ type downloadFlight struct {
 	initial         ackBurst
 	opening         time.Duration
 	track           deliveryTrack
-	expanded        bool
+	extensions      int32
 	parity          *parityStripe
 	link            *downloadPipe
 	slots           []downloadSegment
@@ -79,11 +79,14 @@ func (f *downloadFlight) room() bool {
 	}
 	n := max(16, len(f.slots)*2)
 	if n > downloadWindow {
-		if f.expanded || !f.path.extend() {
+		// One grant retains one network window. A second grant lets
+		// acknowledged records wait behind a gap without stalling the
+		// sender. Both grants draw from the same per-session budget.
+		if f.extensions >= 2 || f.extensions == 1 && !f.path.history || !f.path.extend() {
 			return false
 		}
-		f.expanded = true
-		n = expandedWindow
+		f.extensions++
+		n = int(f.extensions) * expandedWindow
 	}
 	slots := make([]downloadSegment, n)
 	for id := f.base; id < f.next; id++ {
@@ -94,10 +97,10 @@ func (f *downloadFlight) room() bool {
 }
 
 func (f *downloadFlight) releaseExtension() {
-	if f.expanded {
-		f.expanded = false
+	if f.extensions > 0 {
+		f.path.extensions.Add(-f.extensions)
+		f.extensions = 0
 		f.slots = nil
-		f.path.extensions.Add(-1)
 	}
 }
 
@@ -325,6 +328,24 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 	}()
 	ready := s.ready
 	var acks <-chan downloadAck
+	// A numbered copy sent alongside the TLS replay can establish that
+	// UDP has recovered. Never wait for it or treat the TLS delivery
+	// counter alone as proof. Ignore duplicate ACKs after switching.
+	var probe uint64
+	var until time.Time
+	feedback := func(a downloadAck) {
+		if probe != 0 {
+			if !a.at.Before(until) || !time.Now().Before(until) {
+				acks = nil
+				probe = 0
+			} else if a.seen == probe {
+				f.link = &s.pipe
+				probe = 0
+			}
+			return
+		}
+		f.acknowledge(a)
+	}
 	fallback := func() error {
 		s.path.abandon(f.outstanding, true)
 		f.outstanding = 0
@@ -355,7 +376,7 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 		// A TLS write may have blocked longer than the packet timeout. Apply
 		// already queued acknowledgements before retiring a healthy UDP path.
 		for n := len(acks); n > 0 && acks != nil; n-- {
-			f.acknowledge(<-acks)
+			feedback(<-acks)
 		}
 		var credit <-chan struct{}
 		var sendAt <-chan time.Time
@@ -476,13 +497,13 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 			ready = nil
 			acks = s.acks
 		case ack := <-acks:
-			f.acknowledge(ack)
+			feedback(ack)
 		case <-timeout:
 			if early {
 				now := time.Now()
 				fits := now.Add(f.opening * 2 / 3).Before(f.slot(f.base).sent.Add(time.Second))
 				f.opening = 0
-				if fits && s.path.reserveOpeningRetry(now, f.outstanding) {
+				if fits && s.path.reserveOpeningRetry(now, f.outstanding, f.outstanding) {
 					// Keep the original send times. A failed retry must
 					// not postpone TLS fallback or produce an RTT sample.
 					for id := f.base; id < f.next; id++ {
@@ -499,10 +520,24 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 				continue
 			}
 			oldest := f.slot(f.base)
-			// A partial opening retry proves UDP is alive but gives no
-			// unambiguous RTT. Fill only its gaps on the ordered stream.
-			// Later data can still establish a fresh UDP timing sample.
-			if f.next <= 5 && f.srtt == 0 && oldest.repairs > 0 && f.outstanding > 0 && f.outstanding < int(f.next-1) {
+			// Repeated records give no unambiguous RTT. Fill their gaps
+			// on the ordered stream and take fresh samples on later data.
+			if f.next <= 5 && f.srtt == 0 && oldest.repairs > 0 && f.outstanding > 0 {
+				if f.outstanding == int(f.next-1) {
+					// All opening copies disappeared. If the destination
+					// is waiting for a reply, duplicate one record on the
+					// measured path while TLS unblocks the application.
+					now := time.Now()
+					if current != nil || !s.path.history || !s.path.reserveOpeningRetry(now, f.outstanding, 1) || f.link.write(oldest.data) != nil {
+						if err := fallback(); err != nil {
+							return err
+						}
+						continue
+					}
+					probe = f.base
+					until = now.Add(time.Second)
+					f.link = nil
+				}
 				s.path.abandon(f.outstanding, false)
 				f.outstanding = 0
 				if err := f.replayMissing(stream); err != nil {
@@ -516,6 +551,14 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 				now := time.Now()
 				queued := 0
 				limit := 4
+				minAge := f.timeout()
+				// A missing tail cannot generate later ACKs. Once its first
+				// record expires, repair the rest of the same short burst
+				// on the pacing clock instead of waiting an RTT per batch.
+				if f.path.expanded && f.next-f.base <= 64 {
+					limit = 64
+					minAge -= min(15*time.Millisecond, minAge/8)
+				}
 				end := f.next
 				if f.base < f.track.recoverTo {
 					limit = 64
@@ -523,7 +566,7 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 				}
 				for i := f.base; i < end && queued < limit; i++ {
 					seg := f.slot(i)
-					if seg.received || seg.repairs >= 3 || i != f.base && now.Sub(seg.sent) < f.timeout() {
+					if seg.received || seg.repairs >= 3 || i != f.base && now.Sub(seg.sent) < minAge {
 						continue
 					}
 					f.queueRepair(i)

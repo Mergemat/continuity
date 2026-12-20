@@ -158,6 +158,7 @@ func (n *Native) checkGrant(ctx context.Context, path *flowPathConn) error {
 	if negotiate {
 		req.Header.Set(sessionHeader, "1")
 		req.Header.Set(modeHeader, stripedMode)
+		req.Header.Set(historyHeader, historySize)
 	}
 	start := time.Now()
 	res, err := path.h.RoundTrip(req)

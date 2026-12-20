@@ -130,7 +130,7 @@ func TestDownloadRingGrowth(t *testing.T) {
 
 func TestDownloadRequiresWindowGrant(t *testing.T) {
 	f := downloadFlight{path: &downloadPath{}, slots: make([]downloadSegment, downloadWindow), base: 1, next: downloadWindow + 1}
-	if f.room() || f.expanded {
+	if f.room() || f.extensions != 0 {
 		t.Fatal("overran peer window")
 	}
 }
@@ -143,11 +143,11 @@ func TestDownloadInitialRateSample(t *testing.T) {
 		lossy bool
 		want  int
 	}{
-		{"fast", time.Millisecond, 3, false, 150},
-		{"capped", 200 * time.Microsecond, 3, false, 192},
-		{"compressed", time.Microsecond, 3, false, 64},
-		{"moderate", 6 * time.Millisecond, 3, false, 25},
-		{"slow", 25 * time.Millisecond, 3, false, 10},
+		{"fast", time.Millisecond, 3, false, 300},
+		{"capped", 200 * time.Microsecond, 3, false, 512},
+		{"compressed", time.Microsecond, 3, false, 128},
+		{"moderate", 6 * time.Millisecond, 3, false, 50},
+		{"slow", 25 * time.Millisecond, 3, false, 12},
 		{"short", time.Millisecond, 2, false, 10},
 		{"repair", time.Millisecond, 3, true, 10},
 	} {
@@ -288,5 +288,50 @@ func TestDownloadParitySmallWindow(t *testing.T) {
 		if p.lossy.Load() != (i < 128) {
 			t.Fatal("unexpected parity state after", i)
 		}
+	}
+}
+
+// An acknowledged suffix behind a hole still occupies history. It must
+// not consume a second network window or escape the session memory cap.
+func TestDownloadHistoryBudget(t *testing.T) {
+	p := &downloadPath{expanded: true, history: true, window: expandedWindow, base: 300 * time.Millisecond}
+	var fs [3]downloadFlight
+	for i := range fs {
+		f := &fs[i]
+		f.path = p
+		f.base = 1001
+		f.next = f.base
+		limit := historyWindow
+		if i == 2 {
+			limit = downloadWindow
+		}
+		for range limit {
+			if !f.room() {
+				t.Fatal("unexpected history stall", i, f.next)
+			}
+			*f.slot(f.next) = downloadSegment{received: f.next != f.base, data: []byte{byte(f.next)}}
+			f.next++
+		}
+		if f.room() {
+			t.Fatal("unbounded history", i)
+		}
+		for id := f.base; id < f.next; id++ {
+			if f.slot(id).received != (id != f.base) || f.slot(id).data[0] != byte(id) {
+				t.Fatal("record changed on growth", id)
+			}
+		}
+	}
+	if p.credit() != expandedWindow || p.extensions.Load() != wideTransfers {
+		t.Fatal("incorrect credit", p.credit(), p.extensions.Load())
+	}
+	fs[0].releaseExtension()
+	if !fs[2].room() || p.extensions.Load() != wideTransfers-1 {
+		t.Fatal("unreleased history")
+	}
+	for i := range fs {
+		fs[i].releaseExtension()
+	}
+	if p.extensions.Load() != 0 {
+		t.Fatal("leaked history")
 	}
 }

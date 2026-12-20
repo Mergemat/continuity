@@ -19,13 +19,14 @@ import (
 // Drive the actual sender, receiver and ACK timers using virtual time.
 // A finite queue drops excess traffic instead of hiding it in a long delay.
 type downloadLink struct {
-	dropFirst      int
-	mbps           int
-	after          int
-	next           time.Time
-	bytes, dropped int
-	burst          bool
-	packets        int
+	dropFirst            int
+	lossStart, lossCount int
+	mbps                 int
+	after                int
+	next                 time.Time
+	bytes, dropped       int
+	burst                bool
+	packets              int
 }
 
 func (l *downloadLink) send(peer *datagramLink, receive func([]byte)) func([]byte) error {
@@ -41,6 +42,13 @@ func (l *downloadLink) send(peer *datagramLink, receive func([]byte)) func([]byt
 		}
 		if l.after > 0 && l.bytes >= 250000 {
 			l.mbps = l.after
+		}
+		if l.lossCount > 0 {
+			l.packets++
+			if offset := l.packets%331 - l.lossStart; offset >= 0 && offset < l.lossCount {
+				l.dropped++
+				return nil
+			}
 		}
 		if l.burst {
 			// Lose a contiguous group and delay the resumption of service.
@@ -176,7 +184,7 @@ func downloadPeers(t *testing.T, state *tls.ConnectionState, token [16]byte, sha
 	}
 	s := newDownloadSender(downloadPipe{1, tx}, shared)
 	s.activate()
-	q := downloadInbox{pipe: downloadPipe{1, rx}, queue: make(chan []byte, 256), expanded: true}
+	q := downloadInbox{pipe: downloadPipe{1, rx}, queue: make(chan []byte, 256), expanded: true, history: shared.history}
 	up := downloadLink{mbps: 5}
 	tx.send = down.send(rx, func(p []byte) { q.queue <- p })
 	rx.send = up.send(tx, s.control)
@@ -261,6 +269,52 @@ func TestDownloadSilentOpening(t *testing.T) {
 			}
 		})
 	})
+	// Lose even the early retry. A real request can be waiting for
+	// these bytes before it can cause the upstream to send its body.
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("resume-blocked-%v", fail), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				shared := downloadPath{expanded: true, history: true, base: 300 * time.Millisecond, window: 840, last: start}
+				down := downloadLink{mbps: 100, dropFirst: 12}
+				if fail {
+					down.dropFirst = 100000
+				}
+				var sink downloadSink
+				s, r, stop := downloadPeers(t, state, [16]byte{47}, &shared, &down, &sink)
+				defer stop()
+				blocks := make(chan *downloadBlock, 64)
+				first := new(downloadBlock)
+				first.n = copy(first.data[:], payload)
+				blocks <- first
+				body := bytes.Repeat([]byte("subsequent body"), 20000)
+				time.AfterFunc(1400*time.Millisecond, func() {
+					for data := body; len(data) > 0; {
+						b := new(downloadBlock)
+						b.n = copy(b.data[:flowwire.MaxPayload-downloadPrefix], data)
+						data = data[b.n:]
+						if len(data) == 0 {
+							b.err = io.EOF
+						}
+						blocks <- b
+					}
+				})
+				ordered := 0
+				err := s.transfer(t.Context(), blocks, make(chan *downloadBlock, 64), func(id uint64, data []byte) error {
+					ordered += len(data)
+					_, err := r.Write(append(binary.BigEndian.AppendUint64(nil, id), data...))
+					return err
+				})
+				want := len(payload)
+				if fail {
+					want += len(body)
+				}
+				if err != nil || ordered != want || !bytes.Equal(sink.Bytes(), append(bytes.Clone(payload), body...)) || shared.flight != 0 || shared.extensions.Load() != 0 || down.dropped > 13 {
+					t.Fatal(err, ordered, want, sink.Len(), down.dropped, shared.flight)
+				}
+			})
+		})
+	}
 	for i, rtt := range []time.Duration{0, 300 * time.Millisecond, 800 * time.Millisecond} {
 		t.Run("blocked-"+rtt.String(), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -287,6 +341,35 @@ func TestDownloadSilentOpening(t *testing.T) {
 				if err != nil || !bytes.Equal(got.Bytes(), payload) || time.Since(start) != time.Second || count != want || shared.flight != 0 {
 					t.Fatal(err, got.Len(), time.Since(start), count, shared.flight)
 				}
+			})
+		})
+	}
+}
+
+// Replay an observed warm allowance on a 300 ms path. Shift the loss
+// across coding boundaries so one fortunate alignment cannot pass.
+func TestDownloadThroughput(t *testing.T) {
+	state := downloadTLS(t)
+	body := bytes.Repeat([]byte("abcdefgh"), 500000)
+	for i, c := range []struct {
+		rate, offset, lost int
+		limit              time.Duration
+	}{
+		{100, 0, 0, 950 * time.Millisecond},
+		{100, 63, 8, 1150 * time.Millisecond},
+		{50, 0, 0, 1150 * time.Millisecond},
+		{50, 110, 8, 1250 * time.Millisecond},
+		{50, 157, 40, 1700 * time.Millisecond},
+	} {
+		t.Run(fmt.Sprintf("%dMbps-loss%d", c.rate, c.lost), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := downloadPath{expanded: true, history: true, base: 300 * time.Millisecond, window: 840, last: time.Now()}
+				down := downloadLink{mbps: c.rate, lossStart: c.offset, lossCount: c.lost}
+				elapsed := runDownload(t, state, [16]byte{82, byte(i)}, &p, &down, body)
+				if elapsed > c.limit || down.dropped < c.lost*10 || c.lost == 0 && (down.dropped != 0 || down.bytes > 4400000) || down.bytes > 5500000 || p.flight != 0 || p.extensions.Load() != 0 {
+					t.Fatal(elapsed, down.dropped, down.bytes, p.flight, p.extensions.Load())
+				}
+				t.Logf("delivered=%v dropped=%d wire=%d", elapsed, down.dropped, down.bytes)
 			})
 		})
 	}

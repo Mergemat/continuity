@@ -273,8 +273,8 @@ func TestDownloadMixedReorder(t *testing.T) {
 }
 
 func TestDownloadReorderBudget(t *testing.T) {
-	for _, limit := range []int{downloadWindow, expandedWindow} {
-		r := &downloadReceiver{expanded: limit == expandedWindow, local: io.Discard}
+	for _, limit := range []int{downloadWindow, expandedWindow, historyWindow} {
+		r := &downloadReceiver{expanded: limit >= expandedWindow, deepHistory: limit == historyWindow, local: io.Discard}
 		frame := func(i int, size int) []byte {
 			rec := make([]byte, downloadPrefix+size)
 			binary.BigEndian.PutUint64(rec, uint64(i))

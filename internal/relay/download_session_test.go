@@ -17,7 +17,7 @@ func TestDownloadSessionConcurrent(t *testing.T) {
 	f, _, path, hub := datagramFixture(t, false, true)
 	f.check(t)
 	first := f.client.flow.live.downloads
-	if first == nil {
+	if first == nil || !first.expanded || !first.history {
 		t.Fatal("missing session")
 	}
 	warm := startFlow(t.Context(), f.client, false)

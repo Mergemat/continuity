@@ -16,22 +16,24 @@ const (
 	downloadPayload = datagramPayload - streamPrefix - downloadPrefix - 2
 	downloadWindow  = 512
 	expandedWindow  = 2048
+	historyWindow   = 2 * expandedWindow
 	wideTransfers   = 4
 )
 
 // Both paths carry the same numbered records. Either can arrive first.
 // Keep a byte limit as well as a record limit because TLS frames are larger.
 type downloadReceiver struct {
-	expanded  bool
-	local     io.Writer
-	mu        sync.Mutex
-	delivered uint64
-	pending   map[uint64][]byte
-	buffered  int
-	batch     []byte
-	pipe      *downloadPipe
-	ended     bool
-	failed    error
+	expanded    bool
+	deepHistory bool
+	local       io.Writer
+	mu          sync.Mutex
+	delivered   uint64
+	pending     map[uint64][]byte
+	buffered    int
+	batch       []byte
+	pipe        *downloadPipe
+	ended       bool
+	failed      error
 	// Only the UDP reader updates receipt history.
 	highest, history uint64
 	ack              [ackSize]byte
@@ -59,6 +61,9 @@ func (r *downloadReceiver) accept(p []byte, packet bool) (uint64, error) {
 	limit := downloadWindow
 	if r.expanded {
 		limit = expandedWindow
+		if r.deepHistory {
+			limit = historyWindow
+		}
 	}
 	if r.ended || id-r.delivered > uint64(limit) {
 		return 0, flowwire.ErrRecord

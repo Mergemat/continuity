@@ -13,6 +13,7 @@ type downloadPath struct {
 	sampled               bool
 	spacing               time.Duration
 	expanded              bool
+	history               bool
 	extensions            atomic.Int32
 	lossy                 atomic.Bool
 	mu                    sync.Mutex
@@ -51,7 +52,13 @@ func (p *downloadPath) ceiling() int {
 	return downloadWindow
 }
 
+// On a long, lightly repaired path without a tighter rate estimate,
+// pace toward the next window while the current one is still draining.
+// credit always enforces the negotiated network limit.
 func (p *downloadPath) target() int {
+	if p.expanded && p.window >= downloadWindow && p.base >= 80*time.Millisecond && p.best <= p.base+12*time.Millisecond && p.repairs*16 <= p.round && p.spacing == 0 {
+		return p.window + min(p.window, 3*expandedWindow/8)
+	}
 	return p.window + min(p.window, 3*p.ceiling()/16)
 }
 
@@ -132,7 +139,7 @@ func (p *downloadPath) delivered(elapsed time.Duration, repaired bool) {
 	}
 	if !repaired && p.lossy.Load() {
 		p.clean++
-		if p.clean >= 128 {
+		if p.clean >= max(128, p.window/2) {
 			p.lossy.Store(false)
 		}
 	}
@@ -194,15 +201,23 @@ func (b *ackBurst) observe(p *downloadPath, a downloadAck, slot *downloadSegment
 	}
 	// Take the longer of the receive and send intervals. Cap the estimate
 	// even when the return path compresses multiple ACKs into one burst.
-	span := max(a.at.Sub(b.first), slot.sent.Sub(b.sent), 4*time.Millisecond)
+	span := max(a.at.Sub(b.first), slot.sent.Sub(b.sent), 2*time.Millisecond)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.repairs != 0 || p.lossy.Load() || p.base < 80*time.Millisecond || !b.sent.After(p.reduced) {
+	if p.base < 80*time.Millisecond || !b.sent.After(p.reduced) {
 		return
 	}
-	// Each of these three records has two wire copies. Use both
-	// intervals only when they agree and the sender had a real burst.
-	// An isolated late ACK must not cap the entire session.
+	// A repaired handshake can leave a new path at ten records for
+	// several rounds. A fresh train on the next stream can start
+	// conservatively even while the loss marker is still set.
+	if p.repairs != 0 || p.lossy.Load() {
+		if !p.sampled && p.window <= 2*initialWindow && p.spacing == 0 && p.base >= 125*time.Millisecond && p.history && p.reduced.IsZero() {
+			p.window = max(p.window, min(64, int(p.base/span)))
+			p.release(0)
+		}
+		return
+	}
+	// Each original has two copies. Reject inconsistent intervals.
 	x, y := b.second.Sub(b.first), a.at.Sub(b.second)
 	if min(x, y) > 0 && max(x, y) <= 2*min(x, y) && slot.sent.Sub(b.sent) < min(x, y) {
 		step := min((x+y)/4, p.base/initialWindow)
@@ -224,11 +239,11 @@ func (b *ackBurst) observe(p *downloadPath, a downloadAck, slot *downloadSegment
 	p.sampled = true
 	// Two packet intervals at half the observed rate, paced on the same
 	// shared path. The session can apply this sample only once before idle.
-	target := min(64, int(p.base/span))
+	target := min(128, int(p.base/span))
 	// Only grow beyond the default startup cap on a consistent train.
-	// Continue to pace at most half the observed delivery rate.
+	// Use at most half of the inferred packets per round trip.
 	if p.spacing >= 50*time.Microsecond && max(x, y) <= min(x, y)*5/4 {
-		target = max(target, min(192, int(p.base/(4*p.spacing))))
+		target = max(target, min(downloadWindow, int(p.base/(2*p.spacing))))
 	}
 	if target > p.window {
 		p.window = target
@@ -295,16 +310,47 @@ func (p *downloadPath) pace(now time.Time) time.Duration {
 // seconds. Estimate delivery from original packets received during a gap,
 // using fresh ACKs only. Discard stale or incomplete bitmap ranges.
 type deliveryTrack struct {
+	sampleACK, sampleSent   time.Time
+	sampleID                uint64
 	start                   time.Time
 	last                    uint64
-	recoverTo               uint64
+	recoverTo, protectTo    uint64
 	received, offered, runs int
+}
+
+// When no startup rate was available, detect a growing queue before
+// it overflows. Compare the same interval at both ends of the ACK loop.
+// Ignore short trains, compressed ACKs and long pauses. Sustained loss
+// has a separate backoff and can supersede this initial estimate.
+func (d *deliveryTrack) measure(p *downloadPath, a downloadAck, sent time.Time) {
+	elapsed := a.at.Sub(d.sampleACK)
+	records := a.seen - d.sampleID
+	if d.sampleID != 0 && elapsed <= 250*time.Millisecond {
+		if records < 128 || elapsed < 60*time.Millisecond {
+			return
+		}
+		emitted := sent.Sub(d.sampleSent)
+		if elapsed > emitted+3*time.Millisecond && elapsed < 2*emitted {
+			p.mu.Lock()
+			if p.spacing == 0 && p.window >= downloadWindow && a.at.Sub(sent) > p.base+3*time.Millisecond && d.sampleSent.After(p.reduced) {
+				p.spacing = elapsed / time.Duration(records)
+			}
+			p.mu.Unlock()
+		}
+	}
+	d.sampleID, d.sampleACK, d.sampleSent = a.seen, a.at, sent
 }
 
 func (d *deliveryTrack) observe(p *downloadPath, a downloadAck, sent time.Time, next uint64) {
 	if !p.expanded || a.at.IsZero() || a.seen <= d.last {
 		return
 	}
+	// Cover a severe burst for half a window, at least one stripe.
+	// The protection budget is independent of congestion backoff.
+	if a.seen >= 64 && bits.OnesCount64(a.history) <= 48 {
+		d.protectTo = next + uint64(max(groupWidth*stripeLanes, p.current()/2))
+	}
+	d.measure(p, a, sent)
 	n := a.seen - d.last
 	d.last = a.seen
 	span := a.at.Sub(d.start)
@@ -351,10 +397,10 @@ func (d *deliveryTrack) observe(p *downloadPath, a downloadAck, sent time.Time, 
 	p.round, p.repairs, p.best = 0, 0, 0
 }
 
-// A clean round can open one extra slot per receipt as feedback
+// A lightly repaired round can open one extra slot per receipt as feedback
 // arrives. Keep the same round boundary and the same rate ceiling.
 func (p *downloadPath) credit() int {
-	if !p.expanded || p.spacing == 0 || p.repairs != 0 || p.best > p.base+12*time.Millisecond {
+	if !p.expanded || p.base == 0 || p.repairs*8 > p.round || p.best > p.base+12*time.Millisecond {
 		return p.window
 	}
 	return min(p.window+p.round, p.target(), p.ceiling())
@@ -371,12 +417,12 @@ func (p *downloadPath) openingDelay() time.Duration {
 	return max(200*time.Millisecond, p.base+p.base/2)
 }
 
-func (p *downloadPath) reserveOpeningRetry(now time.Time, records int) bool {
+func (p *downloadPath) reserveOpeningRetry(now time.Time, outstanding, copies int) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.flight != records || p.next.After(now) || p.base <= 0 {
+	if p.flight != outstanding || p.next.After(now) || p.base <= 0 {
 		return false
 	}
-	p.next = now.Add(time.Duration(records) * p.interval())
+	p.next = now.Add(time.Duration(copies) * p.interval())
 	return true
 }

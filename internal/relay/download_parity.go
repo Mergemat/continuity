@@ -68,8 +68,8 @@ type parityGroup struct {
 	rows   [parityCount][symbolSize]byte
 }
 
-func (g *parityGroup) add(data []byte) {
-	for row := range parityCount {
+func (g *parityGroup) add(data []byte, rows int) {
+	for row := range rows {
 		addRecord(g.rows[row][:], data, factor(row, g.count))
 	}
 	g.count++
@@ -92,31 +92,54 @@ func stripe(id uint64, expanded bool) (base, stride uint64) {
 	return id - (id-stripePrefix-1)%span, stripeLanes
 }
 
-type parityStripe [stripeLanes]*parityGroup
+type parityStripe struct {
+	groups [stripeLanes]*parityGroup
+	rows   int
+}
+
+// Select the coding budget once per stripe. Even a single missing
+// record can otherwise stop delivery for a full round trip. Only
+// encode rows that can actually be transmitted.
+func (p *downloadPath) parityRows(id uint64) int {
+	if p.expanded && p.current() >= 384 {
+		if p.lossy.Load() {
+			return parityCount / 2
+		}
+		if id > stripePrefix {
+			return 1
+		}
+	} else if p.lossy.Load() {
+		return parityCount
+	}
+	return 0
+}
 
 func (f *downloadFlight) protect(id uint64, data []byte) error {
 	base, stride := stripe(id, f.path.expanded)
 	if id == base {
 		f.parity = nil
-		if f.path.lossy.Load() {
-			f.parity = new(parityStripe)
+		if rows := f.path.parityRows(id); rows > 0 {
+			if id < f.track.protectTo {
+				rows = parityCount
+			}
+			f.parity = &parityStripe{rows: rows}
 		}
 	}
 	if f.parity == nil {
 		return nil
 	}
 	lane := (id - base) % stride
-	g := f.parity[lane]
+	g := f.parity.groups[lane]
 	if id == base+lane {
 		g = &parityGroup{start: id, stride: stride}
-		f.parity[lane] = g
+		f.parity.groups[lane] = g
 	}
 	if g == nil || id != g.start+uint64(g.count)*stride {
 		// A TLS record broke this run. Never code across a gap.
 		f.parity = nil
 		return nil
 	}
-	g.add(data)
+	g.add(data, f.parity.rows)
 	if id+1 == base+groupWidth*stride {
 		return f.finishBlock()
 	}
@@ -126,12 +149,13 @@ func (f *downloadFlight) protect(id uint64, data []byte) error {
 // Send parity in the same lane order as the data. A burst spanning
 // the data/parity boundary then costs each lane roughly equal erasures.
 func (f *downloadFlight) finishBlock() error {
-	groups := f.parity
+	stripe := f.parity
 	f.parity = nil
-	if groups == nil {
+	if stripe == nil {
 		return nil
 	}
-	for row := range parityCount {
+	groups := stripe.groups
+	for row := range stripe.rows {
 		// A short final row occupies a prefix of the lanes.
 		packets := 0
 		for _, g := range groups {

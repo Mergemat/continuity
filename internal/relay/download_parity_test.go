@@ -28,7 +28,7 @@ func TestDownloadParity(t *testing.T) {
 			for j := range data {
 				data[j] = byte(rng.Uint32())
 			}
-			group.add(data)
+			group.add(data, parityCount)
 			records[i] = append(binary.BigEndian.AppendUint64(nil, group.start+uint64(i)), data...)
 		}
 		missing := trial % (parityCount + 1)
@@ -136,7 +136,7 @@ func TestDownloadShortenedBlock(t *testing.T) {
 		receive := func(b []byte) error { restored = append(restored, b); return nil }
 		missing := (size + 3) / 4
 		for i := range size {
-			group.add([]byte{byte(i + 1)})
+			group.add([]byte{byte(i + 1)}, parityCount)
 		}
 		for row := range missing {
 			if err := w.recover(group.packet(row), receive); err != nil {
