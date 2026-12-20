@@ -43,9 +43,11 @@ The IP address, port, opening TLS parameters, encrypted record sizes, traffic ti
 
 Admission uses memory and descriptor limits with an upper bound of 1,024 active flows. Device limits also apply across connections. Busy or denied destinations fail independently.
 
-When an OPEN stalls, the client checks the gateway on the same connection. With established streams it waits three seconds and gives the check five seconds. Otherwise it uses the last successful gateway check as a round-trip estimate. The delay is four round trips bounded to 1–3 seconds, and the check gets eight round trips bounded to 3–5 seconds. Missing measurements use the longer window.
+When an OPEN stalls without established streams, the client checks the gateway on the same connection. It uses the last successful gateway check as a round-trip estimate. The delay is four round trips bounded to 1–3 seconds, and the check gets eight round trips bounded to 3–5 seconds. Missing measurements use the longer window.
 
-Concurrent stalled opens share one check. If a caller finishes or cancels, the check continues for the other callers. The last caller to leave cancels it. A timeout with a caller still waiting retires the socket. A shortened check cannot retire a socket that now has an established stream. A slow destination alone does not trigger a reset. Idle connections generate no periodic Flow checks.
+On an established TCP or UDP stream, traffic arms a shared timer. After three seconds without incoming data, the client gives the gateway twelve seconds to answer a HEAD request. Outgoing traffic alone cannot postpone the check. A successful check does not arm another timer. A path that fails while completely idle may go undetected until new traffic arrives.
+
+Stalled OPENs and active streams share the check. The last caller to leave cancels it. Only a timeout with outstanding demand and no newer reply can retire the socket. A shortened check cannot retire a socket that now has an established stream. A slow destination alone does not trigger a reset. Each OPEN has a separate deadline of 12 seconds without established streams or 18 seconds with them.
 
 A lost TCP connection ends all its streams. The next new destination can open a replacement connection. Existing TCP streams cannot migrate to a replacement.
 

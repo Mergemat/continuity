@@ -26,19 +26,15 @@ const (
 )
 
 type flowPathConn struct {
-	h        *http.ClientConn
-	addr     string
-	cover    *flowwire.Cover
-	mu       sync.Mutex
-	probe    *flowProbe
-	grantRTT atomic.Int64
-	serving  atomic.Int64
-}
-
-type flowProbe struct {
-	accelerated bool
-	cancel      context.CancelFunc
-	pending     map[*http.Request]struct{}
+	h         *http.ClientConn
+	addr      string
+	cover     *flowwire.Cover
+	mu        sync.Mutex
+	probe     *flowProbe
+	quiet     *time.Timer
+	lastReply time.Time
+	grantRTT  atomic.Int64
+	serving   atomic.Int64
 }
 
 type flowClient struct {
@@ -152,84 +148,10 @@ func (n *Native) checkGrant(ctx context.Context, path *flowPathConn) error {
 		return err
 	}
 	path.grantRTT.Store(int64(time.Since(start)))
-	return nil
-}
-
-// Only shorten the silent-path window when no established stream would
-// be disrupted. Use a gateway round trip, never a destination response.
-func (path *flowPathConn) probeWindow() (delay, timeout time.Duration) {
-	rtt := time.Duration(path.grantRTT.Load())
-	if rtt <= 0 || rtt >= 750*time.Millisecond || path.serving.Load() != 0 {
-		return 3 * time.Second, 5 * time.Second
-	}
-	return max(time.Second, 4*rtt), min(5*time.Second, max(3*time.Second, 8*rtt))
-}
-
-// The session owns the check. A tab closing must not stop recovery for
-// other slow OPENs. A fast response only has to stop its own timer.
-func (n *Native) openStream(path *flowPathConn, req *http.Request) (*http.Response, error) {
-	var finished bool // guarded by path.mu once the timer fires
-	delay, timeout := path.probeWindow()
-	watchdog := time.AfterFunc(delay, func() {
-		path.mu.Lock()
-		if finished || req.Context().Err() != nil {
-			path.mu.Unlock()
-			return
-		}
-		if path.probe != nil {
-			path.probe.pending[req] = struct{}{}
-			path.mu.Unlock()
-			return
-		}
-		ctx, cancel := context.WithTimeout(n.flow.ctx, timeout)
-		probe := &flowProbe{
-			accelerated: delay+timeout < 8*time.Second,
-			cancel:      cancel,
-			pending:     map[*http.Request]struct{}{req: {}},
-		}
-		path.probe = probe
-		path.mu.Unlock()
-		defer cancel()
-		err := n.checkGrant(ctx, path)
-		if path.finishProbe(probe, err != nil && ctx.Err() == context.DeadlineExceeded) {
-			path.h.Close()
-		}
-	})
-	res, err := path.h.RoundTrip(req)
-	if !watchdog.Stop() {
-		path.mu.Lock()
-		finished = true
-		if probe := path.probe; probe != nil {
-			delete(probe.pending, req)
-			if len(probe.pending) == 0 {
-				path.probe = nil
-				probe.cancel()
-			}
-		}
-		path.mu.Unlock()
-	}
-	return res, err
-}
-
-// A cancelled check can finish after a new one has started. Only the
-// current check may retire this socket, and only for a still-pending OPEN.
-func (path *flowPathConn) finishProbe(probe *flowProbe, timeout bool) bool {
 	path.mu.Lock()
-	defer path.mu.Unlock()
-	if path.probe != probe {
-		return false
-	}
-	path.probe = nil
-	// A different OPEN may have established a working stream while
-	// this faster check was outstanding. Preserve that stream.
-	if timeout && (!probe.accelerated || path.serving.Load() == 0) {
-		for req := range probe.pending {
-			if req.Context().Err() == nil {
-				return true
-			}
-		}
-	}
-	return false
+	path.lastReply = time.Now()
+	path.mu.Unlock()
+	return nil
 }
 
 // One authenticated connection per active profile. Only new destinations
@@ -350,12 +272,10 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 	req.Body = reader
 	req.ContentLength = -1
 	req.Header.Set("Content-Type", "application/octet-stream")
-	timer := time.AfterFunc(12*time.Second, cancel)
-	defer timer.Stop()
 	ready := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		err := sendFlow(ctx, c, writer, path.cover, udp, nil, ready)
+		err := sendFlow(ctx, trafficReader{c, n, path, false}, writer, path.cover, udp, nil, ready)
 		writer.CloseWithError(err)
 		if err != nil {
 			cancel()
@@ -368,21 +288,22 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 		reader.Close()
 		<-done
 	}()
-	res, err := n.openStream(path, req)
+	res, err := n.openStream(path, req, cancel)
 	if err != nil {
 		return err
 	}
 	defer res.Body.Close()
-	if !timer.Stop() || res.ProtoMajor != 2 || res.StatusCode != 200 || !headerIs(res.Header, flowHeader, flowVersion) {
+	if res.ProtoMajor != 2 || res.StatusCode != 200 || !headerIs(res.Header, flowHeader, flowVersion) {
 		return ErrDenied
 	}
 	path.serving.Add(1)
-	defer path.serving.Add(-1)
+	defer path.leaveStream()
+	path.activity(n, true)
 	*established = true
 	close(ready)
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
-	if err := receiveFlow(res.Body, c, udp, true); err != nil {
+	if err := receiveFlow(trafficReader{res.Body, n, path, true}, c, udp, true); err != nil {
 		return err
 	}
 	// A peer FIN leaves the upload open. Continue to observe a stream reset.

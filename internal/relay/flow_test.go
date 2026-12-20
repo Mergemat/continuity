@@ -606,7 +606,7 @@ func TestProbeWindow(t *testing.T) {
 			t.Fatalf("grant %s: got delay %s, budget %s", tc.rtt, a, b)
 		}
 		path.serving.Add(1)
-		if a, b := path.probeWindow(); a != 3*time.Second || b != 5*time.Second {
+		if a, b := path.probeWindow(); a != 3*time.Second || b != 12*time.Second {
 			t.Fatal("shortened the window with active traffic")
 		}
 	}
@@ -643,13 +643,15 @@ func TestBusyPathSurvivesBriefOutage(t *testing.T) {
 	listener.pause.Store(&resume)
 	second := startFlow(t.Context(), f.client, false)
 	defer second.Close()
+	second.SetDeadline(time.Now().Add(16 * time.Second))
+	old.SetDeadline(time.Now().Add(16 * time.Second))
 	start := time.Now()
-	timer := time.AfterFunc(4500*time.Millisecond, release)
+	timer := time.AfterFunc(10*time.Second, release)
 	defer timer.Stop()
 	if err := roundTrip(second, 128); err != nil {
 		t.Fatal(err)
 	}
-	if time.Since(start) < 4500*time.Millisecond {
+	if time.Since(start) < 10*time.Second {
 		t.Fatal("response escaped pause")
 	}
 	if err := roundTrip(old, 128); err != nil {
