@@ -69,10 +69,14 @@ func (n *Native) setupDNS(parent context.Context, ip string) error {
 			// Fresh inner TLS connections start on the published pool.
 			// Existing ones resume the same exchange, never a second POST.
 			cur := d.current()
-			if cur == nil || cur.dns != d || cur.pool == nil || cur.next != nil && cur.uplink.Load() == nil {
+			if cur == nil || cur.dns != d || cur.pool == nil && cur.session == nil || cur.next != nil && cur.uplink.Load() == nil {
 				return nil, ErrDenied
 			}
 			a, b := net.Pipe()
+			if cur.session != nil {
+				d.workers.Go(func() { cur.forward(ctx, pipe{b}, netip.AddrPortFrom(address, 443), false) })
+				return a, nil
+			}
 			c := cur.pool.Client(8 * time.Second)
 			if cur.next != nil {
 				c.FollowUplink(cur.next, cur.retired)

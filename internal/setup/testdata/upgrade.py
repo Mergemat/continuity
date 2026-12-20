@@ -70,7 +70,7 @@ class Response(io.BytesIO):
     def geturl(self): return 'https://local.invalid/'
 def fake_fetch(url,**kwargs):
     log('download')
-    assert url == 'https://github.com/Mergemat/continuity/releases/download/v0.2.8/continuity-0.2.8-linux-'+os.getenv('ARCH')+'.tar.gz'
+    assert url == 'https://github.com/Mergemat/continuity/releases/download/v0.2.9/continuity-0.2.9-linux-'+os.getenv('ARCH')+'.tar.gz'
     if fault == 'download': raise OSError('simulated download interruption')
     if fault == 'concurrent': (state/'extra').touch()
     return Response(Path('candidate.tar.gz').read_bytes())
@@ -181,8 +181,8 @@ def reset(version='0.2.1',cpu='arm64',real=False):
     archive=package(target)
     (folder/'candidate.tar.gz').write_bytes(archive)
     (folder/'candidate').write_bytes(target)
-    new_meta=manifest('0.2.8',sha(archive),target)
-    flags=dict(version='0.2.8',sha_amd64=sha(archive),sha_arm64=sha(archive),bin_amd64=sha(target),bin_arm64=sha(target),
+    new_meta=manifest('0.2.9',sha(archive),target)
+    flags=dict(version='0.2.9',sha_amd64=sha(archive),sha_arm64=sha(archive),bin_amd64=sha(target),bin_arm64=sha(target),
                port='8443',address=address,device_cert=b64(client),device=device,all_ports=str(arch=='amd64').lower(),
                gateway_pin=pin,upgrade_gateway='true')
 
@@ -226,7 +226,7 @@ run()
 run(upgrade_gateway='false')
 assert actions()==['download','restart']
 print('Upgrade, no-op and read-only retry passed')
-for version in ('0.2.1','0.2.2','0.2.3','0.2.4','0.2.6') if release_dir else ():
+for version in ('0.2.1','0.2.2','0.2.3','0.2.4','0.2.6','0.2.8') if release_dir else ():
     for cpu in ('amd64','arm64'):
         reset(version,cpu,True)
         run(upgrade_gateway='false')

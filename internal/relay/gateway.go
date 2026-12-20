@@ -41,25 +41,28 @@ type entry struct {
 }
 
 type Gateway struct {
-	replay   exchange.ReplayBudget
-	ctx      context.Context
-	cancel   context.CancelFunc
-	mu       sync.Mutex
-	active   map[key]*entry
-	udp      map[key]*udpSession
-	counts   map[identity.Pin]int
-	policies map[identity.Pin]Policy
-	closed   map[key]time.Time
-	workers  sync.WaitGroup
-	ceiling  int // combined device limits, also used to size the HTTP/3 stream window
-	budget   int // protected by mu, admission only, never evicts an active session
+	replay      exchange.ReplayBudget
+	ctx         context.Context
+	cancel      context.CancelFunc
+	mu          sync.Mutex
+	active      map[key]*entry
+	udp         map[key]*udpSession
+	counts      map[identity.Pin]int
+	carriers    map[identity.Pin]int
+	sessions    map[key]*sessionLease
+	multiplexed int
+	policies    map[identity.Pin]Policy
+	closed      map[key]time.Time
+	workers     sync.WaitGroup
+	ceiling     int // combined device limits, also used to size the HTTP/3 stream window
+	budget      int // protected by mu, admission only, never evicts an active session
 }
 
 var ErrDenied = errors.New("destination denied")
 
 func NewGateway(parent context.Context, policies map[identity.Pin]Policy) *Gateway {
 	ctx, cancel := context.WithCancel(parent)
-	g := &Gateway{ctx: ctx, cancel: cancel, policies: policies, udp: make(map[key]*udpSession), active: make(map[key]*entry), counts: make(map[identity.Pin]int), closed: make(map[key]time.Time)}
+	g := &Gateway{ctx: ctx, cancel: cancel, policies: policies, carriers: make(map[identity.Pin]int), sessions: make(map[key]*sessionLease), udp: make(map[key]*udpSession), active: make(map[key]*entry), counts: make(map[identity.Pin]int), closed: make(map[key]time.Time)}
 	for _, policy := range policies {
 		g.ceiling = min(capacity.Max, g.ceiling+min(max(policy.Limit, 0), capacity.Max))
 	}
@@ -90,14 +93,25 @@ func (g *Gateway) IncomingStreams() int {
 func (g *Gateway) resize(available int) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.budget = min(g.ceiling, max(1, available))
+	g.budget = max(1, available)
 	// At most an extra 512 KiB per eight currently available session slots.
 	g.replay.SetLimit(available / 8)
 }
 
 // Called with mu held after checking for an existing session.
 func (g *Gateway) full(device identity.Pin, policy Policy) bool {
-	return g.counts[device] >= policy.Limit || len(g.active)+len(g.udp) >= g.budget
+	return g.counts[device] >= policy.Limit || !g.fits(1, 0, 0)
+}
+
+// fits requires g.mu. Charge each Session its shared buffers once. A
+// destination has one socket, bounded copy buffers and two workers. The
+// 32 MiB inbox is shared by all destinations on that Session. Include
+// detached Sessions because they still own buffers and can resume.
+// Always enforce the configured ceiling independently of memory.
+func (g *Gateway) fits(exchanges, flows, sessions int) bool {
+	legacy := len(g.active) + len(g.udp) + exchanges
+	streams := g.multiplexed + flows
+	return legacy+streams <= g.ceiling && capacity.Fits(g.budget, legacy, streams, len(g.sessions)+sessions)
 }
 
 func (g *Gateway) Close() {
@@ -155,6 +169,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	policy, ok := g.policies[device]
 	if !ok {
 		w.WriteHeader(403)
+		return
+	}
+	if r.URL.Path == muxPath {
+		g.serveSession(w, r, device, policy)
 		return
 	}
 	if r.Method == http.MethodHead && r.URL.Path == "/packet" {

@@ -22,6 +22,7 @@ import (
 // listener, user-supplied executable or direct-dial fallback.
 type NativeConfig struct {
 	ClientConfig
+	Session      bool   `json:"session,omitempty"`
 	Managed      bool   `json:"-"`
 	UDPStream    bool   `json:"udp_stream,omitempty"`
 	UDPRetry     bool   `json:"udp_retry,omitempty"`
@@ -41,6 +42,7 @@ type Native struct {
 	config   ClientConfig
 	tls      *tls.Config
 	pool     *link.Pool
+	session  *sessionClient
 	dnsIP    string
 	uplink   atomic.Pointer[exchange.Uplink]
 	next     func() *exchange.Uplink
@@ -50,6 +52,9 @@ type Native struct {
 
 func NewNative(ctx context.Context, config NativeConfig) (*Native, error) {
 	c := config.ClientConfig
+	if config.Session && (config.UDPRepair || config.UDPRetry || c.QueueStart || c.SlowDownloadKbps != 0) {
+		return nil, errors.New("session cannot use path racing, queued starts or UDP repair or retry")
+	}
 	if config.UDPRetry && (!c.UDP || config.UDPRepair || config.UDPStream) {
 		return nil, errors.New("UDP retry requires UDP without stream or repair")
 	}
@@ -95,6 +100,13 @@ func openNative(ctx context.Context, config NativeConfig, cfg *tls.Config, index
 	if err := link.BindDeviceIndex(d, c.Interface, index); err != nil {
 		return nil, err
 	}
+	if config.Session {
+		client, err := newSessionClient(ctx, d, cfg, c)
+		if err != nil {
+			return nil, err
+		}
+		return &Native{session: client, managed: config.Managed, extended: config.Extended, linkDNS: config.DNSLinkLocal, config: c, tls: cfg, dnsIP: config.DNSHTTPSIP}, nil
+	}
 	pool, err := link.NewPool(ctx, cfg, d, c.Remote, c.Remote, c.AlternateRemote)
 	if err != nil {
 		return nil, err
@@ -127,6 +139,10 @@ func (n *Native) closeUplink() {
 	if n.udp != nil {
 		n.udp.close()
 	}
+	if n.session != nil {
+		n.session.close()
+		return
+	}
 	n.pool.Close()
 }
 
@@ -150,6 +166,10 @@ func (n *Native) TCP(ctx context.Context, conn net.Conn, dst netip.AddrPort) {
 	}
 	if dst.Port() == 53 {
 		n.dns.serve(ctx, conn, false)
+		return
+	}
+	if n.session != nil {
+		n.forward(ctx, idleTCP{stream}, dst, false)
 		return
 	}
 	c := n.pool.Client(12 * time.Second)
@@ -205,6 +225,10 @@ func (n *Native) UDP(parent context.Context, conn net.Conn, dst netip.AddrPort) 
 	}
 	if dst.Port() == 53 {
 		n.dns.serve(parent, conn, true)
+		return
+	}
+	if n.session != nil {
+		n.forward(parent, idleDatagram{conn}, dst, true)
 		return
 	}
 	ctx, cancel := context.WithCancel(parent)
@@ -280,8 +304,22 @@ func (n *Native) ports() ports.Grant {
 	}
 	return ports.Grant{}
 }
+func (n *Native) installGrant(g ports.Grant) error {
+	if !n.grant.CompareAndSwap(nil, &g) {
+		old := n.grant.Load()
+		if old.TCP.String() != g.TCP.String() || old.UDP.String() != g.UDP.String() {
+			return errors.New("gateway changed port policy during startup")
+		}
+	}
+	return nil
+}
+
 func (n *Native) Check(ctx context.Context) error { return n.check(ctx, false) }
 func (n *Native) check(ctx context.Context, replacement bool) error {
+	if n.session != nil {
+		_, err := n.acquire(ctx)
+		return err
+	}
 	var g ports.Grant
 	var path link.PacketPath
 	var probe *openingProbe
@@ -308,11 +346,8 @@ func (n *Native) check(ctx context.Context, replacement bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !n.grant.CompareAndSwap(nil, &g) {
-		old := n.grant.Load()
-		if old.TCP.String() != g.TCP.String() || old.UDP.String() != g.UDP.String() {
-			return errors.New("gateway changed port policy during startup")
-		}
+	if err := n.installGrant(g); err != nil {
+		return err
 	}
 	if ordered || retry {
 		if n.next != nil {

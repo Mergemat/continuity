@@ -45,6 +45,20 @@ func addresses(udp, tcp, alternate string, listen bool) ([]pair, error) {
 	return pairs, nil
 }
 
+// SessionAddresses reuses the packet gateway's validation without
+// creating a parallel packet socket or a second transport.
+func SessionAddresses(primary, alternate string) ([]netip.AddrPort, error) {
+	pairs, err := addresses(primary, primary, alternate, false)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]netip.AddrPort, len(pairs))
+	for i, p := range pairs {
+		out[i] = p[1]
+	}
+	return out, nil
+}
+
 func http2Only() *http.Protocols {
 	p := new(http.Protocols)
 	p.SetHTTP2(true)

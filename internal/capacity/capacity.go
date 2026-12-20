@@ -35,3 +35,12 @@ func budget(memory, files uint64) int {
 	// Keep 64 descriptors for listeners, logging, management and other work.
 	return int(max(1, min(Max, memory/sessionBytes, remaining(files, 64)/8)))
 }
+
+// Fits prices mixed workloads in quarters of an 8 MiB / eight-descriptor
+// slot. Each Session reserves 32 MiB for its inbox and another 8 MiB for
+// recovery, framing and transport. Allow 2 MiB and two descriptors per
+// proxied TCP or UDP socket on top of these shared costs. These estimates
+// are deliberately conservative for descriptors. No storage is preallocated.
+func Fits(slots, exchanges, flows, sessions int) bool {
+	return 4*exchanges+flows+20*sessions <= 4*slots
+}

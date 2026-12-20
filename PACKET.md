@@ -7,6 +7,16 @@ The packet stack uses gVisor. Exchange owns the remote sessions, retry
 policy, replay window, acknowledgements and path selection. The transport
 uses TLS and HTTP/2 or HTTP/3. There is no local proxy listener.
 
+## One connection
+
+Set `"session": true` in the packet core configuration to opt into
+[Session](SESSION.md). It multiplexes proxied TCP, UDP and tunnel DNS
+over a pinned HTTP/2 connection. It requires a matching gateway and
+cannot be combined with queued starts, a slow-download threshold,
+UDP repair or selective retries. The UDP stream setting is retained
+for use when returning to Exchange. The Exchange handoff and automatic
+path selection sections below apply when Session is disabled.
+
 ## Shared routing on macOS
 
 With shared rules, Celare 0.4.0 owns the TUN and applies the same rule table

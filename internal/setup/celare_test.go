@@ -454,3 +454,25 @@ func TestCelareProbeRouteErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionPairingQuery(t *testing.T) {
+	for _, tc := range []struct {
+		version string
+		ok      bool
+	}{{"0.4.7", false}, {"0.4.8", true}, {"v0.4.9", true}, {"0.5.0", true}, {"1.0.0", true}, {"0.4.8-dev", false}} {
+		if sessionSupport(tc.version) != tc.ok {
+			t.Fatal(tc.version)
+		}
+	}
+	opts, err := parseOptions([]string{"root@example.test", "--session", "--all-ports"})
+	if err != nil || !opts.session {
+		t.Fatal(err)
+	}
+	if got := opts.profileQuery(); got != "ports=1&session=1&stream=1&udp=1" {
+		t.Fatal(got)
+	}
+	opts.session = false
+	if got := opts.profileQuery(); got != allPortsUDP {
+		t.Fatal(got)
+	}
+}

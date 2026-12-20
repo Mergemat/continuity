@@ -98,3 +98,19 @@ func TestCgroupAvailable(t *testing.T) {
 	root["memory.max"].Data = []byte("bad")
 	check("malformed bound", "", 1<<30, fallbackBytes)
 }
+
+func TestMixedBudget(t *testing.T) {
+	for _, b := range []struct {
+		slots, exchanges, streams, carriers int
+		want                                bool
+	}{
+		{24, 24, 0, 0, true}, {24, 25, 0, 0, false}, {24, 0, 65, 1, true},
+		{24, 0, 76, 1, true}, {24, 0, 77, 1, false}, {24, 1, 72, 1, true},
+		{24, 2, 72, 1, false}, {24, 1, 52, 2, true}, {24, 1, 53, 2, false},
+		{4, 0, 0, 1, false}, {1, 1, 0, 0, true},
+	} {
+		if got := Fits(b.slots, b.exchanges, b.streams, b.carriers); got != b.want {
+			t.Error(b)
+		}
+	}
+}

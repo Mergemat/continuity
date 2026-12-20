@@ -34,6 +34,8 @@ requires one public IP resolver over HTTPS for global DNS.
 
   --name NAME       Profile in Celare (default My VPS)
   --port N          Gateway TCP and UDP port (default 8443)
+  --session         Share one padded TLS connection for TCP, UDP and DNS.
+                    Requires Celare 0.4.8+. Can resume brief interruptions.
   --all-ports       Allow all public TCP/UDP destinations except DNS port 53
   --full-tunnel     Use separate routing for this profile (Celare 0.3.1+).
                     Ignore all global rules, including blocks. DNS via 1.1.1.1.
@@ -50,12 +52,12 @@ requires one public IP resolver over HTTPS for global DNS.
 `
 
 type options struct {
-	target, address, alternate, name, device string
-	port, sshPort                            int
-	yes, dry, allPorts, fullTunnel, app      bool
-	upgrade                                  bool
-	previous                                 netip.AddrPort
-	pinned                                   *x509.Certificate // local only, never a command-line flag
+	target, address, alternate, name, device     string
+	port, sshPort                                int
+	yes, dry, allPorts, fullTunnel, app, session bool
+	upgrade                                      bool
+	previous                                     netip.AddrPort
+	pinned                                       *x509.Certificate // local only, never a command-line flag
 }
 
 var (
@@ -80,6 +82,7 @@ func parseOptions(args []string) (options, error) {
 		return nil
 	})
 	fs.BoolVar(&o.dry, "dry-run", false, "")
+	fs.BoolVar(&o.session, "session", false, "")
 	fs.BoolVar(&o.allPorts, "all-ports", false, "")
 	fs.BoolVar(&o.fullTunnel, "full-tunnel", false, "")
 	fs.BoolVar(&o.yes, "yes", false, "")
@@ -291,6 +294,9 @@ func setup(ctx context.Context, o options, stdin io.Reader, out io.Writer, progr
 		return err
 	}
 	fmt.Fprintf(out, "\n  Gateway   %s    TCP + UDP %d\n  Profile   %s    Celare\n", o.target, o.port, o.name)
+	if o.session {
+		fmt.Fprintln(out, "  Session   One shared TLS connection with recovery for brief interruptions.")
+	}
 	if o.allPorts {
 		fmt.Fprintln(out, "  Access    All public TCP and UDP ports except 53 (tunnel DNS)")
 	} else {

@@ -58,7 +58,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Mergemat/celare
-          ref: 65348719d6e0f49be173b920395b44daf920e712
+          ref: 65b12f73b55c3cf8312ba61622a14540c034d6e0
           persist-credentials: false
           path: .integration/celare
       - name: Test managed sessions, device grants and failover with Celare
@@ -68,7 +68,7 @@ jobs:
       - name: Pair an isolated Mac profile with the Celare CLI
         if: runner.os == 'macOS'
         run: |
-          (cd .integration/celare && go build -ldflags="-X github.com/Mergemat/celare/internal/cli.Version=0.4.5" -o "$RUNNER_TEMP/celare" ./cmd/celare)
+          (cd .integration/celare && go build -ldflags="-X github.com/Mergemat/celare/internal/cli.Version=0.4.8" -o "$RUNNER_TEMP/celare" ./cmd/celare)
           CONTINUITY_CELARE_BINARY="$RUNNER_TEMP/celare" go test -race -count=1 -run '^TestCelareCLIIntegration$' ./internal/setup
       - name: Exercise the archive build before tagging
         if: runner.os == 'macOS' && github.ref_type != 'tag'

@@ -22,6 +22,10 @@ import (
 )
 
 func TestNativeDNS(t *testing.T) {
+	t.Run("exchange", func(t *testing.T) { testNativeDNS(t, false) })
+	t.Run("session", func(t *testing.T) { testNativeDNS(t, true) })
+}
+func testNativeDNS(t *testing.T, single bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	dir := t.TempDir()
@@ -82,7 +86,7 @@ func TestNativeDNS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	policy := Policy{Limit: 8, Dial: func(ctx context.Context, target string) (exchange.Endpoint, error) {
+	policy := Policy{Web: single, Limit: 8, Dial: func(ctx context.Context, target string) (exchange.Endpoint, error) {
 		if target != ip+":443" {
 			return nil, ErrDenied
 		}
@@ -101,7 +105,7 @@ func TestNativeDNS(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	n, err := NewNative(ctx, NativeConfig{ClientConfig: ClientConfig{Identity: client, ServerCertificate: server + ".pem", Interface: "lo0", Remote: ln.Addr().String()}, DNSHTTPSIP: ip})
+	n, err := NewNative(ctx, NativeConfig{Session: single, ClientConfig: ClientConfig{Identity: client, ServerCertificate: server + ".pem", Interface: "lo0", Remote: ln.Addr().String()}, DNSHTTPSIP: ip})
 	if err != nil {
 		t.Fatal(err)
 	}

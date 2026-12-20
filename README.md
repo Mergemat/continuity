@@ -31,7 +31,11 @@ continuity setup root@YOUR_VPS --all-ports
 
 ## What to expect
 
-Continuity uses its own [Exchange protocol](EXCHANGE.md) over HTTP/3 and HTTP/2 to resume interrupted streams.
+Choose [Session](SESSION.md) in Celare 0.4.8+ to carry proxied apps and DNS over one padded TLS connection.
+Right-click your profile and choose **Transport → Session · One connection**. Both ends need Continuity 0.2.9+.
+The gateway IP, timing and traffic volume [remain visible](PRIVACY.md).
+
+The default [Exchange protocol](EXCHANGE.md) uses HTTP/3 and HTTP/2 to resume interrupted streams.
 With Celare 0.4.4+ and the [updated Mac core](INSTALL.md#update-the-mac-core), a download can
 continue when you change networks. The new network must reach the same gateway.
 Continuity requires a matching client and gateway. Xray links and mobile clients are unsupported.

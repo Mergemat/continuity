@@ -29,7 +29,7 @@ import (
 var (
 	errCelareConfig    = errors.New("check config.toml with celare config check and fix the reported problems before setup")
 	errConfigFile      = errors.New("check ownership and permissions for the Celare directory (0700) and config.toml (0600). Use a regular file without symlinks")
-	errProfileTaken    = errors.New("this Celare profile name is in use. For the same VPS, match the original SSH destination, ports and --all-ports setting, including --alternate if used. Choose another --name only for a different VPS")
+	errProfileTaken    = errors.New("this Celare profile name is in use. For the same VPS, match the original SSH destination, ports and --all-ports setting, including --alternate and --session if used. Choose another --name only for a different VPS")
 	errRoutingMismatch = errors.New("the existing Celare profile uses a different routing mode")
 	errNeedsFullTunnel = errors.New("your Celare routing settings cannot be used for this profile. Run setup interactively or choose --full-tunnel to ignore global rules, including blocks, only for this profile")
 	errUpdateCelare    = errors.New("setup requires Celare 0.3.0+, full-tunnel profiles need 0.3.1+ and shared rules need 0.4.0+. When a brief VPN interruption is safe, run brew upgrade --cask mergemat/tap/celare")
@@ -114,10 +114,25 @@ func routingSupport(version string) celareRouting {
 	}
 }
 
-func (c celareCLI) routing(ctx context.Context) (celareRouting, error) {
+func sessionSupport(version string) bool {
+	m := celareVersion.FindStringSubmatch(version)
+	if m == nil || routingSupport(version) != celareSharedRules {
+		return false
+	}
+	if m[1] != "0" || m[2] != "4" {
+		return true
+	}
+	patch, _ := strconv.ParseUint(m[3], 10, 64)
+	return patch >= 8
+}
+
+func (c celareCLI) routing(ctx context.Context, session bool) (celareRouting, error) {
 	var cli, service struct{ Version string }
 	if err := c.run(ctx, &cli, errUpdateCelare, "version"); err != nil {
 		return celareUnsupported, err
+	}
+	if session && !sessionSupport(cli.Version) {
+		return celareUnsupported, errors.New("single sessions require Celare 0.4.8 or newer")
 	}
 	support := routingSupport(cli.Version)
 	if support == celareUnsupported {
@@ -300,6 +315,12 @@ func (cfg *celareConfig) profile(name, device, query string) (netip.AddrPort, er
 			}
 			q.Del("alt")
 		}
+		if q.Has("session") {
+			if q.Get("session") != "1" || len(q["session"]) != 1 {
+				return netip.AddrPort{}, errProfileTaken
+			}
+			q.Del("session")
+		}
 		if base := q.Encode(); base != orderedUDP && base != allPortsUDP {
 			return netip.AddrPort{}, errProfileTaken
 		}
@@ -325,7 +346,7 @@ func (c celareCLI) check(ctx context.Context, o options) (profileState, error) {
 		strings.IndexFunc(o.name, unicode.IsControl) >= 0 || !utf8.ValidString(o.name) {
 		return state, errors.New("choose a valid Celare device and a non-empty profile name without slashes or control characters")
 	}
-	support, err := c.routing(ctx)
+	support, err := c.routing(ctx, o.session)
 	if err != nil {
 		return state, err
 	}
@@ -365,6 +386,9 @@ func (c celareCLI) check(ctx context.Context, o options) (profileState, error) {
 
 func (o options) profileQuery() string {
 	q := url.Values{"stream": {"1"}, "udp": {"1"}}
+	if o.session {
+		q.Set("session", "1")
+	}
 	if o.allPorts {
 		q.Set("ports", "1")
 	}
@@ -450,7 +474,7 @@ func (c celareCLI) probe(ctx context.Context, name string, requested *bool) erro
 			return err
 		}
 	}
-	support, err := c.routing(ctx)
+	support, err := c.routing(ctx, false)
 	if err != nil {
 		return err
 	}

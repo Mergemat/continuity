@@ -135,13 +135,25 @@ A saved profile must still have its device identity, original gateway certificat
 and known SSH host key. If a file is missing, restore the original pairing from
 a trusted backup. Setup cannot reset the pin for a saved profile.
 
-Continuity 0.2.8 can recheck 0.2.1–0.2.4 and 0.2.6 pairings. A normal retry
+Continuity 0.2.9 can recheck 0.2.1–0.2.4, 0.2.6 and 0.2.8 pairings. A normal retry
 verifies the running gateway, executable, permissions and certificates. It
 leaves that server version installed.
 
+## Use one connection
+
+[Session](SESSION.md) shares one TLS connection across proxied apps and DNS.
+It needs Celare 0.4.8+ and Continuity 0.2.9+ on the Mac and VPS.
+For a new pairing use `continuity setup root@YOUR_VPS --session`.
+For an existing one, [update the Mac core](#update-the-mac-core) and
+[upgrade the gateway](#upgrade-a-paired-gateway) with the original pairing options.
+Then right-click the profile in Celare and select **Transport → Session · One connection**.
+Celare verifies support before saving your choice. It takes effect on the next connection.
+For later gateway upgrades, include `--session` when it is enabled on the saved profile.
+
 ## Switching networks
 
-With Celare 0.4.4+ and a 0.2.6+ Mac core, keep your usual profile selected.
+Exchange supports live handoff with Celare 0.4.4+ and a 0.2.6+ Mac core.
+Session may need to reconnect after a change of network interface.
 When you change networks the Mac checks the new route to your gateway
 before moving traffic. It can resume active downloads without reconnecting
 to the destination. Some apps may still need to retry. An IPv6-only

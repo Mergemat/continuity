@@ -641,8 +641,11 @@ the open-file limit at startup and every ten seconds. When capacity drops,
 existing sessions continue. The gateway can accept new sessions again as
 resources recover. Direct and blocked traffic in Celare uses no gateway slots.
 
-The estimate allows 8 MiB and eight file descriptors per session, leaving
-64 descriptors for other work. These are planning allowances. Actual use varies
+The estimate reserves 64 descriptors for other work. Each Exchange flow
+uses a planning allowance of 8 MiB and eight descriptors. A [Session](SESSION.md)
+connection reserves five of those allowances for its shared queue, history and
+transport, including while it awaits recovery. Each destination on that
+connection adds 2 MiB and two descriptors to the estimate. Actual use varies
 with buffering and retries. Linux also checks visible cgroup v2 limits and
 the Go memory limit. The gateway accepts up to 1,024 active sessions in total.
 HTTP/3 reserves room for uploads and cleanup alongside long-running downloads.

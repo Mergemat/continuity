@@ -34,6 +34,7 @@ func TestCelareCLIIntegration(t *testing.T) {
 	for _, tc := range []struct{ initial, ip, name, alternate string }{
 		{"fresh", "192.0.2.1", "My VPS", ""},
 		{"empty", "2001:db8::1", "Mac 2", ""},
+		{"session", "2001:db8::2", "Session", ""},
 		{"starter", "192.0.2.3", "家庭 VPS", ""},
 		{"custom", "192.0.2.4", "My VPS", ""},
 		{"dual4", "192.0.2.1", "Dual 4", "2001:db8::1"},
@@ -80,10 +81,16 @@ func TestCelareCLIIntegration(t *testing.T) {
 				t.Fatal(err)
 			}
 			support := routingSupport(version.Version)
+			if tc.initial == "session" {
+				if !sessionSupport(version.Version) {
+					t.Skip("requires a Session-capable Celare")
+				}
+				o.session = true
+			}
 			var original []byte
 			wantRules := 0
 			switch tc.initial {
-			case "fresh", "dual4", "dual6":
+			case "fresh", "dual4", "dual6", "session":
 				if support == celareSharedRules {
 					wantRules = 1
 				}
@@ -159,8 +166,8 @@ func TestCelareCLIIntegration(t *testing.T) {
 					Protocol, Address string
 					Port              int
 					Packet            struct {
-						UDP, UDPStream, Extended bool
-						Alternate                string
+						UDP, UDPStream, Extended, Session bool
+						Alternate                         string
 					}
 				}
 			}
@@ -168,7 +175,7 @@ func TestCelareCLIIntegration(t *testing.T) {
 				t.Fatal(err)
 			}
 			n := shown.Node
-			if shown.Name != o.name || n.Protocol != "continuity" || n.Address != tc.ip || n.Port != o.port || n.Packet.Alternate != wantAlt || !n.Packet.UDP || !n.Packet.UDPStream || n.Packet.Extended != o.allPorts || shown.FullTunnel != o.fullTunnel {
+			if shown.Name != o.name || n.Protocol != "continuity" || n.Address != tc.ip || n.Port != o.port || n.Packet.Alternate != wantAlt || !n.Packet.UDP || !n.Packet.UDPStream || n.Packet.Extended != o.allPorts || n.Packet.Session != o.session || shown.FullTunnel != o.fullTunnel {
 				t.Fatal("Celare did not parse the expected ordered UDP profile")
 			}
 			cfg, err := readCelare(dir)

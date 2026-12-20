@@ -8,7 +8,7 @@ classify its traffic, throttle it or block the address.
 
 | Observer | Visible information |
 | --- | --- |
-| Wi-Fi operator or access provider | Your IP, gateway IP and port, TCP or UDP, connection times, packet sizes, direction and handshake metadata. A typical setup uses both protocols on 8443. |
+| Wi-Fi operator or access provider | Your IP, gateway IP and port, TCP or UDP, connection times, packet sizes, direction and handshake metadata. Exchange can use both on 8443. Session uses TCP. |
 | VPS and its operator | Device certificate, destination addresses and ports, traffic sizes and any plaintext forwarded beyond the gateway. Use end-to-end HTTPS for sensitive requests. |
 | DNS resolver | Queries sent to that resolver and the source IP of the chosen route, either the gateway or your own network. |
 | Destination | The gateway's outgoing IP for tunneled traffic. Logins, cookies and app identifiers still identify you. |
@@ -30,15 +30,20 @@ The offered application protocols are visible. An observer can also read the
 [Initial packets of QUIC](https://www.rfc-editor.org/rfc/rfc9312.html#section-2.2).
 The protocol uses real HTTPS, and its handshake and traffic patterns can differ from a
 browser's. [TLS 1.3 has limits against traffic analysis](https://www.rfc-editor.org/rfc/rfc8446.html#appendix-E.3).
-The experimental padding in the legacy checker does not apply to a paired VPN.
+[Session](SESSION.md) requires a hybrid TLS key exchange on both ends and
+carries all proxied flows on one HTTP/2 request. It batches small writes and adds
+bounded random padding before encryption. Size distributions can still reveal
+patterns. It retains up to 4 MiB or 8,192 records of unencrypted data per peer
+in memory to recover from short interruptions. History expires after 15 seconds
+without writes. The legacy checker's padding options are separate.
 
-During a slow download the core can request a short sample from the same
+With Exchange, during a slow download the core can request a short sample from the same
 gateway over a second transport. The extra traffic and timing are visible
 to a network observer. The cursor and offset are inside TLS. The core
 keeps recent delivery rates and route availability in memory for the
 current device pool, without retaining a list of destinations.
 
-When you change networks the Mac can contact the paired gateway through
+When you change networks Exchange can contact the paired gateway through
 both interfaces briefly. Each network can observe its own connection.
 The gateway can link the two addresses through the same device
 certificate and session. The interface name and index stay on the Mac.

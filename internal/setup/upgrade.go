@@ -12,7 +12,7 @@ import (
 )
 
 // Extend only alongside the explicit remote compatibility table.
-const upgradeRelease = "0.2.8"
+const upgradeRelease = "0.2.9"
 
 // Require the saved profile and both verified identities. This path never
 // creates, re-pins, edits, activates or upgrades anything on the Mac.

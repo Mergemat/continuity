@@ -49,12 +49,15 @@ func TestCoreChild(t *testing.T) {
 
 // Two distinct IP stacks communicate over real datagram descriptors.
 // Only the two loopback echo fixtures ever receive a network dial.
-func TestPacketProcess(t *testing.T)         { testPacketProcess(t, false, false) }
-func TestExtendedPacketProcess(t *testing.T) { testPacketProcess(t, true, false) }
+func TestPacketProcess(t *testing.T)         { testPacketProcess(t, false, false, false) }
+func TestExtendedPacketProcess(t *testing.T) { testPacketProcess(t, true, false, false) }
 
-func TestFailoverPacketProcess(t *testing.T) { testPacketProcess(t, true, true) }
+func TestFailoverPacketProcess(t *testing.T) { testPacketProcess(t, true, true, false) }
 
-func testPacketProcess(t *testing.T, extended, failover bool) {
+func TestSessionPacketProcess(t *testing.T)         { testPacketProcess(t, false, false, true) }
+func TestExtendedSessionPacketProcess(t *testing.T) { testPacketProcess(t, true, false, true) }
+
+func testPacketProcess(t *testing.T, extended, failover, single bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	tmp := t.TempDir()
@@ -127,7 +130,7 @@ func testPacketProcess(t *testing.T, extended, failover bool) {
 	defer srv.Close()
 	defer pc.Close()
 	serverCtx, stopServer := context.WithCancel(ctx)
-	fault := &interruptDownload{Gateway: gateway, h2Only: os.Getenv("CONTINUITY_PACKET_H2") == "1", repeat: os.Getenv("CONTINUITY_PACKET_REPEAT") == "1"}
+	fault := &interruptDownload{Gateway: gateway, h2Only: os.Getenv("CONTINUITY_PACKET_H2") == "1", repeat: !single && os.Getenv("CONTINUITY_PACKET_REPEAT") == "1"}
 	serving := make(chan error, 1)
 	go func() { serving <- (link.Bindings{{TCP: srv, UDP: pc}}).Serve(serverCtx, cfg, fault, nil) }()
 	defer func() {
@@ -148,7 +151,10 @@ func testPacketProcess(t *testing.T, extended, failover bool) {
 	repair := os.Getenv("CONTINUITY_PACKET_REPAIR") == "1"
 	selective := os.Getenv("CONTINUITY_PACKET_RETRY") == "1"
 	ordered := os.Getenv("CONTINUITY_PACKET_STREAM") == "1"
-	raw, _ := json.Marshal(relay.NativeConfig{UDPRetry: selective, UDPRepair: repair, UDPStream: ordered, Extended: extended, ClientConfig: relay.ClientConfig{Interface: "lo0", Identity: client, ServerCertificate: server + ".pem", Remote: remote, AlternateRemote: alt, UDP: true, QueueStart: true, Stats: true}})
+	if single {
+		ordered, selective, repair = true, false, false
+	}
+	raw, _ := json.Marshal(relay.NativeConfig{Session: single, UDPRetry: selective, UDPRepair: repair, UDPStream: ordered, Extended: extended, ClientConfig: relay.ClientConfig{Interface: "lo0", Identity: client, ServerCertificate: server + ".pem", Remote: remote, AlternateRemote: alt, UDP: true, QueueStart: !single, Stats: true}})
 	file := filepath.Join(tmp, "core.json")
 	if err = os.WriteFile(file, raw, 0600); err != nil {
 		t.Fatal(err)
@@ -202,7 +208,11 @@ func testPacketProcess(t *testing.T, extended, failover bool) {
 				t.Error("missing completed stream with one cut, one overlap and one timed retry")
 			}
 		}
-		if !bytes.Contains(logs.Bytes(), []byte(`"prefixStart":true`)) {
+		if single {
+			if !bytes.Contains(logs.Bytes(), []byte(`"session":true`)) {
+				t.Error("missing transport report")
+			}
+		} else if !bytes.Contains(logs.Bytes(), []byte(`"prefixStart":true`)) {
 			t.Errorf("combined open not used: %s", logs.String())
 		}
 	}()
@@ -259,7 +269,7 @@ func testPacketProcess(t *testing.T, extended, failover bool) {
 		if run == 0 && fault.repeat && fault.hangs.Load() != 2 {
 			t.Fatal("missing repeated stalls", fault.hangs.Load())
 		}
-		if !fault.cut.Load() || dials.Load() != int64(run+1) {
+		if !single && !fault.cut.Load() || dials.Load() != int64(run+1) {
 			t.Fatal("interruption skipped or target reconnected")
 		}
 		t.Logf("TCP %s port %d verified %d bytes", protoName(i), tc.tcp, len(got))
@@ -302,6 +312,12 @@ func testPacketProcess(t *testing.T, extended, failover bool) {
 	}
 	peers := 0
 	fault.peers.Range(func(_, _ any) bool { peers++; return true })
+	if single {
+		if fault.sessions.Load() != 1 || fault.gets.Load() != 0 || fault.connects.Load() != 0 {
+			t.Fatalf("expected one shared request, got sessions=%d gets=%d datagrams=%d", fault.sessions.Load(), fault.gets.Load(), fault.connects.Load())
+		}
+		return
+	}
 	t.Logf("UDP connections %d, independent flows %d", peers, fault.connects.Load())
 	var wantRepairs int64
 	if repair {
@@ -395,6 +411,7 @@ func protoName(i int) string { return []string{"IPv4", "IPv6"}[i] }
 type interruptDownload struct {
 	*relay.Gateway
 	peers    sync.Map
+	sessions atomic.Int64
 	connects atomic.Int64
 	repairs  atomic.Int64
 	retries  atomic.Int64
@@ -408,6 +425,9 @@ type interruptDownload struct {
 }
 
 func (g *interruptDownload) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost && r.URL.Path == "/session" {
+		g.sessions.Add(1)
+	}
 	if g.h2Only && r.Method == http.MethodHead && r.URL.Path == "/packet" && r.ProtoMajor == 3 {
 		// UDP handshake succeeds, but this carrier has no packet grant.
 		w.WriteHeader(http.StatusForbidden)
