@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -210,4 +211,99 @@ func TestDownloadSessionBackoff(t *testing.T) {
 		time.Sleep(time.Millisecond)
 		open("4", true)
 	})
+}
+
+func TestDownloadSessionRevalidation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := downloadPath{expanded: true, history: true, window: 100}
+		p.abandon(0, true)
+		now := time.Now()
+		for _, start := range []time.Time{now.Add(-time.Millisecond), now.Add(999 * time.Millisecond)} {
+			p.validatedAt(start, start.Add(75*time.Millisecond))
+			if p.available(start.Add(75 * time.Millisecond)) {
+				t.Fatal("early or stale challenge lifted backoff")
+			}
+		}
+		start := now.Add(time.Second)
+		p.validatedAt(start, start.Add(400*time.Millisecond))
+		if p.available(start.Add(400 * time.Millisecond)) {
+			t.Fatal("slow challenge lifted backoff")
+		}
+		start = start.Add(datagramLease)
+		p.validatedAt(start, start.Add(75*time.Millisecond))
+		if !p.available(start.Add(75*time.Millisecond)) || p.current() != initialWindow || p.base != 0 {
+			t.Fatal("fresh validation should only restore admission")
+		}
+	})
+}
+
+func TestDownloadRecheckBudget(t *testing.T) {
+	state := downloadTLS(t)
+	synctest.Test(t, func(t *testing.T) {
+		link, err := newDatagram(state, [16]byte{110}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := downloadClient{link: link, done: make(chan struct{})}
+		defer close(c.done)
+		c.expires.Store(int64(sessionIdle / 2))
+		var sent atomic.Int64
+		link.send = func([]byte) error { sent.Add(1); return nil }
+		c.probe(false)
+		if sent.Load() != 0 {
+			t.Fatal("rechecked healthy socket")
+		}
+		for range 24 {
+			go c.probe(true)
+		}
+		synctest.Wait()
+		if sent.Load() != 1 {
+			t.Fatal(sent.Load())
+		}
+		time.Sleep(datagramLease)
+		c.probe(true)
+		if sent.Load() != 2 {
+			t.Fatal(sent.Load())
+		}
+	})
+}
+
+func TestDownloadRestoreAfterStall(t *testing.T) {
+	t.Parallel()
+	f, _, path, _ := datagramFixture(t, false, true)
+	f.check(t)
+	first := startFlow(t.Context(), f.client, false)
+	defer first.Close()
+	warmDownload(t, first, path)
+	path.blocked.Store(true)
+	if err := roundTrip(first, 32768); err != nil {
+		t.Fatal(err)
+	}
+	// The client still has a valid lease, but the sender has backed off.
+	path.blocked.Store(false)
+	time.Sleep(1100 * time.Millisecond)
+	client := f.client.flow.live.downloads
+	client.link.nextProbe.Store(0)
+	before := client.expires.Load()
+	second := startFlow(t.Context(), f.client, false)
+	defer second.Close()
+	if err := roundTrip(second, 512); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for client.expires.Load() == before {
+		if time.Now().After(deadline) {
+			t.Fatal("withheld grant did not revalidate")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	count := path.down.Load()
+	third := startFlow(t.Context(), f.client, false)
+	defer third.Close()
+	if err := roundTrip(third, 4096); err != nil {
+		t.Fatal(err)
+	}
+	if path.down.Load() <= count || path.probes.Load() != 2 || f.handshakes.Load() != 1 || f.dials.Load() != 3 {
+		t.Fatal("unexpected recovery", count, path.down.Load(), path.probes.Load(), f.handshakes.Load(), f.dials.Load())
+	}
 }

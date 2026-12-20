@@ -396,6 +396,10 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 				path.mu.Unlock()
 			}
 		}()
+	} else if inbox != nil && inbox.history {
+		// The current stream stays on TLS. A new challenge can restore
+		// the datagram grant for later requests without replaying this one.
+		path.downloads.probe(true)
 	}
 	if receiveErr = receiveFlow(trafficReader{res.Body, n, path, true}, sink, udp, true); receiveErr != nil {
 		return receiveErr

@@ -153,6 +153,7 @@ func (s *downloadSession) run(ctx context.Context, socket *net.UDPConn, box *dat
 				if len(data) != streamPrefix+16 || issued.IsZero() || time.Since(issued) >= datagramLease || [16]byte(data[streamPrefix:]) != challenge {
 					continue
 				}
+				s.path.validatedAt(issued, time.Now())
 				issued = time.Time{}
 				s.confirm()
 				s.link.write(make([]byte, streamPrefix))
@@ -219,10 +220,12 @@ func (n *Native) openDownloads(ctx context.Context, path *flowPathConn, res *htt
 	go client.run()
 }
 
-func (c *downloadClient) probe() {
+// When a download grant is withheld, recheck even a recently active
+// socket. Concurrent opens still share a single probe budget.
+func (c *downloadClient) probe(recheck bool) {
 	now := int64(time.Since(c.link.since))
 	next := c.link.nextProbe.Load()
-	if now < c.expires.Load() || now < next || !c.link.nextProbe.CompareAndSwap(next, now+int64(datagramLease)) {
+	if c.closed.Load() || !recheck && now < c.expires.Load() || now < next || !c.link.nextProbe.CompareAndSwap(next, now+int64(datagramLease)) {
 		return
 	}
 	c.link.write(nil)
@@ -250,7 +253,7 @@ func (c *downloadClient) run() {
 	defer close(c.done)
 	defer c.socket.Close()
 	defer c.closed.Store(true)
-	c.probe()
+	c.probe(false)
 	var packet [datagramSize + 1]byte
 	for {
 		n, err := c.socket.Read(packet[:])
@@ -302,7 +305,7 @@ func (c *downloadClient) reserve(req *http.Request) *downloadInbox {
 	q := &downloadInbox{expanded: c.expanded, history: c.history, pipe: downloadPipe{id, c.link}, queue: make(chan []byte, capacity)}
 	c.streams.Store(id, q)
 	req.Header.Set(streamHeader, strconv.FormatUint(id, 10))
-	c.probe()
+	c.probe(false)
 	return q
 }
 

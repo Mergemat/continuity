@@ -27,6 +27,8 @@ type downloadPath struct {
 	base, best            time.Duration
 	last, next            time.Time
 	resume                time.Time
+	validated             time.Time
+	validationRTT         time.Duration
 	reduced, probed       time.Time
 	wake                  chan struct{}
 }
@@ -229,16 +231,26 @@ func (p *downloadPath) current() int {
 	return p.window
 }
 
-// Only the first four records receive immediate feedback. In a fresh
+// The first records receive immediate feedback. In a fresh
 // session these can give a delivery sample before a full round returns.
 // Never extrapolate from a single ACK or count padding and duplicates.
 type ackBurst struct {
 	first, sent, second time.Time
-	count               uint64
+	count, last         uint64
 }
 
 func (b *ackBurst) observe(p *downloadPath, a downloadAck, slot *downloadSegment) {
-	if !p.expanded || a.delivered != a.seen || a.seen != b.count+1 || len(slot.data) < downloadPrefix+1024 {
+	if !p.expanded || b.count == 3 || a.seen <= b.last || !p.history && a.seen != b.count+1 {
+		return
+	}
+	// A TLS prefix or a short first read may precede the first full
+	// UDP records. Only sample adjacent records with equal copy counts.
+	if a.seen != b.last+1 || a.seen == 5 {
+		b.count = 0
+	}
+	b.last = a.seen
+	if a.delivered != a.seen || len(slot.data) < downloadPrefix+1024 {
+		b.count = 0
 		return
 	}
 	b.count++
@@ -271,10 +283,15 @@ func (b *ackBurst) observe(p *downloadPath, a downloadAck, slot *downloadSegment
 		}
 		return
 	}
-	// Each original has two copies. Reject inconsistent intervals.
+	// Only records 1..4 have a second copy. Later receipts measure
+	// one datagram interval per original.
+	copies := 2
+	if a.seen > 4 {
+		copies = 1
+	}
 	x, y := b.second.Sub(b.first), a.at.Sub(b.second)
 	if min(x, y) > 0 && max(x, y) <= 2*min(x, y) && slot.sent.Sub(b.sent) < min(x, y) {
-		step := min((x+y)/4, p.base/initialWindow)
+		step := min((x+y)/time.Duration(2*copies), p.base/initialWindow)
 		if p.sampled || p.window > 2*initialWindow {
 			// A new stream can demonstrate recovery after a slow period.
 			// Require a substantial change and limit the probe to twice
@@ -486,24 +503,51 @@ func (p *downloadPath) credit() int {
 	return min(p.window+p.round, p.target(), p.ceiling())
 }
 
-// Only retry a quiet opening on a measured path, with enough time
-// for feedback before the original one-second fallback deadline.
+// The authenticated challenge can time the first retry before any
+// download has been acknowledged. It grants no extra send credit.
+func (p *downloadPath) validatedAt(start, end time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.validated, p.validationRTT = end, end.Sub(start)
+	// A challenge already in flight when the path failed proves nothing
+	// about recovery. Require a fresh full-size exchange after a quiet
+	// second. Keep the reduced window until real data is acknowledged.
+	if p.history && end.Before(p.resume) && !start.Before(p.resume.Add(time.Second-sessionIdle)) &&
+		p.validationRTT > 0 && p.validationRTT < 400*time.Millisecond {
+		p.resume = time.Time{}
+	}
+}
+
+func (p *downloadPath) openingRTT(now time.Time) time.Duration {
+	if p.history && p.base == 0 && now.Sub(p.validated) < sessionIdle {
+		return p.validationRTT
+	}
+	return p.base
+}
+
+// Leave time for the retry to arrive before the one-second deadline.
 func (p *downloadPath) openingDelay() time.Duration {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.expanded || p.base <= 0 || p.base >= 400*time.Millisecond {
+	rtt := p.openingRTT(time.Now())
+	if !p.expanded || rtt <= 0 || rtt >= 400*time.Millisecond {
 		return 0
 	}
-	return max(200*time.Millisecond, p.base+p.base/2)
+	floor := 200 * time.Millisecond
+	if p.history {
+		floor = 100 * time.Millisecond
+	}
+	return max(floor, rtt+rtt/2)
 }
 
 func (p *downloadPath) reserveOpeningRetry(now time.Time, outstanding, copies int) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.flight != outstanding || p.next.After(now) || p.base <= 0 {
+	rtt := p.openingRTT(now)
+	if p.flight != outstanding || p.next.After(now) || rtt <= 0 {
 		return false
 	}
-	p.next = now.Add(time.Duration(copies) * p.interval())
+	p.next = now.Add(time.Duration(copies) * max(p.interval(), rtt/time.Duration(p.target())))
 	return true
 }
 

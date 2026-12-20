@@ -13,6 +13,7 @@ const (
 	// A sequence number is local to one admitted TCP download. Retransmissions
 	// keep the number, but datagramLink always uses a new packet counter.
 	ackSize         = 24
+	earlyReceipts   = 8
 	downloadPrefix  = 8
 	downloadPayload = datagramPayload - streamPrefix - downloadPrefix - 2
 	downloadWindow  = 512
@@ -216,7 +217,7 @@ func (r *downloadReceiver) deliver(p []byte) error {
 	binary.BigEndian.PutUint64(r.ack[8:], id)
 	binary.BigEndian.PutUint64(r.ack[16:], r.history>>(r.highest-id))
 	r.unreported++
-	if id <= 4 || reordered || delivered > id || r.unreported >= 8 {
+	if id <= 4 || r.deepHistory && id <= earlyReceipts || reordered || delivered > id || r.unreported >= 8 {
 		return r.flushAck()
 	}
 	return nil

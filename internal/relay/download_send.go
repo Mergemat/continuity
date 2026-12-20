@@ -55,6 +55,7 @@ type downloadSegment struct {
 type downloadFlight struct {
 	initial         ackBurst
 	opening         time.Duration
+	firstUDP        uint64
 	track           deliveryTrack
 	extensions      int32
 	parity          *parityStripe
@@ -116,15 +117,29 @@ func (f *downloadFlight) isolatedGap() bool {
 	return oldest.repairs >= 3 && !oldest.received
 }
 
+// A stream may begin on TLS while the datagram socket is validated.
+// The opening budget covers only the first four UDP records.
+func (f *downloadFlight) shortOpening() bool {
+	return f.next <= 5 || f.path.history && f.firstUDP != 0 && f.next-f.firstUDP <= 4
+}
+
 func (f *downloadFlight) timeout() time.Duration {
 	if f.srtt == 0 {
 		return time.Second
 	}
-	return min(3*time.Second, max(200*time.Millisecond, f.srtt+max(min(4*f.variation, 250*time.Millisecond), f.srtt/4)))
+	wait := min(3*time.Second, max(200*time.Millisecond, f.srtt+max(min(4*f.variation, 250*time.Millisecond), f.srtt/4)))
+	// A short response may end before three later packets can signal a gap.
+	// Try once at the measured RTT plus jitter. Keep normal backoff on loss.
+	if f.path.history && f.next <= stripePrefix+1 && f.confirmed >= 3 && f.outstanding > 0 && f.outstanding <= 4 && f.slot(f.base).repairs == 0 && f.track.recoverTo == 0 {
+		slack := max(15*time.Millisecond, f.srtt/4, f.variation)
+		wait = min(wait, max(50*time.Millisecond, f.srtt+slack))
+	}
+	return wait
 }
 
 func (f *downloadFlight) push(p []byte) error {
-	if f.next == 1 {
+	if f.firstUDP == 0 {
+		f.firstUDP = f.next
 		f.opening = f.path.openingDelay()
 	}
 	slot := f.slot(f.next)
@@ -193,7 +208,7 @@ func (f *downloadFlight) acknowledge(a downloadAck) {
 				elapsed = a.at.Sub(seen.sent)
 				f.track.observe(f.path, a, seen.sent, f.next)
 			}
-			if a.seen <= 4 && !a.at.IsZero() {
+			if a.seen <= earlyReceipts && !a.at.IsZero() {
 				f.initial.observe(f.path, a, seen)
 			}
 			if f.srtt == 0 {
@@ -348,7 +363,8 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 	// UDP has recovered. Never wait for it or treat the TLS delivery
 	// counter alone as proof. Ignore duplicate ACKs after switching.
 	var probe uint64
-	var until time.Time
+	var bridged bool
+	var until, openingDeadline time.Time
 	feedback := func(a downloadAck) {
 		if probe != 0 {
 			if !a.at.Before(until) || !time.Now().Before(until) {
@@ -499,7 +515,10 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 				wait = max(wait, 2*time.Second)
 			}
 			deadline := oldest.sent.Add(wait)
-			if f.opening > 0 && f.base == 1 && f.next <= 5 && f.srtt == 0 && f.outstanding == int(f.next-1) {
+			if !openingDeadline.IsZero() && f.shortOpening() && f.srtt == 0 && oldest.repairs > 0 && !oldest.received && openingDeadline.Before(deadline) {
+				deadline = openingDeadline
+			}
+			if f.opening > 0 && f.base == f.firstUDP && f.shortOpening() && f.srtt == 0 && f.outstanding == int(f.next-f.firstUDP) {
 				retry := f.slot(f.next - 1).sent.Add(f.opening)
 				if retry.Add(f.opening * 2 / 3).Before(deadline) {
 					deadline = retry
@@ -525,9 +544,15 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 		case <-timeout:
 			if early {
 				now := time.Now()
-				fits := now.Add(f.opening * 2 / 3).Before(f.slot(f.base).sent.Add(time.Second))
+				delay := f.opening
+				fits := now.Add(delay * 2 / 3).Before(f.slot(f.base).sent.Add(time.Second))
 				f.opening = 0
 				if fits && s.path.reserveOpeningRetry(now, f.outstanding, f.outstanding) {
+					// Wait one more retry interval before filling gaps on TLS.
+					// A late wakeup cannot extend the original deadline.
+					if s.path.history {
+						openingDeadline = now.Add(delay)
+					}
 					// Keep the original send times. A failed retry must
 					// not postpone TLS fallback or produce an RTT sample.
 					for id := f.base; id < f.next; id++ {
@@ -546,8 +571,8 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 			oldest := f.slot(f.base)
 			// Repeated records give no unambiguous RTT. Fill their gaps
 			// on the ordered stream and take fresh samples on later data.
-			if f.next <= 5 && f.srtt == 0 && oldest.repairs > 0 && f.outstanding > 0 {
-				if f.outstanding == int(f.next-1) {
+			if f.shortOpening() && f.srtt == 0 && oldest.repairs > 0 && f.outstanding > 0 {
+				if f.outstanding == int(f.next-f.firstUDP) {
 					// All opening copies disappeared. If the destination
 					// is waiting for a reply, duplicate one record on the
 					// measured path while TLS unblocks the application.
@@ -567,6 +592,22 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 				if err := f.replayMissing(stream); err != nil {
 					return err
 				}
+				continue
+			}
+			// One exhausted gap near startup can otherwise move a large
+			// response onto TLS. Require three confirmed later records.
+			// Keep the gap in the reorder window until cumulative feedback
+			// arrives. The TLS write releases credit without growing it.
+			if !bridged && f.path.history && f.next <= stripePrefix+1 && oldest.repairs >= 3 && !oldest.received &&
+				int(f.next-f.base)-f.outstanding >= 3 {
+				if err := stream(f.base, oldest.data[downloadPrefix:]); err != nil {
+					return err
+				}
+				bridged = true
+				oldest.received = true
+				oldest.sent = time.Now()
+				f.outstanding--
+				f.path.abandon(1, false)
 				continue
 			}
 			// A partial opening already sent two copies of each record.

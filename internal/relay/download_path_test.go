@@ -352,3 +352,31 @@ func TestDownloadIsolatedGap(t *testing.T) {
 		t.Fatal("no later receipts")
 	}
 }
+
+func TestDownloadStartupTrain(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ids     []uint64
+		spacing time.Duration
+	}{
+		{"duplicates", []uint64{2, 3, 4}, time.Millisecond},
+		{"single", []uint64{5, 6, 7}, 2 * time.Millisecond},
+		{"boundary", []uint64{3, 4, 5, 6}, 0},
+		{"gap", []uint64{5, 7, 8}, 0},
+		{"repeat", []uint64{5, 6, 6}, 0},
+		{"reordered", []uint64{5, 7, 6, 8}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &downloadPath{expanded: true, history: true, base: 75 * time.Millisecond, window: initialWindow}
+			var burst ackBurst
+			slot := &downloadSegment{data: make([]byte, downloadPrefix+downloadPayload), sent: time.Now()}
+			for i, id := range tc.ids {
+				ack := downloadAck{seen: id, delivered: id, at: slot.sent.Add(p.base + time.Duration(i)*2*time.Millisecond)}
+				burst.observe(p, ack, slot)
+			}
+			if p.spacing != tc.spacing || p.sampled != (tc.spacing != 0) {
+				t.Fatal(p.spacing, p.sampled)
+			}
+		})
+	}
+}

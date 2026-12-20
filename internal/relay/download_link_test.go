@@ -20,6 +20,7 @@ import (
 // A finite queue drops excess traffic instead of hiding it in a long delay.
 type downloadLink struct {
 	delay                time.Duration
+	deferActivation      bool
 	dropFirst            int
 	lossStart, lossCount int
 	mbps                 int
@@ -188,7 +189,9 @@ func downloadPeers(t *testing.T, state *tls.ConnectionState, token [16]byte, sha
 		t.Fatal(err)
 	}
 	s := newDownloadSender(downloadPipe{1, tx}, shared)
-	s.activate()
+	if !down.deferActivation {
+		s.activate()
+	}
 	q := downloadInbox{pipe: downloadPipe{1, rx}, queue: make(chan []byte, 256), expanded: true, history: shared.history}
 	up := downloadLink{mbps: 5, delay: down.delay}
 	tx.send = down.send(rx, func(p []byte) { q.queue <- p })
@@ -562,6 +565,184 @@ func TestSlowMixedDownload(t *testing.T) {
 		r.orderedBytes = 1
 		if r.slowFailure() {
 			t.Fatal("idle stream marked slow")
+		}
+	})
+}
+
+// The destination can start responding while the UDP socket is being
+// validated. The next burst must not depend on seeing record one on UDP.
+func TestDownloadAfterTLSPrefix(t *testing.T) {
+	state := downloadTLS(t)
+	for _, tc := range []struct {
+		name                 string
+		prefix, mbps, size   int
+		lossStart, lossCount int
+		limit                time.Duration
+	}{
+		{"one", 1, 100, 65536, 0, 0, 160 * time.Millisecond},
+		{"three", 3, 100, 65536, 0, 0, 160 * time.Millisecond},
+		{"four", 4, 100, 1000000, 0, 0, 300 * time.Millisecond},
+		{"slow", 4, 5, 65536, 0, 0, 300 * time.Millisecond},
+		{"tail", 4, 100, 4096, 4, 1, 160 * time.Millisecond},
+		{"silent", 4, 100, 4096, 1, 4, 300 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const rtt = 75 * time.Millisecond
+				shared := downloadPath{expanded: true, history: true}
+				if tc.name == "silent" {
+					shared.base, shared.window, shared.last = rtt, 256, time.Now()
+				}
+				down := downloadLink{deferActivation: true, mbps: tc.mbps, delay: rtt / 2, lossStart: tc.lossStart, lossCount: tc.lossCount}
+				var sink downloadSink
+				s, r, stop := downloadPeers(t, state, [16]byte{107, byte(tc.prefix), byte(tc.mbps), byte(tc.lossCount)}, &shared, &down, &sink)
+				defer stop()
+				blocks := make(chan *downloadBlock, tc.prefix+1+tc.size/16000)
+				var want bytes.Buffer
+				add := func(n int, last bool) {
+					b := new(downloadBlock)
+					b.n = copy(b.data[:], bytes.Repeat([]byte{byte(want.Len() / 100)}, n))
+					if last {
+						b.err = io.EOF
+					}
+					want.Write(b.data[:b.n])
+					blocks <- b
+				}
+				for range tc.prefix {
+					add(700, false)
+				}
+				var start time.Time
+				err := s.transfer(t.Context(), blocks, make(chan *downloadBlock, cap(blocks)), func(id uint64, p []byte) error {
+					if id == uint64(tc.prefix) {
+						s.activate()
+						time.AfterFunc(rtt, func() {
+							start = time.Now()
+							for remaining := tc.size; remaining > 0; remaining -= 16000 {
+								add(min(16000, remaining), remaining <= 16000)
+							}
+						})
+					} else if id > uint64(tc.prefix) && len(p) > 0 {
+						return fmt.Errorf("unexpected TLS fallback at %d", id)
+					}
+					_, err := r.Write(append(binary.BigEndian.AppendUint64(nil, id), p...))
+					return err
+				})
+				if err != nil || !bytes.Equal(want.Bytes(), sink.Bytes()) || start.IsZero() || sink.end.Sub(start) > tc.limit || down.dropped != tc.lossCount || shared.flight != 0 {
+					t.Fatal(err, sink.Len(), sink.end.Sub(start), down.dropped, shared.flight)
+				}
+			})
+		})
+	}
+}
+
+// A 75 ms authenticated challenge is the only timing evidence at startup.
+// The initial four records and both copies of each may all disappear.
+func TestDownloadColdRetry(t *testing.T) {
+	state := downloadTLS(t)
+	for _, drop := range []int{8, 12} {
+		t.Run(fmt.Sprint(drop), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const rtt = 75 * time.Millisecond
+				start := time.Now()
+				shared := downloadPath{expanded: true, history: true}
+				shared.validatedAt(start.Add(-rtt), start)
+				var sink downloadSink
+				down := downloadLink{mbps: 100, delay: rtt / 2, dropFirst: drop}
+				s, r, stop := downloadPeers(t, state, [16]byte{108, byte(drop)}, &shared, &down, &sink)
+				defer stop()
+				b := &downloadBlock{err: io.EOF}
+				b.n = copy(b.data[:], bytes.Repeat([]byte("abcd"), 1000))
+				blocks := make(chan *downloadBlock, 1)
+				blocks <- b
+				replay := 0
+				err := s.transfer(t.Context(), blocks, nil, func(id uint64, p []byte) error {
+					replay += len(p)
+					_, err := r.Write(append(binary.BigEndian.AppendUint64(nil, id), p...))
+					return err
+				})
+				want := 0
+				if drop == 12 {
+					want = b.n
+				}
+				if err != nil || !bytes.Equal(sink.Bytes(), b.data[:b.n]) || replay != want || down.dropped != drop || shared.flight != 0 || shared.base != 0 || time.Since(start) > 250*time.Millisecond {
+					t.Fatal(err, down.dropped, replay, shared.flight, shared.base, time.Since(start))
+				}
+			})
+		})
+	}
+}
+
+func TestDownloadValidationExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := downloadPath{expanded: true, history: true}
+		now := time.Now()
+		p.validatedAt(now.Add(-75*time.Millisecond), now)
+		if p.openingDelay() != 112500*time.Microsecond || p.current() != 0 {
+			t.Fatal("incorrect cold retry or window")
+		}
+		time.Sleep(sessionIdle)
+		if p.openingDelay() != 0 {
+			t.Fatal("stale validation")
+		}
+	})
+}
+
+// A missing record in the first response burst must not put the
+// remaining body onto TLS when later datagrams are still arriving.
+func TestDownloadExhaustedStartupGap(t *testing.T) {
+	state := downloadTLS(t)
+	synctest.Test(t, func(t *testing.T) {
+		var sink downloadSink
+		shared := downloadPath{expanded: true, history: true}
+		down := downloadLink{mbps: 100, delay: 37500 * time.Microsecond}
+		token := [16]byte{109}
+		s, r, stop := downloadPeers(t, state, token, &shared, &down, &sink)
+		defer stop()
+		observer, err := newDatagram(state, token, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		send := s.pipe.link.send
+		lost := 0
+		s.pipe.link.send = func(p []byte) error {
+			data, ok := observer.open(bytes.Clone(p))
+			if !ok {
+				t.Fatal("bad datagram")
+			}
+			if binary.BigEndian.Uint64(data[streamPrefix:]) == 8 {
+				lost++
+				return nil
+			}
+			return send(p)
+		}
+		var want bytes.Buffer
+		blocks := make(chan *downloadBlock, 64)
+		var body [64]*downloadBlock
+		for i := range cap(blocks) {
+			b := new(downloadBlock)
+			b.n = copy(b.data[:], bytes.Repeat([]byte{byte(i)}, 15625))
+			if i+1 == cap(blocks) {
+				b.err = io.EOF
+			}
+			want.Write(b.data[:b.n])
+			body[i] = b
+		}
+		// Only 28 records are available during the initial loss.
+		blocks <- body[0]
+		blocks <- body[1]
+		time.AfterFunc(time.Second, func() {
+			for _, b := range body[2:] {
+				blocks <- b
+			}
+		})
+		ordered := 0
+		err = s.transfer(t.Context(), blocks, make(chan *downloadBlock, cap(blocks)), func(id uint64, data []byte) error {
+			ordered += len(data)
+			_, err := r.Write(append(binary.BigEndian.AppendUint64(nil, id), data...))
+			return err
+		})
+		if err != nil || lost != 4 || ordered != downloadPayload || !bytes.Equal(sink.Bytes(), want.Bytes()) || shared.flight != 0 || shared.extensions.Load() != 0 || !shared.resume.IsZero() {
+			t.Fatal(err, lost, ordered, sink.Len(), shared.flight, shared.extensions.Load(), shared.resume)
 		}
 	})
 }
