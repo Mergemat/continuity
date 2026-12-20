@@ -1,18 +1,18 @@
 # Continuity
 
-Continuity runs the VPN gateway on your server and the packet engine on your Mac. **Flow/1** is the protocol between them. Celare owns the menu, profiles, and system routes.
+Continuity runs the VPN gateway on your server and the socket relay on your Mac. **Flow/2** is the protocol between them. Celare owns the menu, profiles, and system routes.
 
-This branch is experimental. Both ends must run Flow/1. Released Celare profiles and Continuity 0.2 gateways use a different protocol. Keep your current VPN installed while testing.
+Both Flow/2 binaries build with Go 1.27.5 using **zero third-party modules**. Celare supplies routing, DNS and the macOS interface. This branch is experimental. Update both ends together. Flow/1 and older Continuity gateways cannot serve Flow/2 clients.
 
-## Try it locally
-
-With Go 1.27.5, Make, and Python 3, run the following from the repository root.
+## Build offline
 
 ```sh
-make test
+GOPROXY=off go build -o dist/flow/continuity ./cmd/continuity
+GOPROXY=off go build -o dist/flow/continuity-core ./cmd/continuity-core
+GOPROXY=off go test ./...
 ```
 
-This builds the binaries, tests TCP and UDP, drops packets during a transfer, and pairs a temporary device with a loopback gateway. On macOS it also starts the managed core and checks its connection twice. The tests leave system routes and DNS alone.
+For the extra binary smoke test, run `make test` with Python 3 installed. It pairs temporary devices on loopback and checks the managed core on macOS. It leaves system routes and DNS alone.
 
 ## Verify a real gateway
 
@@ -22,7 +22,7 @@ Run `make build` on both hosts. The commands below use `dist/flow/continuity`. U
 2. On the Mac, run `continuity identity device 127.0.0.1`.
 3. Transfer `device.pem` to the server and `gateway.pem` to the Mac through a trusted channel. Keep each `.key` on the host that created it. Certificates expire after 90 days.
 
-Save this as `gateway.json` on the server. Allow inbound UDP on the chosen port and run `continuity serve gateway.json` from that directory.
+Save this as `gateway.json` on the server. Allow inbound TCP on the chosen port and run `continuity serve gateway.json` from that directory.
 
 ```json
 {
@@ -43,12 +43,15 @@ On the Mac, save this as `client.json`, replace the example IP, and run `continu
 }
 ```
 
-`Flow/1 gateway verified` means the two peers authenticated and agreed on permissions. This check leaves routing unchanged. A system tunnel requires a compatible supervisor to pass a packet device or routed sockets to `continuity-core`.
+`Flow/2 gateway verified` means the two peers authenticated and agreed on permissions. This check leaves routing unchanged. To route apps through the gateway, follow the [Celare setup](https://github.com/Mergemat/celare/blob/flow/docs/continuity.md).
 
 The example allows public TCP ports 80 and 443 and UDP port 443. To add destination ports, set `tcp_ports` or `udp_ports` on the device entry, for example `"tcp_ports": "22,8000-8100"`, and `"extended_ports": true` on the client. Port 53 is reserved for the local resolver.
 
 ## What a network observer can see
 
-The client and gateway exchange encrypted records over HTTP/3. A provider can still see the gateway IP, QUIC traffic, timing, and volume. Padding has a bounded cost. It cannot guarantee that traffic is indistinguishable from browsing. The gateway sees destination addresses. Use application encryption such as HTTPS for the onward connection.
+Flow/2 uses HTTP/2 over TLS 1.3 with pinned device and server certificates. The gateway IP, port, TLS handshake characteristics, timing and volume are visible. Encrypted content and bounded padding do not guarantee that the connection looks like browsing. The gateway sees destination addresses. Use application encryption such as HTTPS for the onward connection.
 
-[Flow/1 wire format and failure behavior](PROTOCOL.md) · [GPL-3.0-or-later](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES)
+[Flow/2 wire format and failure behavior](PROTOCOL.md) · [GPL-3.0-or-later](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES)
+
+
+Run `go test -v -run 'TestWirePrivacy|TestHTTPControl' ./internal/relay` to check a synthetic payload and compare the TLS handshake with an ordinary Go HTTPS request on loopback. This tests passive plaintext exposure. It does not measure an ISP’s classification accuracy.

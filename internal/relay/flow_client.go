@@ -14,21 +14,17 @@ import (
 	"time"
 
 	"github.com/Mergemat/continuity/internal/flowwire"
-
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
+	"github.com/Mergemat/continuity/internal/link"
 )
 
 const (
-	flowPath     = "/flow"
-	flowProtocol = "continuity-flow"
-	flowHeader   = "Continuity-Flow"
-	flowVersion  = "1"
+	flowPath    = "/flow"
+	flowHeader  = "Continuity-Flow"
+	flowVersion = "2"
 )
 
 type flowPathConn struct {
-	q     *quic.Conn
-	h     *http3.ClientConn
+	h     *http.ClientConn
 	addr  string
 	cover *flowwire.Cover
 }
@@ -59,7 +55,7 @@ func (f *flowClient) close() {
 	f.gate <- struct{}{}
 	defer func() { <-f.gate }()
 	if f.live != nil {
-		f.live.q.CloseWithError(0, "")
+		f.live.h.Close()
 		f.live = nil
 	}
 }
@@ -69,9 +65,7 @@ func (n *Native) flowRequest(ctx context.Context, addr, method string) (*http.Re
 	if err != nil {
 		return nil, err
 	}
-	if method == http.MethodConnect {
-		r.Proto = flowProtocol
-	}
+
 	r.Header.Set(flowHeader, flowVersion)
 	if n.config.UDP {
 		r.Header.Set("Continuity-UDP", "1")
@@ -85,38 +79,38 @@ func (n *Native) flowRequest(ctx context.Context, addr, method string) (*http.Re
 func (n *Native) dialFlow(ctx context.Context, addr netip.AddrPort) (*flowPathConn, error) {
 	cfg := n.tls.Clone()
 	cfg.ServerName = addr.Addr().String()
-	cfg.NextProtos = []string{http3.NextProtoH3}
+	cfg.NextProtos = []string{"h2"}
 	verify := cfg.VerifyConnection
 	cfg.VerifyConnection = func(st tls.ConnectionState) error {
-		if verify == nil || !hybridProtocol(&st, http3.NextProtoH3) {
+		if verify == nil || !hybridProtocol(&st, "h2") {
 			return ErrDenied
 		}
 		return verify(st)
 	}
-	q, err := dialUDPLink(ctx, addr, cfg, n.config.Interface, n.flow.index)
+	d := &net.Dialer{Timeout: 6 * time.Second}
+	if n.config.Interface != "" {
+		if err := link.BindDeviceIndex(d, n.config.Interface, n.flow.index); err != nil {
+			return nil, err
+		}
+	}
+	protocols := new(http.Protocols)
+	protocols.SetHTTP2(true)
+	tr := http.Transport{Protocols: protocols, TLSClientConfig: cfg, DialContext: d.DialContext, DisableCompression: true, MaxResponseHeaderBytes: 8192,
+		HTTP2: &http.HTTP2Config{MaxReceiveBufferPerConnection: 8 << 20, MaxReceiveBufferPerStream: 2 << 20, WriteByteTimeout: 15 * time.Second}}
+	h, err := tr.NewClientConn(ctx, "https", addr.String())
 	if err != nil {
 		return nil, err
 	}
-	ok := false
-	defer func() {
-		if !ok {
-			q.CloseWithError(0, "")
-		}
-	}()
-	tr := http3.Transport{EnableDatagrams: true, DisableCompression: true, MaxResponseHeaderBytes: 8192}
-	h := tr.NewClientConn(q)
-	path := &flowPathConn{q, h, addr.String(), flowwire.NewCover()}
+	path := &flowPathConn{h, addr.String(), flowwire.NewCover()}
 	if err := n.checkGrant(ctx, path); err != nil {
+		h.Close()
 		return nil, err
 	}
-	ok = true
 	return path, nil
 }
 
-// checkGrant always makes an authenticated round trip. A live local QUIC
-// context can outlast an unplugged interface by a full idle timeout.
+// Health checks always require a fresh round trip on the authenticated session.
 func (n *Native) checkGrant(ctx context.Context, path *flowPathConn) error {
-	// The grant travels in parallel with the server's HTTP/3 settings.
 	req, err := n.flowRequest(ctx, path.addr, http.MethodHead)
 	if err != nil {
 		return err
@@ -126,20 +120,10 @@ func (n *Native) checkGrant(ctx context.Context, path *flowPathConn) error {
 		return err
 	}
 	defer res.Body.Close()
-	if res.ProtoMajor != 3 || res.StatusCode != 204 || !headerIs(res.Header, flowHeader, flowVersion) ||
+	if res.ProtoMajor != 2 || res.StatusCode != 204 || !headerIs(res.Header, flowHeader, flowVersion) ||
 		!headerIs(res.Header, "Continuity-UDP", req.Header.Get("Continuity-UDP")) ||
 		!headerIs(res.Header, "Continuity-Ports", req.Header.Get("Continuity-Ports")) {
 		return ErrDenied
-	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-path.h.Context().Done():
-		return net.ErrClosed
-	case <-path.h.ReceivedSettings():
-		if !path.h.Settings().EnableExtendedConnect || n.config.UDP && !path.h.Settings().EnableDatagrams {
-			return ErrDenied
-		}
 	}
 	return n.installPortHeaders(res.Header)
 }
@@ -155,7 +139,7 @@ func (n *Native) acquireFlow(ctx context.Context, probe bool) (*flowPathConn, er
 		return nil, net.ErrClosed
 	case f.gate <- struct{}{}:
 	}
-	if f.live != nil && f.live.q.Context().Err() == nil && f.ctx.Err() == nil && ctx.Err() == nil {
+	if f.live != nil && f.live.h.Err() == nil && f.ctx.Err() == nil && ctx.Err() == nil {
 		path := f.live
 		<-f.gate
 		if probe {
@@ -168,6 +152,10 @@ func (n *Native) acquireFlow(ctx context.Context, probe bool) (*flowPathConn, er
 		return path, nil
 	}
 	defer func() { <-f.gate }()
+	if f.live != nil && f.live.h.Err() != nil {
+		f.live.h.Close()
+		f.live = nil
+	}
 	if f.ctx.Err() != nil {
 		return nil, net.ErrClosed
 	}
@@ -214,7 +202,7 @@ func (n *Native) acquireFlow(ctx context.Context, probe bool) (*flowPathConn, er
 func pathUnavailable(err error) bool {
 	var netErr net.Error
 	return errors.As(err, &netErr) && netErr.Timeout() ||
-		errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) ||
 		errors.Is(err, syscall.EADDRNOTAVAIL) || errors.Is(err, syscall.EAFNOSUPPORT)
 }
 
@@ -227,21 +215,11 @@ func (n *Native) forwardFlow(ctx context.Context, c io.ReadWriteCloser, dst neti
 		err = n.runFlow(ctx, path, c, dst, udp, &established)
 	}
 	if n.config.Stats {
-		stats := map[string]any{"udp": udp, "durationMs": time.Since(start).Milliseconds(), "lastPath": "h3"}
+		stats := map[string]any{"udp": udp, "durationMs": time.Since(start).Milliseconds(), "lastPath": "h2"}
 		if udp {
 			stats["established"] = established
 		} else {
 			stats["ok"] = err == nil
-		}
-		if d, ok := c.(idleDatagram); ok {
-			if q, ok := d.Conn.(interface {
-				UDPIngress() (uint64, uint64, uint64)
-				MaxUDPQueueWait() time.Duration
-			}); ok {
-				_, overflow, closed := q.UDPIngress()
-				stats["udpIngressDropped"] = overflow + closed
-				stats["maxUDPQueueWaitMs"] = q.MaxUDPQueueWait().Milliseconds()
-			}
 		}
 		json.NewEncoder(os.Stderr).Encode(stats)
 	}
@@ -252,39 +230,58 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 	if err != nil {
 		return err
 	}
-	req, err := n.flowRequest(ctx, path.addr, http.MethodConnect)
-	if err != nil {
-		return err
-	}
-	startup, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	s, err := path.h.OpenRequestStream(startup)
+	req, err := n.flowRequest(ctx, path.addr, http.MethodPost)
 	if err != nil {
 		return err
 	}
-	stop := context.AfterFunc(startup, func() { resetFlow(s) })
+	reader, writer := io.Pipe()
+	req.Body = reader
+	req.ContentLength = -1
+	req.Header.Set("Content-Type", "application/octet-stream")
+	timer := time.AfterFunc(12*time.Second, cancel)
+	defer timer.Stop()
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		var b [256]byte
+		copy(b[flowwire.Header:], open[:])
+		err := writeFlow(writer, path.cover, b[:], len(open))
+		if err == nil {
+			err = sendFlow(ctx, c, writer, path.cover, udp, nil, ready)
+		}
+		writer.CloseWithError(err)
+		if err != nil {
+			cancel()
+		}
+		done <- err
+	}()
+	defer func() {
+		cancel()
+		c.Close()
+		reader.Close()
+		<-done
+	}()
+	res, err := path.h.RoundTrip(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if !timer.Stop() || res.ProtoMajor != 2 || res.StatusCode != 200 || !headerIs(res.Header, flowHeader, flowVersion) {
+		return ErrDenied
+	}
+	*established = true
+	close(ready)
+	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
-	if err = s.SendRequestHeader(req); err != nil {
-		resetFlow(s)
+	if err := receiveFlow(res.Body, c, udp, true); err != nil {
 		return err
 	}
-	var buf [256]byte
-	copy(buf[flowwire.Header:], open[:])
-	if err = writeFlow(s, path.cover, buf[:], len(open), false); err != nil {
-		resetFlow(s)
-		return err
+	// A peer FIN leaves the upload open. Continue to observe a stream reset.
+	var tail [1]byte
+	if n, e := res.Body.Read(tail[:]); n != 0 || e != io.EOF {
+		return flowwire.ErrRecord
 	}
-	// Upload the initial bytes immediately. Destination permission was
-	// checked on the pinned connection. No application bytes are retried.
-	return pumpFlow(ctx, path.q.Context(), s, c, udp, path.cover, func() error {
-		res, e := s.ReadResponse()
-		if e != nil {
-			return e
-		}
-		if !stop() || res.StatusCode != 200 || !headerIs(res.Header, flowHeader, flowVersion) {
-			return ErrDenied
-		}
-		*established = true
-		return nil
-	})
+	return nil
 }

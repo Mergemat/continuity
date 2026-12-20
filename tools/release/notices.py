@@ -22,7 +22,7 @@ def collect(directory, name):
 notices = defaultdict(list)
 module = json.loads(go("mod", "edit", "-json"))
 collect(go("env", "GOROOT"), "Go " + module["Go"])
-for item in sorted(module["Require"], key=lambda x: x["Path"]):
+for item in sorted(module.get("Require") or [], key=lambda x: x["Path"]):
     path = item["Path"]
     directory = go("list", "-m", "-f", "{{.Dir}}", path)
     if not directory:

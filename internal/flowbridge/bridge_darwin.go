@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/Mergemat/continuity/internal/capacity"
-	"golang.org/x/sys/unix"
+	"syscall"
 )
 
 var errSocket = errors.New("expected a connected Unix socket pair")
@@ -17,19 +17,19 @@ var errSocket = errors.New("expected a connected Unix socket pair")
 // socket owns fd on every path. Check the family and peer before FileConn
 // duplicates the descriptor, so a non-Unix socket is never used for replies.
 func socket(fd int) (*net.UnixConn, int, error) {
-	unix.CloseOnExec(fd)
+	syscall.CloseOnExec(fd)
 	f := os.NewFile(uintptr(fd), "managed-flow")
 	if f == nil {
 		return nil, 0, errSocket
 	}
 	defer f.Close()
-	kind, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_TYPE)
-	if err != nil || (kind != unix.SOCK_STREAM && kind != unix.SOCK_DGRAM) {
+	kind, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_TYPE)
+	if err != nil || (kind != syscall.SOCK_STREAM && kind != syscall.SOCK_DGRAM) {
 		return nil, 0, errSocket
 	}
-	for _, get := range []func(int) (unix.Sockaddr, error){unix.Getsockname, unix.Getpeername} {
+	for _, get := range []func(int) (syscall.Sockaddr, error){syscall.Getsockname, syscall.Getpeername} {
 		addr, err := get(fd)
-		if a, ok := addr.(*unix.SockaddrUnix); err != nil || !ok || a.Name != "" {
+		if a, ok := addr.(*syscall.SockaddrUnix); err != nil || !ok || a.Name != "" {
 			return nil, 0, errSocket
 		}
 	}
@@ -51,7 +51,7 @@ func Open(fd int) (*net.UnixConn, error) {
 	if err != nil {
 		return nil, err
 	}
-	if kind != unix.SOCK_DGRAM {
+	if kind != syscall.SOCK_DGRAM {
 		c.Close()
 		return nil, errors.New("expected a managed datagram control socket")
 	}
@@ -63,33 +63,26 @@ func Open(fd int) (*net.UnixConn, error) {
 func oneRight(oob []byte) int {
 	fd := -1
 	valid := true
-	for len(oob) != 0 {
-		if len(oob) < unix.CmsgLen(0) {
-			valid = false
-			break
-		}
-		h, data, rest, err := unix.ParseOneSocketControlMessage(oob)
-		if err != nil {
-			valid = false
-			break
-		}
-		oob = rest
-		if h.Level != unix.SOL_SOCKET || h.Type != unix.SCM_RIGHTS {
+	messages, err := syscall.ParseSocketControlMessage(oob)
+	if err != nil {
+		return -1
+	}
+	for _, m := range messages {
+		if m.Header.Level != syscall.SOL_SOCKET || m.Header.Type != syscall.SCM_RIGHTS {
 			valid = false
 			continue
 		}
-		if len(data) != 4 {
+		if len(m.Data) != 4 {
 			valid = false
 		}
-		m := unix.SocketControlMessage{Header: h, Data: data[:len(data)/4*4]}
-		rights, err := unix.ParseUnixRights(&m)
+		rights, err := syscall.ParseUnixRights(&m)
 		if err != nil {
 			valid = false
 			continue
 		}
 		for _, received := range rights {
 			if fd != -1 {
-				unix.Close(received)
+				syscall.Close(received)
 				valid = false
 			} else {
 				fd = received
@@ -97,7 +90,7 @@ func oneRight(oob []byte) int {
 		}
 	}
 	if !valid && fd != -1 {
-		unix.Close(fd)
+		syscall.Close(fd)
 		return -1
 	}
 	return fd
@@ -129,7 +122,7 @@ func (c udpReplies) Write(b []byte) (int, error) {
 			return 0, err
 		}
 		n, err := c.Conn.Write(b)
-		if n != 0 || !errors.Is(err, unix.ENOBUFS) {
+		if n != 0 || !errors.Is(err, syscall.ENOBUFS) {
 			return n, err
 		}
 		if retry == nil {
@@ -175,7 +168,7 @@ func ServeReady(parent context.Context, control *net.UnixConn, h Handler, limit 
 		fd := oneRight(oob[:m])
 		if err != nil || ctx.Err() != nil {
 			if fd >= 0 {
-				unix.Close(fd)
+				syscall.Close(fd)
 			}
 			if parent.Err() != nil {
 				return nil
@@ -190,8 +183,8 @@ func ServeReady(parent context.Context, control *net.UnixConn, h Handler, limit 
 			continue
 		}
 		dst, udp, ok := destination(header[:n])
-		truncated := flags&(unix.MSG_TRUNC|unix.MSG_CTRUNC) != 0
-		if truncated || !ok || udp != (kind == unix.SOCK_DGRAM) ||
+		truncated := flags&(syscall.MSG_TRUNC|syscall.MSG_CTRUNC) != 0
+		if truncated || !ok || udp != (kind == syscall.SOCK_DGRAM) ||
 			!h.Allow(dst, udp) || len(slots) == cap(slots) {
 			acknowledge(c, 0)
 			c.Close()

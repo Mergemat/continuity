@@ -10,7 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"golang.org/x/sys/unix"
+	"syscall"
 )
 
 type replyWriter struct {
@@ -21,7 +21,7 @@ type replyWriter struct {
 func (w replyWriter) Write(b []byte) (int, error) { return w.write(b) }
 
 func TestUDPReplyBackpressure(t *testing.T) {
-	full := &net.OpError{Op: "write", Net: "unixgram", Err: unix.ENOBUFS}
+	full := &net.OpError{Op: "write", Net: "unixgram", Err: syscall.ENOBUFS}
 	payload := []byte("reply")
 	for _, tc := range []struct {
 		name    string
@@ -70,8 +70,8 @@ func TestUDPReplyBackpressure(t *testing.T) {
 }
 
 func TestUDPReplySocketDeadline(t *testing.T) {
-	p := pair(t, unix.SOCK_DGRAM)
-	defer unix.Close(p[0])
+	p := pair(t, syscall.SOCK_DGRAM)
+	defer syscall.Close(p[0])
 	raw, _, err := socket(p[1])
 	if err != nil {
 		t.Fatal(err)
@@ -82,7 +82,7 @@ func TestUDPReplySocketDeadline(t *testing.T) {
 	}
 	b := make([]byte, 1024)
 	for {
-		if _, err := raw.Write(b); errors.Is(err, unix.ENOBUFS) {
+		if _, err := raw.Write(b); errors.Is(err, syscall.ENOBUFS) {
 			break
 		} else if err != nil {
 			t.Fatal(err)
@@ -95,7 +95,7 @@ func TestUDPReplySocketDeadline(t *testing.T) {
 	if n, err := conn.Write(b); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("queue full: %d, %v", n, err)
 	}
-	if _, err := unix.Read(p[0], b); err != nil {
+	if _, err := syscall.Read(p[0], b); err != nil {
 		t.Fatal(err)
 	}
 	if err := conn.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {

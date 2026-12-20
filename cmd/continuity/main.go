@@ -62,7 +62,7 @@ func run(ctx context.Context, args []string) error {
 		if err := n.Check(ctx); err != nil {
 			return err
 		}
-		fmt.Println("Flow/1 gateway verified")
+		fmt.Println("Flow/2 gateway verified")
 		return nil
 	}
 	var cfg relay.ServerConfig

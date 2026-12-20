@@ -28,10 +28,10 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache: false
       - name: Verify dependencies and formatting
         run: |
-          go mod download
-          go mod verify
+          test "$(go list -m all)" = "github.com/Mergemat/continuity"
           go mod tidy -diff
           git ls-files -z -- '*.go' | xargs -0 gofmt -l > "$RUNNER_TEMP/gofmt"
           cat "$RUNNER_TEMP/gofmt"

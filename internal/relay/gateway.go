@@ -6,7 +6,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
-	"log/slog"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -17,8 +17,6 @@ import (
 	"github.com/Mergemat/continuity/internal/flowwire"
 	"github.com/Mergemat/continuity/internal/identity"
 	"github.com/Mergemat/continuity/internal/ports"
-	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
 )
 
 var ErrDenied = errors.New("flow denied")
@@ -57,7 +55,6 @@ type gateway struct {
 
 type connectionKey struct{}
 type connection struct {
-	ctx   context.Context
 	cover *flowwire.Cover
 }
 
@@ -91,7 +88,8 @@ func Serve(ctx context.Context, c ServerConfig) error {
 		}
 		devices[pins[i]] = policy{d.UDP, extra, d.Limit}
 	}
-	conn, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(addr))
+	lc := net.ListenConfig{Control: configureSocket}
+	conn, err := lc.Listen(ctx, "tcp", addr.String())
 	if err != nil {
 		return err
 	}
@@ -114,25 +112,28 @@ func dialDestination(ctx context.Context, dst netip.AddrPort, udp bool) (io.Read
 	return idleTCP{conn.(*net.TCPConn)}, nil
 }
 
-func serveGateway(ctx context.Context, cfg *tls.Config, conn net.PacketConn, devices map[identity.Pin]policy, dial dialFunc) error {
+func serveGateway(ctx context.Context, cfg *tls.Config, conn net.Listener, devices map[identity.Pin]policy, dial dialFunc) error {
 	g := &gateway{ctx: ctx, devices: devices, dial: dial, perDevice: map[identity.Pin]int{}}
 	tlsConfig := cfg.Clone()
 	tlsConfig.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024}
-	server := &http3.Server{
-		Handler:           g,
-		TLSConfig:         tlsConfig,
-		EnableDatagrams:   true,
-		ReadHeaderTimeout: 5 * time.Second,
-		MaxHeaderBytes:    8192,
-		Logger:            slog.New(slog.DiscardHandler),
-		QUICConfig:        &quic.Config{MaxIncomingStreams: capacity.Max + 1, MaxIdleTimeout: udpIdle, InitialConnectionReceiveWindow: initialWindow},
-		ConnContext: func(ctx context.Context, q *quic.Conn) context.Context {
-			return context.WithValue(ctx, connectionKey{}, &connection{q.Context(), flowwire.NewCover()})
+	protocols := new(http.Protocols)
+	protocols.SetHTTP2(true)
+	server := &http.Server{Handler: g, Protocols: protocols, TLSConfig: tlsConfig,
+		ReadHeaderTimeout: 8 * time.Second, IdleTimeout: 3 * time.Minute, MaxHeaderBytes: 8192,
+		HTTP2: &http.HTTP2Config{
+			MaxConcurrentStreams:          capacity.Max + 1,
+			MaxReceiveBufferPerStream:     2 << 20,
+			MaxReceiveBufferPerConnection: 8 << 20,
+			WriteByteTimeout:              15 * time.Second,
+		},
+		ErrorLog: log.New(io.Discard, "", 0),
+		ConnContext: func(ctx context.Context, _ net.Conn) context.Context {
+			return context.WithValue(ctx, connectionKey{}, &connection{flowwire.NewCover()})
 		}}
 	stop := context.AfterFunc(ctx, func() { server.Close() })
 	defer stop()
 	defer server.Close()
-	err := server.Serve(conn)
+	err := server.ServeTLS(conn, "", "")
 	if ctx.Err() != nil {
 		return nil
 	}

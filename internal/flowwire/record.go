@@ -1,5 +1,5 @@
-// Package flowwire implements Continuity Flow. Each bidirectional stream
-// owns its own destination and FIN. DATAGRAMs inherit that stream's identity.
+// Package flowwire implements Flow/2. Each bidirectional stream
+// owns its own destination and FIN.
 // There is no end-to-end packet counter, cross-stream ordering or replay log.
 package flowwire
 
@@ -15,10 +15,10 @@ const (
 	MaxWire    = 16375
 	MaxPayload = MaxWire - Header
 	MaxPacket  = 2048
-	// Leave room for tunnel headers even on a minimum-size QUIC path.
-	FastLimit = 1088
 )
 
+// ErrFIN is the explicit server half-close. A bare EOF is not a FIN.
+var ErrFIN = errors.New("stream FIN")
 var ErrRecord = errors.New("invalid flow record")
 
 // OPEN is always the same size for IPv4 and IPv6. The address family
@@ -88,6 +88,9 @@ func Read(r io.Reader, buf []byte, limit int) ([]byte, error) {
 		return nil, err
 	}
 	n := int(binary.BigEndian.Uint16(buf))
+	if n == Header && binary.BigEndian.Uint16(buf[2:]) == 0 {
+		return nil, ErrFIN
+	}
 	if n <= Header || n > len(buf) || n > MaxWire {
 		return nil, ErrRecord
 	}
@@ -98,4 +101,13 @@ func Read(r io.Reader, buf []byte, limit int) ([]byte, error) {
 		return nil, err
 	}
 	return Decode(buf[:n], limit)
+}
+
+// WriteFIN ends only the response direction of a TCP flow.
+func WriteFIN(w io.Writer) error {
+	n, err := w.Write([]byte{0, Header, 0, 0})
+	if err == nil && n != Header {
+		return io.ErrShortWrite
+	}
+	return err
 }

@@ -8,7 +8,6 @@ import (
 	"github.com/Mergemat/continuity/internal/flowwire"
 	"github.com/Mergemat/continuity/internal/identity"
 	"github.com/Mergemat/continuity/internal/ports"
-	"github.com/quic-go/quic-go/http3"
 )
 
 func (g *gateway) serveFlow(w http.ResponseWriter, r *http.Request, device identity.Pin, p policy) {
@@ -20,7 +19,7 @@ func (g *gateway) serveFlow(w http.ResponseWriter, r *http.Request, device ident
 		}
 		return ""
 	}
-	if conn == nil || r.ProtoMajor != 3 || !hybridProtocol(r.TLS, http3.NextProtoH3) || !r.TLS.HandshakeComplete ||
+	if conn == nil || r.ProtoMajor != 2 || !hybridProtocol(r.TLS, "h2") || !r.TLS.HandshakeComplete ||
 		udp && !p.UDP || r.URL.RequestURI() != flowPath ||
 		!headerIs(r.Header, flowHeader, flowVersion) || !headerIs(r.Header, "Continuity-UDP", expected(udp)) ||
 		!headerIs(r.Header, "Continuity-Ports", expected(extra)) {
@@ -55,8 +54,7 @@ func (g *gateway) serveFlow(w http.ResponseWriter, r *http.Request, device ident
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	h3, ok := w.(http3.HTTPStreamer)
-	if !ok || r.Method != http.MethodConnect || r.Proto != flowProtocol {
+	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -94,16 +92,13 @@ func (g *gateway) serveFlow(w http.ResponseWriter, r *http.Request, device ident
 		return
 	}
 	defer local.Close()
-	s := h3.HTTPStream()
 	w.Header().Set(flowHeader, flowVersion)
+	w.Header().Set("Content-Type", "application/octet-stream")
 	w.WriteHeader(http.StatusOK)
 	if ctl.Flush() != nil {
-		resetFlow(s)
 		return
 	}
-	// The HTTP request context ends when this side sends FIN. The
-	// client can still send the rest of its request in that state.
-	pumpFlow(g.ctx, conn.ctx, s, local, packet, conn.cover, nil)
+	serveStream(ctx, local, r.Body, w, ctl, packet, conn.cover)
 }
 
 func headerIs(h http.Header, key, value string) bool {

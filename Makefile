@@ -8,6 +8,7 @@ build:
 	go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN)/continuity-core ./cmd/continuity-core
 
 test: build
+	test "$$(go list -m all)" = "github.com/Mergemat/continuity"
 	go vet ./...
 	go test -race -count=1 -timeout=2m ./...
 	python3 tools/smoke.py $(BIN)

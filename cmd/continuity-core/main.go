@@ -1,4 +1,4 @@
-// Command continuity-core owns an inherited macOS packet device or flow
+// Command continuity-core owns an inherited macOS flow
 // channel. The parent owns the host's DNS and routes.
 package main
 
@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/signal"
 	"syscall"
@@ -18,7 +17,6 @@ import (
 	"github.com/Mergemat/continuity/internal/buildinfo"
 	"github.com/Mergemat/continuity/internal/capacity"
 	"github.com/Mergemat/continuity/internal/flowbridge"
-	"github.com/Mergemat/continuity/internal/packet"
 	"github.com/Mergemat/continuity/internal/relay"
 )
 
@@ -35,26 +33,14 @@ func main() {
 }
 
 func run(ctx context.Context, args []string) error {
-	if len(args) != 1 {
-		return errors.New("usage: continuity-core CONFIG.json | --managed | --managed-flows (inherited fd 3)")
+	if len(args) != 1 || args[0] != "--managed-flows" {
+		return errors.New("usage: continuity-core --managed-flows (inherited fd 3)")
 	}
-	var control *bufio.Scanner
-	var input io.Reader
-	flows := args[0] == "--managed-flows"
-	if args[0] == "--managed" || flows {
-		control = bufio.NewScanner(os.Stdin)
-		if !control.Scan() {
-			return errors.New("missing managed configuration")
-		}
-		input = bytes.NewReader(control.Bytes())
-	} else {
-		f, err := os.Open(args[0])
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		input = f
+	control := bufio.NewScanner(os.Stdin)
+	if !control.Scan() {
+		return errors.New("missing managed configuration")
 	}
+	input := bytes.NewReader(control.Bytes())
 	dec := json.NewDecoder(input)
 	dec.DisallowUnknownFields()
 	var cfg relay.NativeConfig
@@ -76,35 +62,18 @@ func run(ctx context.Context, args []string) error {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	var dev packet.Device
-	var bridge *net.UnixConn
-	if flows {
-		bridge, err = flowbridge.Open(3)
-		dev = bridge
-	} else {
-		dev, err = inherited()
-	}
+	bridge, err := flowbridge.Open(3)
 	if err != nil {
 		return err
 	}
 	n, err := relay.NewNative(ctx, cfg)
 	if err != nil {
-		dev.Close()
+		bridge.Close()
 		return err
 	}
 	defer n.Close()
-	if control == nil {
-		if err := n.Check(ctx); err != nil {
-			dev.Close()
-			return err
-		}
-		return packet.Serve(ctx, dev, n, cfg.Limit)
-	}
 	return manage(ctx, cancel, control, os.Stdout, n.Check, func(ready func()) error {
-		if flows {
-			return flowbridge.ServeReady(ctx, bridge, n, cfg.Limit, ready)
-		}
-		return packet.ServeReady(ctx, dev, n, cfg.Limit, ready)
+		return flowbridge.ServeReady(ctx, bridge, n, cfg.Limit, ready)
 	})
 }
 

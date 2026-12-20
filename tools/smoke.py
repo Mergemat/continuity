@@ -40,7 +40,7 @@ def smoke(directory):
     for name in ("gateway", "device", "unpaired"):
         subprocess.run([cli, "identity", name, "127.0.0.1"], cwd=directory,
                        stdout=subprocess.DEVNULL, check=True)
-    with socket.socket(type=socket.SOCK_DGRAM) as sock:
+    with socket.socket(type=socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         addr = f"127.0.0.1:{sock.getsockname()[1]}"
     server = dict(listen=addr, identity="gateway",

@@ -2,11 +2,11 @@
 
 package capacity
 
-import "golang.org/x/sys/unix"
+import "syscall"
 
 func fileLimit() uint64 {
-	var r unix.Rlimit
-	if unix.Getrlimit(unix.RLIMIT_NOFILE, &r) != nil {
+	var r syscall.Rlimit
+	if syscall.Getrlimit(syscall.RLIMIT_NOFILE, &r) != nil {
 		return fallbackFiles
 	}
 	return r.Cur

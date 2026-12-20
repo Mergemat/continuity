@@ -24,9 +24,9 @@ import (
 
 var testTarget = netip.MustParseAddrPort("1.1.1.1:443")
 
-func listenTest(t *testing.T) *net.UDPConn {
+func listenTest(t *testing.T) *net.TCPListener {
 	t.Helper()
-	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	pc, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func newFixture(t *testing.T, limit int, dial dialFunc) *fixture {
 	return fixtureOn(t, listenTest(t), limit, dial)
 }
 
-func fixtureOn(t *testing.T, pc net.PacketConn, limit int, dial dialFunc) *fixture {
+func fixtureOn(t *testing.T, pc net.Listener, limit int, dial dialFunc) *fixture {
 	t.Helper()
 	f := new(fixture)
 	dir := t.TempDir()
@@ -85,13 +85,17 @@ func fixtureOn(t *testing.T, pc net.PacketConn, limit int, dial dialFunc) *fixtu
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.client, err = newFlowNative(ctx, NativeConfig{Remote: pc.LocalAddr().String(), UDP: true}, tc, 0)
+	f.client, err = newFlowNative(ctx, NativeConfig{Remote: pc.Addr().String(), UDP: true}, tc, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(f.client.Close)
 	return f
 }
+
+type pipe struct{ net.Conn }
+
+func (p pipe) CloseWrite() error { return p.Close() }
 
 func echoDial(_ context.Context, _ netip.AddrPort, _ bool) (io.ReadWriteCloser, error) {
 	a, b := net.Pipe()
@@ -281,7 +285,7 @@ func TestReconnectWithoutReplay(t *testing.T) {
 	if err := roundTrip(a, 64); err != nil {
 		t.Fatal(err)
 	}
-	f.client.flow.live.q.CloseWithError(0, "")
+	f.client.flow.live.h.Close()
 	if _, err := a.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatal("lost connection did not end the old flow", err)
 	}
@@ -363,61 +367,6 @@ func TestCheckRevalidatesGrant(t *testing.T) {
 	f.check(t)
 }
 
-// impairedConn sits below QUIC. Suppress actual packets on the return
-// path so both the retransmission and the probe exercise the transport.
-type impairedConn struct {
-	net.PacketConn
-	offline         atomic.Bool
-	every           atomic.Uint32
-	writes, dropped atomic.Uint32
-}
-
-func (c *impairedConn) WriteTo(b []byte, dst net.Addr) (int, error) {
-	if n := c.every.Load(); c.offline.Load() || n > 0 && c.writes.Add(1)%n == 0 {
-		c.dropped.Add(1)
-		return len(b), nil
-	}
-	return c.PacketConn.WriteTo(b, dst)
-}
-
-func TestLossAndRecovery(t *testing.T) {
-	pc := &impairedConn{PacketConn: listenTest(t)}
-	f := fixtureOn(t, pc, 16, nil)
-	f.check(t)
-	c := startFlow(t.Context(), f.client, false)
-	defer c.Close()
-	if err := roundTrip(c, 16); err != nil {
-		t.Fatal(err)
-	}
-	pc.every.Store(20)
-	if err := roundTrip(c, 1<<20); err != nil {
-		t.Fatal("transfer with packet loss", err)
-	}
-	pc.every.Store(0)
-	drops := pc.dropped.Load()
-	if drops == 0 {
-		t.Fatal("loss injection inactive")
-	}
-	t.Logf("1 MiB matched with %d outbound packets dropped", drops)
-	pc.offline.Store(true)
-	check, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
-	defer cancel()
-	err := f.client.Check(check)
-	if err == nil || pc.dropped.Load() == drops {
-		t.Fatalf("return path outage went undetected: %v", err)
-	}
-	pc.offline.Store(false)
-	if err := f.client.Check(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if err := roundTrip(c, 256); err != nil {
-		t.Fatal("live flow failed after recovery", err)
-	}
-	if f.handshakes.Load() != 1 || f.dials.Load() != 1 {
-		t.Fatal("probe replaced a live connection")
-	}
-}
-
 func TestAddressFailure(t *testing.T) {
 	for _, err := range []error{ErrDenied, context.Canceled, &tls.CertificateVerificationError{Err: ErrDenied}} {
 		if pathUnavailable(err) {
@@ -432,13 +381,13 @@ func TestAddressFailure(t *testing.T) {
 func TestUnavailableIPv6(t *testing.T) {
 	f := newFixture(t, 8, nil)
 	v4 := f.client.flow.addresses[0]
-	// The IPv6 socket consumes no packets, simulating a silent path.
-	sink, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback, Port: int(v4.Port())})
+	// The IPv6 listener never completes TLS, simulating a silent path.
+	sink, err := net.ListenTCP("tcp6", &net.TCPAddr{IP: net.IPv6loopback, Port: int(v4.Port())})
 	if err != nil {
 		t.Skip("IPv6 loopback unavailable", err)
 	}
 	defer sink.Close()
-	f.client.flow.addresses, err = gatewayAddresses(sink.LocalAddr().String(), v4.String())
+	f.client.flow.addresses, err = gatewayAddresses(sink.Addr().String(), v4.String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -446,7 +395,7 @@ func TestUnavailableIPv6(t *testing.T) {
 	if f.client.flow.addresses[0] != v4 {
 		t.Fatal("lost working address")
 	}
-	f.client.flow.live.q.CloseWithError(0, "")
+	f.client.flow.live.h.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	if err := f.client.Check(ctx); err != nil {

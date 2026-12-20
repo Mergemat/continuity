@@ -67,3 +67,16 @@ func TestRecordBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestResponseFIN(t *testing.T) {
+	var b bytes.Buffer
+	if err := WriteFIN(&b); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i <= Header; i++ {
+		_, err := Read(bytes.NewReader(b.Bytes()[:i]), make([]byte, Header), MaxPayload)
+		if (i == Header) != (err == ErrFIN) {
+			t.Fatalf("FIN prefix %d, err %v", i, err)
+		}
+	}
+}
