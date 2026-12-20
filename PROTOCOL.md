@@ -40,7 +40,7 @@ The IP address, port, opening TLS parameters, encrypted record sizes, traffic ti
 
 ## Admission and reconnects
 
-Admission uses memory and descriptor limits with an upper bound of 1,024 active flows. Device limits also apply across connections. Busy or denied destinations fail independently. If an OPEN has no response after three seconds, the client checks the gateway on the same connection. Concurrent stalled opens share a single outstanding check. A five-second timeout of that check while the OPEN is still pending closes the unresponsive connection. Neither a slow destination alone nor cancellation by the caller triggers a reset. Idle connections generate no periodic Flow checks.
+Admission uses memory and descriptor limits with an upper bound of 1,024 active flows. Device limits also apply across connections. Busy or denied destinations fail independently. If an OPEN has no response after three seconds, the client checks the gateway on the same connection. Concurrent stalled opens share one check. A completed or cancelled OPEN leaves the check running for the remaining callers. The last caller to leave cancels it. If the check times out after five seconds with a caller still waiting, the client closes the unresponsive connection. Neither a slow destination alone nor cancellation by the caller triggers a reset. Idle connections generate no periodic Flow checks.
 
 A lost TCP connection ends all its streams. The next new destination can open a replacement connection. Existing TCP streams cannot migrate to a replacement.
 

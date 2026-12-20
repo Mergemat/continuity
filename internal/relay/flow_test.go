@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -492,5 +493,88 @@ func TestSlowOriginKeepsPath(t *testing.T) {
 	}
 	if f.handshakes.Load() != 1 || f.dials.Load() != 2 {
 		t.Fatal("slow origin displaced another flow")
+	}
+}
+
+// A browser may abandon the request which triggered the gateway check
+// while a second tab is still waiting on the same unresponsive connection.
+func TestSilentPathAfterFirstCallerLeaves(t *testing.T) {
+	t.Parallel()
+	l := &silentListener{Listener: listenTest(t)}
+	f := fixtureOn(t, l, 16, nil)
+	f.check(t)
+	old := f.client.flow.live
+	l.drop.Store(true)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	first := startFlow(ctx, f.client, false)
+	defer first.Close()
+	first.SetDeadline(time.Now().Add(14 * time.Second))
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- roundTrip(first, 64) }()
+	start := time.Now()
+	waitForPending := func(count int, limit time.Duration) {
+		t.Helper()
+		for {
+			old.mu.Lock()
+			n := 0
+			if old.probe != nil {
+				n = len(old.probe.pending)
+			}
+			old.mu.Unlock()
+			if n == count {
+				return
+			}
+			if time.Since(start) > limit {
+				t.Fatalf("waiting for %d pending requests, got %d", count, n)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	waitForPending(1, 5*time.Second)
+	second := startFlow(t.Context(), f.client, true)
+	defer second.Close()
+	second.SetDeadline(start.Add(11 * time.Second))
+	secondDone := make(chan error, 1)
+	go func() { secondDone <- roundTrip(second, 100) }()
+	waitForPending(2, 7500*time.Millisecond)
+	cancel()
+	if err := <-firstDone; err == nil {
+		t.Fatal("first succeeded on a silent path")
+	}
+	if err := <-secondDone; err == nil || old.h.Err() == nil {
+		t.Fatalf("abandoned request disabled recovery after %v: %v", time.Since(start), err)
+	}
+	t.Log("recovered after", time.Since(start))
+	l.drop.Store(false)
+	fresh := startFlow(t.Context(), f.client, false)
+	defer fresh.Close()
+	if err := roundTrip(fresh, 64); err != nil {
+		t.Fatal(err)
+	}
+	if f.handshakes.Load() != 2 || f.dials.Load() != 3 {
+		t.Fatal("connection churn or replay")
+	}
+}
+
+func TestProbeExpiry(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://example.test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := &flowProbe{pending: map[*http.Request]struct{}{req: {}}}
+	current := &flowProbe{pending: map[*http.Request]struct{}{req: {}}}
+	path := &flowPathConn{probe: current}
+	if path.finishProbe(old, true) || path.probe != current {
+		t.Fatal("stale timeout displaced the active check")
+	}
+	if path.finishProbe(current, false) || path.probe != nil {
+		t.Fatal("answered check left a stale probe or retired a healthy socket")
+	}
+	path.probe = current
+	cancel()
+	if path.finishProbe(current, true) || path.probe != nil {
+		t.Fatal("retired the socket for an abandoned request")
 	}
 }

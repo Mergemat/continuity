@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
-	"sync/atomic"
+	"sync"
 	"syscall"
 	"time"
 
@@ -25,10 +25,16 @@ const (
 )
 
 type flowPathConn struct {
-	h        *http.ClientConn
-	addr     string
-	cover    *flowwire.Cover
-	checking atomic.Bool
+	h     *http.ClientConn
+	addr  string
+	cover *flowwire.Cover
+	mu    sync.Mutex
+	probe *flowProbe
+}
+
+type flowProbe struct {
+	cancel  context.CancelFunc
+	pending map[*http.Request]struct{}
 }
 
 type flowClient struct {
@@ -140,26 +146,64 @@ func (n *Native) checkGrant(ctx context.Context, path *flowPathConn) error {
 	return n.installPortHeaders(res.Header)
 }
 
-// A lost route can leave TCP apparently connected long after every OPEN
-// stops receiving replies. Check the gateway independently of the destination.
-// Only a timeout of this check may retire the shared socket. Never replay
-// an OPEN, and send nothing extra on idle sessions or fast opens.
+// The session owns the check. A tab closing must not stop recovery for
+// other slow OPENs. A fast response only has to stop its own timer.
 func (n *Native) openStream(path *flowPathConn, req *http.Request) (*http.Response, error) {
-	ctx, stop := context.WithCancel(req.Context())
-	defer stop()
+	var finished bool // guarded by path.mu once the timer fires
 	watchdog := time.AfterFunc(3*time.Second, func() {
-		if ctx.Err() != nil || !path.checking.CompareAndSwap(false, true) {
+		path.mu.Lock()
+		if finished || req.Context().Err() != nil {
+			path.mu.Unlock()
 			return
 		}
-		defer path.checking.Store(false)
-		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+		if path.probe != nil {
+			path.probe.pending[req] = struct{}{}
+			path.mu.Unlock()
+			return
+		}
+		ctx, cancel := context.WithTimeout(n.flow.ctx, 5*time.Second)
+		probe := &flowProbe{cancel: cancel, pending: map[*http.Request]struct{}{req: {}}}
+		path.probe = probe
+		path.mu.Unlock()
 		defer cancel()
-		if err := n.checkGrant(probe, path); err != nil && probe.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+		err := n.checkGrant(ctx, path)
+		if path.finishProbe(probe, err != nil && ctx.Err() == context.DeadlineExceeded) {
 			path.h.Close()
 		}
 	})
-	defer watchdog.Stop()
-	return path.h.RoundTrip(req)
+	res, err := path.h.RoundTrip(req)
+	if !watchdog.Stop() {
+		path.mu.Lock()
+		finished = true
+		if probe := path.probe; probe != nil {
+			delete(probe.pending, req)
+			if len(probe.pending) == 0 {
+				path.probe = nil
+				probe.cancel()
+			}
+		}
+		path.mu.Unlock()
+	}
+	return res, err
+}
+
+// A cancelled check can finish after a new one has started. Only the
+// current check may retire this socket, and only for a still-pending OPEN.
+func (path *flowPathConn) finishProbe(probe *flowProbe, timeout bool) bool {
+	path.mu.Lock()
+	defer path.mu.Unlock()
+	if path.probe != probe {
+		return false
+	}
+	path.probe = nil
+	if timeout {
+		for req := range probe.pending {
+			if req.Context().Err() == nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // One authenticated connection per active profile. Only new destinations
