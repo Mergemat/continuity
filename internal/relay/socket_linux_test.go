@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"crypto/tls"
 	"net"
 	"syscall"
 	"testing"
@@ -43,5 +44,38 @@ func TestAcceptedSocketQueue(t *testing.T) {
 	}
 	if low != unsentLimit {
 		t.Fatalf("accepted socket has low water mark %d, want %d", low, unsentLimit)
+	}
+}
+
+// A peer with a closed receive window leaves data in the local TCP queue.
+// Only sample this test's connected sockets, just as the TLS gateway does.
+func TestSendQueue(t *testing.T) {
+	client, server := tcpPair(t)
+	if err := client.SetReadBuffer(4096); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.SetWriteBuffer(512 << 10); err != nil {
+		t.Fatal(err)
+	}
+	queued := sendQueue(tls.Server(server, &tls.Config{}))
+	if queued == nil || queued() != 0 {
+		t.Fatal("expected an empty queue")
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = server.Write(make([]byte, 1<<20))
+	}()
+	limit := time.Now().Add(2 * time.Second)
+	for queued() <= queuedBytes {
+		if time.Now().After(limit) {
+			t.Fatal("no unsent bytes reported")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	server.Close()
+	<-done
+	if queued() != 0 {
+		t.Fatal("closed socket reported a backlog")
 	}
 }

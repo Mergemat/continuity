@@ -56,6 +56,7 @@ type gateway struct {
 type connectionKey struct{}
 type connection struct {
 	cover *flowwire.Cover
+	queue *backlog
 }
 
 func Serve(ctx context.Context, c ServerConfig) error {
@@ -127,8 +128,8 @@ func serveGateway(ctx context.Context, cfg *tls.Config, conn net.Listener, devic
 			WriteByteTimeout:              15 * time.Second,
 		},
 		ErrorLog: log.New(io.Discard, "", 0),
-		ConnContext: func(ctx context.Context, _ net.Conn) context.Context {
-			return context.WithValue(ctx, connectionKey{}, &connection{flowwire.NewCover()})
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			return context.WithValue(ctx, connectionKey{}, &connection{cover: flowwire.NewCover(), queue: newBacklog(sendQueue(c))})
 		}}
 	stop := context.AfterFunc(ctx, func() { server.Close() })
 	defer stop()

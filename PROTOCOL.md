@@ -31,6 +31,7 @@ Every record starts with two unsigned 16-bit network-order integers. The first c
 - Each UDP packet occupies one record, up to 2,048 payload bytes. Transport retransmissions preserve order and can delay newer packets. All streams share TCP loss recovery, including flows to unrelated destinations.
 - Each direction uses a 2 MiB per-stream receive window within an 8 MiB connection window. Even 1,024 pending streams use at most 4.25 MiB including OPEN records. This leaves connection credit for other traffic during a burst of new destinations.
 - The Linux gateway requests BBR on its listener and sets `TCP_NOTSENT_LOWAT` to 1 on each accepted socket. This asks Linux to signal write readiness when the unsent queue drains, giving HTTP/2 a chance to schedule smaller replies during bulk transfers. A write can still queue a full record. The threshold does not cap data in flight or remove TCP loss recovery delays. Unsupported options leave the host defaults in place. No system-wide settings change.
+- For a TCP response that grows past 32 KiB, a Linux gateway checks how many bytes are waiting to leave the shared socket before passing another record to HTTP/2. When more than 8 KiB are queued, the download yields for up to 250 ms per record. Other streams can still submit short replies, and UDP bypasses this wait. Only one download samples the queue at a time. These thresholds are local scheduling choices. They neither change the wire format nor bound data already in flight.
 
 ## Observable metadata
 

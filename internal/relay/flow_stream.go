@@ -129,7 +129,7 @@ func receiveFlow(r io.Reader, local io.Writer, udp, down bool) error {
 
 // Do not let a response FIN close the independent upload. The handler owns
 // the ResponseWriter until both directions have finished or have been reset.
-func serveStream(ctx context.Context, local io.ReadWriteCloser, body io.ReadCloser, w http.ResponseWriter, ctl *http.ResponseController, udp bool, cover *flowwire.Cover) {
+func serveStream(ctx context.Context, local io.ReadWriteCloser, body io.ReadCloser, w http.ResponseWriter, ctl *http.ResponseController, udp bool, conn *connection) {
 	stop := context.AfterFunc(ctx, func() { local.Close() })
 	defer stop()
 	uploaded := make(chan error, 1)
@@ -140,7 +140,11 @@ func serveStream(ctx context.Context, local io.ReadWriteCloser, body io.ReadClos
 		}
 		uploaded <- err
 	}()
-	err := sendFlow(ctx, local, w, cover, udp, ctl, nil)
+	var download io.Reader = local
+	if !udp && conn.queue != nil {
+		download = &bulkReader{src: local, ctx: ctx, queue: conn.queue, remaining: initialBurst}
+	}
+	err := sendFlow(ctx, download, w, conn.cover, udp, ctl, nil)
 	if err == nil {
 		ctl.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		err = flowwire.WriteFIN(w)

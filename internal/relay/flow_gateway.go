@@ -100,7 +100,7 @@ func (g *gateway) serveFlow(w http.ResponseWriter, r *http.Request, device ident
 	if ctl.Flush() != nil {
 		return
 	}
-	serveStream(ctx, local, r.Body, w, ctl, packet, conn.cover)
+	serveStream(ctx, local, r.Body, w, ctl, packet, conn)
 }
 
 func headerIs(h http.Header, key, value string) bool {
