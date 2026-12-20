@@ -26,16 +26,19 @@ func udpLoopback(t *testing.T, addr string) *net.UDPConn {
 
 // Give the test control over UDP loss separately from the TLS listener.
 type udpPath struct {
+	probes   atomic.Int64
+	sources  sync.Map
 	blocked  atomic.Bool
+	dropNext atomic.Int64
 	dropDown atomic.Bool
 	dropAck  atomic.Bool
 	up, down atomic.Int64
 }
 
-func datagramFixture(t *testing.T, blocked bool) (*fixture, *silentListener, *udpPath, *datagramHub) {
+func datagramFixture(t *testing.T, blocked bool, downloads bool) (*fixture, *silentListener, *udpPath, *datagramHub) {
 	t.Helper()
 	tcp := &silentListener{Listener: listenTest(t)}
-	hub := &datagramHub{packets: true, socket: udpLoopback(t, "127.0.0.1:0"), downloads: true}
+	hub := &datagramHub{packets: true, socket: udpLoopback(t, "127.0.0.1:0"), downloads: downloads}
 	proxy := udpLoopback(t, tcp.Addr().String())
 	server := hub.socket.LocalAddr().(*net.UDPAddr).AddrPort()
 	path := new(udpPath)
@@ -52,11 +55,15 @@ func datagramFixture(t *testing.T, blocked bool) (*fixture, *silentListener, *ud
 			if src == server {
 				dest = client
 				path.down.Add(1)
-				if path.dropDown.Swap(false) {
+				if path.dropDown.Swap(false) || path.dropNext.Load() > 0 && path.dropNext.Add(-1) >= 0 {
 					continue
 				}
 			} else {
 				client = src
+				path.sources.Store(src, struct{}{})
+				if n >= 16 && b[8]>>6 == 3 {
+					path.probes.Add(1)
+				}
 				path.up.Add(1)
 				if path.dropAck.Load() {
 					continue
@@ -72,7 +79,7 @@ func datagramFixture(t *testing.T, blocked bool) (*fixture, *silentListener, *ud
 
 func TestDatagramDuringTCPStall(t *testing.T) {
 	t.Parallel()
-	f, tcp, path, hub := datagramFixture(t, false)
+	f, tcp, path, hub := datagramFixture(t, false, false)
 	f.check(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -133,7 +140,7 @@ func TestDatagramDuringTCPStall(t *testing.T) {
 
 func TestDatagramBlocked(t *testing.T) {
 	t.Parallel()
-	f, _, path, _ := datagramFixture(t, true)
+	f, _, path, _ := datagramFixture(t, true, false)
 	f.check(t)
 	c := startFlow(t.Context(), f.client, true)
 	defer c.Close()
@@ -150,7 +157,7 @@ func TestDatagramBlocked(t *testing.T) {
 
 func TestDatagramLossAndRevalidation(t *testing.T) {
 	t.Parallel()
-	f, _, path, _ := datagramFixture(t, false)
+	f, _, path, _ := datagramFixture(t, false, false)
 	f.check(t)
 	c := startFlow(t.Context(), f.client, true)
 	defer c.Close()

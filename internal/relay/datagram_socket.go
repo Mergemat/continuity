@@ -56,7 +56,7 @@ func (h *datagramHub) serve() {
 	}
 }
 
-func (h *datagramHub) register(ctx context.Context, w http.ResponseWriter, r *http.Request, local io.ReadWriteCloser, download *downloadSender) (io.ReadWriteCloser, func()) {
+func (h *datagramHub) register(ctx context.Context, w http.ResponseWriter, r *http.Request, local io.ReadWriteCloser) (io.ReadWriteCloser, func()) {
 	addr, err := netip.ParseAddrPort(r.RemoteAddr)
 	if err != nil {
 		return local, func() {}
@@ -72,12 +72,7 @@ func (h *datagramHub) register(ctx context.Context, w http.ResponseWriter, r *ht
 		return local, func() {}
 	}
 	ctx, stop := context.WithCancel(ctx)
-	var reader *datagramReader
-	header := downloadHeader
-	if download == nil {
-		reader = &datagramReader{ReadWriteCloser: local}
-		header = datagramHeader
-	}
+	reader := &datagramReader{ReadWriteCloser: local}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -100,13 +95,7 @@ func (h *datagramHub) register(ctx context.Context, w http.ResponseWriter, r *ht
 					}
 					peer = msg.src
 					l.send = func(b []byte) error { _, err := h.socket.WriteToUDPAddrPort(b, peer); return err }
-					if reader != nil {
-						reader.link.Store(l)
-					}
-				}
-				if download != nil {
-					download.control(l, p)
-					continue
+					reader.link.Store(l)
 				}
 				if len(p) == 0 {
 					// Return only the same size probe. Require authenticated
@@ -121,12 +110,8 @@ func (h *datagramHub) register(ctx context.Context, w http.ResponseWriter, r *ht
 			}
 		}
 	}()
-	w.Header().Set(header, base64.RawURLEncoding.EncodeToString(token[:]))
-	wrapped := local
-	if reader != nil {
-		wrapped = reader
-	}
-	return wrapped, func() {
+	w.Header().Set(datagramHeader, base64.RawURLEncoding.EncodeToString(token[:]))
+	return reader, func() {
 		h.routes.Delete(l.id)
 		stop()
 		local.Close()
@@ -134,34 +119,19 @@ func (h *datagramHub) register(ctx context.Context, w http.ResponseWriter, r *ht
 	}
 }
 
-func (n *Native) startDatagrams(ctx context.Context, path *flowPathConn, res *http.Response, reader *datagramReader, local io.ReadWriteCloser, ordered *downloadReceiver) func() {
+func (n *Native) startDatagrams(ctx context.Context, path *flowPathConn, res *http.Response, reader *datagramReader, local io.ReadWriteCloser) func() {
 	noop := func() {}
-	header := datagramHeader
-	if ordered != nil {
-		header = downloadHeader
-	}
-	token, err := base64.RawURLEncoding.DecodeString(res.Header.Get(header))
-	if err != nil || len(token) != 16 || len(res.Header.Values(header)) != 1 {
+	token, err := base64.RawURLEncoding.DecodeString(res.Header.Get(datagramHeader))
+	if err != nil || len(token) != 16 || len(res.Header.Values(datagramHeader)) != 1 {
 		return noop
 	}
 	l, err := newDatagram(res.TLS, [16]byte(token), false)
 	if err != nil {
 		return noop
 	}
-	d := &net.Dialer{Timeout: time.Second}
-	if n.config.Interface != "" {
-		if err := link.BindDeviceIndex(d, n.config.Interface, n.flow.index); err != nil {
-			return noop
-		}
-	}
-	c, err := d.DialContext(ctx, "udp", path.addr)
+	c, err := n.dialDatagram(ctx, path, l)
 	if err != nil {
 		return noop
-	}
-	l.send = func(b []byte) error {
-		c.SetWriteDeadline(time.Now().Add(time.Second))
-		_, e := c.Write(b)
-		return e
 	}
 	done := make(chan struct{})
 	go func() {
@@ -170,10 +140,8 @@ func (n *Native) startDatagrams(ctx context.Context, path *flowPathConn, res *ht
 		if l.write(nil) != nil {
 			return
 		}
-		if reader != nil {
-			reader.link.Store(l)
-			defer reader.link.Store(nil)
-		}
+		reader.link.Store(l)
+		defer reader.link.Store(nil)
 		var buf [datagramSize + 1]byte
 		for {
 			size, e := c.Read(buf[:])
@@ -182,12 +150,6 @@ func (n *Native) startDatagrams(ctx context.Context, path *flowPathConn, res *ht
 			}
 			p, ok := l.open(buf[:size])
 			if !ok {
-				continue
-			}
-			if ordered != nil {
-				if ordered.receive(l, p) != nil {
-					return
-				}
 				continue
 			}
 			l.confirm()
@@ -204,4 +166,23 @@ func (n *Native) startDatagrams(ctx context.Context, path *flowPathConn, res *ht
 		local.Close()
 		<-done
 	}
+}
+
+func (n *Native) dialDatagram(ctx context.Context, path *flowPathConn, l *datagramLink) (net.Conn, error) {
+	d := &net.Dialer{Timeout: time.Second}
+	if n.config.Interface != "" {
+		if err := link.BindDeviceIndex(d, n.config.Interface, n.flow.index); err != nil {
+			return nil, err
+		}
+	}
+	c, err := d.DialContext(ctx, "udp", path.addr)
+	if err != nil {
+		return nil, err
+	}
+	l.send = func(b []byte) error {
+		c.SetWriteDeadline(time.Now().Add(time.Second))
+		_, e := c.Write(b)
+		return e
+	}
+	return c, nil
 }

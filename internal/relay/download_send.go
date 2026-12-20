@@ -2,69 +2,61 @@ package relay
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/binary"
 	"io"
+	"math/bits"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mergemat/continuity/internal/flowwire"
 )
 
-type downloadAck struct{ delivered, seen uint64 }
+type downloadAck struct{ delivered, seen, history uint64 }
 type downloadSender struct {
-	// Only the UDP receiver touches the challenge state.
-	challenge [16]byte
-	issued    time.Time
-	confirmed bool
-	ready     chan *datagramLink
-	acks      chan downloadAck
+	path   *downloadPath
+	pipe   downloadPipe
+	active atomic.Bool
+	ready  chan struct{}
+	acks   chan downloadAck
 }
 
-func newDownloadSender() *downloadSender {
-	return &downloadSender{ready: make(chan *datagramLink, 1), acks: make(chan downloadAck, 128)}
+func newDownloadSender(pipe downloadPipe, path *downloadPath) *downloadSender {
+	return &downloadSender{path: path, pipe: pipe, ready: make(chan struct{}), acks: make(chan downloadAck, 128)}
 }
 
-func (s *downloadSender) control(l *datagramLink, p []byte) {
-	if !s.confirmed {
-		if len(p) == 0 && s.issued.IsZero() {
-			var b [datagramPayload]byte
-			rand.Read(s.challenge[:])
-			copy(b[downloadPrefix:], s.challenge[:])
-			s.issued = time.Now()
-			l.write(b[:])
-		} else if len(p) == 16 && !s.issued.IsZero() && time.Since(s.issued) < datagramLease && [16]byte(p) == s.challenge {
-			s.confirmed = true
-			s.ready <- l
-		}
-		return
+func (s *downloadSender) activate() {
+	if s.active.CompareAndSwap(false, true) {
+		close(s.ready)
 	}
-	if len(p) == 16 {
-		a := downloadAck{binary.BigEndian.Uint64(p), binary.BigEndian.Uint64(p[8:])}
-		select {
-		case s.acks <- a:
-		default:
-		}
+}
+
+func (s *downloadSender) control(p []byte) {
+	a := downloadAck{binary.BigEndian.Uint64(p), binary.BigEndian.Uint64(p[8:]), binary.BigEndian.Uint64(p[16:])}
+	select {
+	case s.acks <- a:
+	default:
 	}
 }
 
 type downloadSegment struct {
-	data              []byte
-	size              int
-	sent              time.Time
-	received, retried bool
+	data     []byte
+	size     int
+	sent     time.Time
+	received bool
+	repairs  int
 }
 
 // The sending goroutine owns the window. Records stay here until the Mac
 // reports a contiguous write, even when a selective ACK arrived earlier.
 type downloadFlight struct {
-	link                      *datagramLink
-	slots                     []downloadSegment
-	base, next                uint64
-	outstanding, buffered     int
-	window, threshold, credit int
-	recoveryEnd               uint64
-	srtt, variation           time.Duration
+	parity                *parityGroup
+	link                  *downloadPipe
+	slots                 []downloadSegment
+	base, next            uint64
+	outstanding, buffered int
+	path                  *downloadPath
+	srtt, variation       time.Duration
 }
 
 func (f *downloadFlight) slot(id uint64) *downloadSegment { return &f.slots[id%downloadWindow] }
@@ -73,7 +65,7 @@ func (f *downloadFlight) timeout() time.Duration {
 	if f.srtt == 0 {
 		return time.Second
 	}
-	return min(3*time.Second, max(200*time.Millisecond, f.srtt+max(4*f.variation, f.srtt/2)))
+	return min(3*time.Second, max(200*time.Millisecond, f.srtt+max(min(4*f.variation, 250*time.Millisecond), f.srtt/4)))
 }
 
 func (f *downloadFlight) push(p []byte) error {
@@ -85,38 +77,49 @@ func (f *downloadFlight) push(p []byte) error {
 	f.buffered += len(p)
 	f.outstanding++
 	slot.sent = time.Now()
-	slot.received, slot.retried = false, false
+	slot.received, slot.repairs = false, 0
 	f.next++
-	return f.link.write(slot.data)
+	if err := f.link.write(slot.data); err != nil {
+		return err
+	}
+	return f.protect(f.next-1, p)
 }
 
 // Network credit and delivery credit are distinct. A packet waiting at
 // the client for an earlier TLS record no longer occupies the network,
 // but it stays inside the bounded reorder window until the app accepts it.
-func (f *downloadFlight) received(id uint64, slot *downloadSegment) {
+func (f *downloadFlight) received(slot *downloadSegment, elapsed time.Duration) {
 	if slot.received {
 		return
 	}
 	slot.received = true
 	f.outstanding--
-	if id <= f.recoveryEnd || f.window >= downloadWindow {
-		return
+	f.path.delivered(elapsed, slot.repairs > 0)
+}
+
+// Selectively acknowledged records are already delivered or retained by
+// the receiver. A fallback only has to fill gaps before the next TLS record.
+func (f *downloadFlight) replayMissing(stream func(uint64, []byte) error) error {
+	for ; f.base < f.next; f.base++ {
+		slot := f.slot(f.base)
+		if !slot.received {
+			if err := stream(f.base, slot.data[downloadPrefix:]); err != nil {
+				return err
+			}
+		}
 	}
-	f.credit++
-	if f.window < f.threshold || f.credit >= f.window {
-		f.window++
-		f.credit = 0
-	}
+	return nil
 }
 
 func (f *downloadFlight) acknowledge(a downloadAck) error {
 	if a.seen >= f.next || a.delivered >= f.next {
 		return nil
 	}
-	if a.seen >= f.base && f.slot(a.seen).data != nil {
+	if a.seen >= f.base {
 		seen := f.slot(a.seen)
-		if !seen.received && !seen.retried {
-			elapsed := time.Since(seen.sent)
+		var elapsed time.Duration
+		if !seen.received && seen.repairs == 0 {
+			elapsed = time.Since(seen.sent)
 			if f.srtt == 0 {
 				f.srtt = elapsed
 				f.variation = elapsed / 2
@@ -125,19 +128,18 @@ func (f *downloadFlight) acknowledge(a downloadAck) error {
 				f.srtt = (7*f.srtt + elapsed) / 8
 			}
 		}
-		f.received(a.seen, seen)
+		f.received(seen, elapsed)
+		for history := a.history &^ 1; history != 0; history &= history - 1 {
+			off := uint64(bits.TrailingZeros64(history))
+			if off > a.seen-f.base {
+				break
+			}
+			f.received(f.slot(a.seen-off), 0)
+		}
 	}
-	for f.base < f.next {
+	for f.base <= a.delivered {
 		slot := f.slot(f.base)
-		if slot.data == nil {
-			f.buffered -= slot.size
-			f.base++
-			continue
-		}
-		if f.base > a.delivered {
-			break
-		}
-		f.received(f.base, slot)
+		f.received(slot, 0)
 		f.buffered -= slot.size
 		f.base++
 	}
@@ -149,24 +151,26 @@ func (f *downloadFlight) acknowledge(a downloadAck) error {
 	later := 0
 	for id := a.seen; id >= f.base; id-- {
 		slot := f.slot(id)
-		if slot.data == nil {
-			continue
-		}
 		if slot.received {
 			later++
 			continue
 		}
-		if slot.retried || later < 3 {
+		// Give parity a chance to arrive before issuing duplicate repairs.
+		if f.path.lossy.Load() && blockStart(a.seen) == blockStart(id) && f.next >= blockStart(id)+groupWidth {
 			continue
 		}
-		if id > f.recoveryEnd {
-			f.window = max(2, f.window/2)
-			f.threshold = f.window
-			f.recoveryEnd = f.next - 1
-			f.credit = 0
+		if later < 3 || slot.repairs >= 3 || slot.repairs > 0 && time.Since(slot.sent) < max(20*time.Millisecond, f.srtt+f.srtt/4) {
+			continue
 		}
-		slot.retried = true
+		slot.repairs++
 		slot.sent = time.Now()
+		// Repeat the first selective repair once. A second independent
+		// loss would otherwise delay the entire stream by another RTT.
+		if slot.repairs == 1 && !f.path.lossy.Load() {
+			if err := f.link.write(slot.data); err != nil {
+				return err
+			}
+		}
 		if err := f.link.write(slot.data); err != nil {
 			return err
 		}
@@ -243,19 +247,15 @@ func (s *downloadSender) copy(ctx context.Context, local io.ReadWriteCloser, w i
 }
 
 func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBlock, recycle chan<- *downloadBlock, stream func(uint64, []byte) error) error {
-	f := downloadFlight{next: 1, base: 1, window: 10, threshold: downloadWindow}
+	f := downloadFlight{next: 1, base: 1, path: s.path}
+	defer func() { s.path.abandon(f.outstanding, false) }()
 	ready := s.ready
 	var acks <-chan downloadAck
 	fallback := func() error {
-		for f.base < f.next {
-			if f.slot(f.base).data == nil {
-				f.base++
-				continue
-			}
-			if err := stream(f.base, f.slot(f.base).data[downloadPrefix:]); err != nil {
-				return err
-			}
-			f.base++
+		s.path.abandon(f.outstanding, true)
+		f.outstanding = 0
+		if err := f.replayMissing(stream); err != nil {
+			return err
 		}
 		f.link = nil
 		f.slots = nil
@@ -268,11 +268,18 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 		}
 		return nil
 	}
+	if s.active.Load() {
+		ready = nil
+		f.link = &s.pipe
+		acks = s.acks
+		f.slots = make([]downloadSegment, downloadWindow)
+	}
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
 	var current *downloadBlock
 	var data []byte
-	var total int
+	pace := time.NewTimer(time.Hour)
+	defer pace.Stop()
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -284,6 +291,8 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 				return err
 			}
 		}
+		var credit <-chan struct{}
+		var sendAt <-chan time.Time
 		if current != nil {
 			if len(data) > 0 {
 				if f.link == nil {
@@ -295,29 +304,41 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 					data = nil
 					continue
 				}
-				room := f.next-f.base < downloadWindow && f.buffered+len(data) <= downloadBytes
-				if room && f.outstanding < f.window {
-					n := min(len(data), downloadPayload)
-					err := f.push(data[:n])
-					data = data[n:]
-					if err != nil {
-						if e := fallback(); e != nil {
-							return e
+				room := f.next-f.base < downloadWindow && f.buffered+min(len(data), downloadPayload) <= downloadBytes
+				if room {
+					var wait time.Duration
+					credit, wait = s.path.reserve(time.Now())
+					// A different stream owns every slot. With no UDP data
+					// pending here, TLS can make progress without creating a
+					// hole behind an unacknowledged packet on this stream.
+					if credit != nil && f.base == f.next {
+						if err := stream(f.next, data); err != nil {
+							return err
 						}
+						f.next++
+						f.base = f.next
+						data = nil
+						continue
 					}
-					continue
-				}
-				// A full UDP congestion window should not idle the TCP socket.
-				// Small transfers stay independent of a stalled TCP download.
-				if room && total > initialBurst {
-					if err := stream(f.next, data); err != nil {
-						return err
+					if wait > 0 {
+						pace.Reset(wait)
+						sendAt = pace.C
+					} else if credit == nil {
+						n := min(len(data), downloadPayload)
+						err := f.push(data[:n])
+						// Short flights can end before three later packets arrive.
+						// Repeat the first four records with fresh packet counters.
+						if err == nil && f.next <= 5 {
+							err = f.link.write(f.slot(f.next - 1).data)
+						}
+						data = data[n:]
+						if err != nil {
+							if e := fallback(); e != nil {
+								return e
+							}
+						}
+						continue
 					}
-					*f.slot(f.next) = downloadSegment{size: len(data)}
-					f.next++
-					f.buffered += len(data)
-					data = nil
-					continue
 				}
 			} else if current.err == nil {
 				if current.n == 0 {
@@ -329,6 +350,13 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 				return current.err
 			} else if f.base == f.next {
 				return stream(f.next, nil)
+			} else if f.parity != nil && f.link != nil {
+				if err := f.finishBlock(); err != nil {
+					if e := fallback(); e != nil {
+						return e
+					}
+					continue
+				}
 			}
 		}
 		var source <-chan *downloadBlock
@@ -350,10 +378,12 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-credit:
+		case <-sendAt:
 		case current = <-source:
 			data = current.data[:current.n]
-			total += len(data)
-		case f.link = <-ready:
+		case <-ready:
+			f.link = &s.pipe
 			ready = nil
 			acks = s.acks
 			f.slots = make([]downloadSegment, downloadWindow)
@@ -362,6 +392,29 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 				return err
 			}
 		case <-timeout:
+			oldest := f.slot(f.base)
+			if !oldest.received && oldest.repairs < 3 && f.srtt > 0 {
+				// Recover a short tail, even if a previous repair was lost.
+				// Never resend the whole flight on a timer.
+				now := time.Now()
+				sent := 0
+				for i := f.base; i < f.next && sent < 4; i++ {
+					seg := f.slot(i)
+					if seg.received || seg.repairs >= 3 || i != f.base && now.Sub(seg.sent) < f.timeout() {
+						continue
+					}
+					seg.sent = now
+					seg.repairs++
+					if f.link.write(seg.data) != nil {
+						sent = 0
+						break
+					}
+					sent++
+				}
+				if sent > 0 {
+					continue
+				}
+			}
 			if err := fallback(); err != nil {
 				return err
 			}

@@ -26,6 +26,7 @@ const (
 )
 
 type flowPathConn struct {
+	downloads *downloadClient
 	h         *http.ClientConn
 	upload    *backlog
 	addr      string
@@ -153,6 +154,10 @@ func (n *Native) checkGrant(ctx context.Context, path *flowPathConn) error {
 	if err != nil {
 		return err
 	}
+	negotiate := n.config.UDP && path.grantRTT.Load() == 0
+	if negotiate {
+		req.Header.Set(sessionHeader, "1")
+	}
 	start := time.Now()
 	res, err := path.h.RoundTrip(req)
 	if err != nil {
@@ -168,6 +173,9 @@ func (n *Native) checkGrant(ctx context.Context, path *flowPathConn) error {
 		return err
 	}
 	path.grantRTT.Store(int64(time.Since(start)))
+	if negotiate && res.Header.Get(sessionHeader) != "" {
+		n.openDownloads(ctx, path, res)
+	}
 	path.mu.Lock()
 	path.repliedLocked()
 	path.mu.Unlock()
@@ -303,6 +311,7 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 	req.Body = reader
 	req.ContentLength = -1
 	req.Header.Set("Content-Type", "application/octet-stream")
+	var inbox *downloadInbox
 	var packets *datagramReader
 	var source io.Reader = c
 	if udp {
@@ -310,7 +319,10 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 		packets = &datagramReader{ReadWriteCloser: c, client: true}
 		source = packets
 	} else if n.config.UDP {
-		req.Header.Set(downloadHeader, "1")
+		inbox = path.downloads.reserve(req)
+		if inbox != nil {
+			defer path.downloads.streams.Delete(inbox.pipe.id)
+		}
 	}
 	ready := make(chan struct{})
 	done := make(chan error, 1)
@@ -355,15 +367,14 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 	defer stop()
 	var sink io.Writer = c
 	if packets != nil && res.Header.Get(datagramHeader) != "" {
-		stopPackets := n.startDatagrams(ctx, path, res, packets, c, nil)
+		stopPackets := n.startDatagrams(ctx, path, res, packets, c)
 		defer stopPackets()
-	} else if !udp && res.Header.Get(downloadHeader) != "" {
-		if !n.config.UDP || len(res.Header.Values(downloadHeader)) != 1 {
+	} else if res.Header.Get(streamHeader) != "" {
+		if inbox == nil || !headerIs(res.Header, streamHeader, req.Header.Get(streamHeader)) {
 			return ErrDenied
 		}
-		ordered := &downloadReceiver{local: c}
+		ordered, stopPackets := inbox.start(ctx, c)
 		sink = ordered
-		stopPackets := n.startDatagrams(ctx, path, res, nil, c, ordered)
 		defer stopPackets()
 	}
 	if err := receiveFlow(trafficReader{res.Body, n, path, true}, sink, udp, true); err != nil {

@@ -4,17 +4,16 @@ import (
 	"encoding/binary"
 	"io"
 	"sync"
-	"sync/atomic"
 
 	"github.com/Mergemat/continuity/internal/flowwire"
 )
 
 const (
-	downloadHeader = "Continuity-Download"
 	// A sequence number is local to one admitted TCP download. Retransmissions
 	// keep the number, but datagramLink always uses a new packet counter.
+	ackSize         = 24
 	downloadPrefix  = 8
-	downloadPayload = datagramPayload - downloadPrefix
+	downloadPayload = datagramPayload - streamPrefix - downloadPrefix - 2
 	downloadWindow  = 512
 	downloadBytes   = downloadWindow * downloadPayload
 )
@@ -27,9 +26,12 @@ type downloadReceiver struct {
 	delivered uint64
 	pending   map[uint64][]byte
 	buffered  int
-	link      atomic.Pointer[datagramLink]
+	pipe      *downloadPipe
 	ended     bool
 	failed    error
+	// Only the UDP reader updates receipt history.
+	highest, history uint64
+	parity           *parityWindow
 }
 
 func (r *downloadReceiver) accept(p []byte, packet bool) (uint64, error) {
@@ -97,8 +99,8 @@ func (r *downloadReceiver) Write(data []byte) (int, error) {
 	// A late TLS record may have released an entire run of UDP packets.
 	// Report that progress even if the destination is now idle.
 	if delivered > binary.BigEndian.Uint64(data) {
-		if link := r.link.Load(); link != nil {
-			var ack [16]byte
+		if link := r.pipe; link != nil {
+			var ack [ackSize]byte
 			binary.BigEndian.PutUint64(ack[:], delivered)
 			link.write(ack[:])
 		}
@@ -118,22 +120,40 @@ func (r *downloadReceiver) CloseWrite() error {
 	return io.ErrClosedPipe
 }
 
-// A full-size challenge is returned on the observed UDP path. No application
-// data is sent to a new address until the peer has echoed the challenge.
-func (r *downloadReceiver) receive(l *datagramLink, p []byte) error {
-	if len(p) == datagramPayload && binary.BigEndian.Uint64(p) == 0 {
-		r.link.Store(l)
-		return l.write(p[downloadPrefix : downloadPrefix+16])
-	}
-	if len(p) <= downloadPrefix || len(p) > datagramPayload {
+func (r *downloadReceiver) receive(p []byte) error {
+	if len(p) <= downloadPrefix || len(p) > datagramPayload-streamPrefix {
 		return flowwire.ErrRecord
 	}
+	id := binary.BigEndian.Uint64(p)
+	if id&parityBit == 0 {
+		if len(p) > downloadPayload+downloadPrefix {
+			return flowwire.ErrRecord
+		}
+		if err := r.deliver(p); err != nil {
+			return err
+		}
+	}
+	if r.parity == nil {
+		r.parity = new(parityWindow)
+	}
+	return r.parity.recover(p, r.deliver)
+}
+
+func (r *downloadReceiver) deliver(p []byte) error {
 	delivered, err := r.accept(p, true)
 	if err != nil {
 		return err
 	}
-	var ack [16]byte
+	var ack [ackSize]byte
 	binary.BigEndian.PutUint64(ack[:], delivered)
-	copy(ack[8:], p[:8])
-	return l.write(ack[:])
+	id := binary.BigEndian.Uint64(p)
+	if id > r.highest {
+		r.history <<= id - r.highest
+		r.highest = id
+	}
+	r.history |= 1 << (r.highest - id)
+	binary.BigEndian.PutUint64(ack[8:], id)
+	// Include previous receipts even if the ACKs reporting them were lost.
+	binary.BigEndian.PutUint64(ack[16:], r.history>>(r.highest-id))
+	return r.pipe.write(ack[:])
 }

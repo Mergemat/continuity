@@ -1,0 +1,301 @@
+package relay
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/binary"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	sessionHeader = "Continuity-Downloads"
+	streamHeader  = "Continuity-Stream"
+	streamPrefix  = 8
+	sessionIdle   = 15 * time.Second
+)
+
+// A single authenticated datagram link belongs to one TLS connection.
+// Zero is reserved for the session challenge. Stream identifiers are never
+// reused on the same connection, including after a rejected OPEN.
+type downloadPipe struct {
+	id   uint64
+	link *datagramLink
+}
+
+func (p downloadPipe) write(data []byte) error {
+	if p.id == 0 || len(data) > datagramPayload-streamPrefix {
+		return ErrDenied
+	}
+	var packet [datagramPayload]byte
+	binary.BigEndian.PutUint64(packet[:], p.id)
+	copy(packet[streamPrefix:], data)
+	return p.link.write(packet[:streamPrefix+len(data)])
+}
+
+type downloadSession struct {
+	path       downloadPath
+	link       *datagramLink
+	streams    sync.Map // uint64 -> *downloadSender
+	validUntil atomic.Int64
+}
+
+func (s *downloadSession) valid() bool {
+	return time.Since(s.link.since) < time.Duration(s.validUntil.Load())
+}
+
+func (s *downloadSession) confirm() {
+	s.validUntil.Store(int64(time.Since(s.link.since) + sessionIdle))
+}
+
+func (s *downloadSession) add(w http.ResponseWriter, r *http.Request) (*downloadSender, func()) {
+	raw := r.Header.Get(streamHeader)
+	id, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || id == 0 || !headerIs(r.Header, streamHeader, strconv.FormatUint(id, 10)) {
+		return nil, func() {}
+	}
+	sender := newDownloadSender(downloadPipe{id, s.link}, &s.path)
+	if _, exists := s.streams.LoadOrStore(id, sender); exists {
+		return nil, func() {}
+	}
+	if s.valid() {
+		sender.activate()
+	}
+	w.Header().Set(streamHeader, raw)
+	return sender, func() { s.streams.Delete(id) }
+}
+
+func (h *datagramHub) grant(conn *connection, r *http.Request, w http.ResponseWriter) {
+	conn.offer.Do(func() {
+		addr, err := netip.ParseAddrPort(r.RemoteAddr)
+		if err != nil {
+			return
+		}
+		var token [16]byte
+		rand.Read(token[:])
+		l, err := newDatagram(r.TLS, token, true)
+		if err != nil {
+			return
+		}
+		box := &datagramInbox{ip: addr.Addr().Unmap(), queue: make(chan inboundPacket, 256)}
+		if _, exists := h.routes.LoadOrStore(l.id, box); exists {
+			return
+		}
+		s := &downloadSession{link: l}
+		conn.downloads.Store(s)
+		w.Header().Set(sessionHeader, base64.RawURLEncoding.EncodeToString(token[:]))
+		go func() {
+			defer h.routes.Delete(l.id)
+			s.run(conn.lifetime, h.socket, box)
+		}()
+	})
+}
+
+func (s *downloadSession) run(ctx context.Context, socket *net.UDPConn, box *datagramInbox) {
+	var peer netip.AddrPort
+	var challenge [16]byte
+	var issued time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case msg := <-box.queue:
+			if peer.IsValid() && msg.src != peer {
+				continue
+			}
+			data, ok := s.link.open(msg.wire)
+			if !ok {
+				continue
+			}
+			if len(data) == 0 {
+				if !peer.IsValid() {
+					peer = msg.src
+					s.link.send = func(b []byte) error { _, err := socket.WriteToUDPAddrPort(b, peer); return err }
+				}
+				var response [datagramPayload]byte
+				// A retry on a long path must not invalidate an in-flight echo.
+				if issued.IsZero() || time.Since(issued) >= datagramLease {
+					rand.Read(challenge[:])
+					issued = time.Now()
+				}
+				copy(response[streamPrefix:], challenge[:])
+				s.link.write(response[:])
+				continue
+			}
+			if !peer.IsValid() || len(data) < streamPrefix {
+				continue
+			}
+			id := binary.BigEndian.Uint64(data)
+			if id == 0 {
+				if len(data) != streamPrefix+16 || issued.IsZero() || time.Since(issued) >= datagramLease || [16]byte(data[streamPrefix:]) != challenge {
+					continue
+				}
+				issued = time.Time{}
+				s.confirm()
+				s.link.write(make([]byte, streamPrefix))
+				s.streams.Range(func(_, v any) bool { v.(*downloadSender).activate(); return true })
+				continue
+			}
+			if len(data) != streamPrefix+ackSize {
+				continue
+			}
+			if v, found := s.streams.Load(id); found {
+				sender := v.(*downloadSender)
+				if sender.active.Load() {
+					s.confirm()
+					sender.control(data[streamPrefix:])
+				}
+			}
+		}
+	}
+}
+
+type downloadClient struct {
+	socket  net.Conn
+	link    *datagramLink
+	next    atomic.Uint64
+	streams sync.Map // uint64 -> *downloadInbox
+	expires atomic.Int64
+	closed  atomic.Bool
+	done    chan struct{}
+}
+
+type downloadInbox struct {
+	pipe  downloadPipe
+	queue chan []byte
+}
+
+func (n *Native) openDownloads(ctx context.Context, path *flowPathConn, res *http.Response) {
+	value, err := base64.RawURLEncoding.DecodeString(res.Header.Get(sessionHeader))
+	if err != nil || len(value) != 16 || len(res.Header.Values(sessionHeader)) != 1 {
+		return
+	}
+	l, err := newDatagram(res.TLS, [16]byte(value), false)
+	if err != nil {
+		return
+	}
+	socket, err := n.dialDatagram(ctx, path, l)
+	if err != nil {
+		return
+	}
+	client := &downloadClient{socket: socket, link: l, done: make(chan struct{})}
+	path.downloads = client
+	path.h.SetStateHook(func(h *http.ClientConn) {
+		if h.Err() != nil {
+			socket.Close()
+		}
+	})
+	go client.run()
+}
+
+func (c *downloadClient) probe() {
+	now := int64(time.Since(c.link.since))
+	next := c.link.nextProbe.Load()
+	if now < c.expires.Load() || now < next || !c.link.nextProbe.CompareAndSwap(next, now+int64(datagramLease)) {
+		return
+	}
+	c.link.write(nil)
+	// The first probe, challenge, or echo may be lost. Bound retries to
+	// this attempt and never make application traffic wait for validation.
+	go func() {
+		timer := time.NewTimer(500 * time.Millisecond)
+		defer timer.Stop()
+		for range 2 {
+			select {
+			case <-c.done:
+				return
+			case <-timer.C:
+			}
+			if c.expires.Load() > now || c.link.nextProbe.Load() != now+int64(datagramLease) {
+				return
+			}
+			c.link.write(nil)
+			timer.Reset(time.Second)
+		}
+	}()
+}
+
+func (c *downloadClient) run() {
+	defer close(c.done)
+	defer c.socket.Close()
+	defer c.closed.Store(true)
+	c.probe()
+	var packet [datagramSize + 1]byte
+	for {
+		n, err := c.socket.Read(packet[:])
+		if err != nil {
+			return
+		}
+		data, ok := c.link.open(packet[:n])
+		if !ok || len(data) < streamPrefix {
+			continue
+		}
+		id := binary.BigEndian.Uint64(data)
+		if id == 0 {
+			if len(data) == datagramPayload {
+				c.link.write(data[:streamPrefix+16])
+			} else if len(data) == streamPrefix {
+				c.expires.Store(int64(time.Since(c.link.since) + sessionIdle/2))
+			}
+			continue
+		}
+		if len(data) == streamPrefix {
+			continue
+		}
+		v, found := c.streams.Load(id)
+		if !found {
+			continue
+		}
+		c.expires.Store(int64(time.Since(c.link.since) + sessionIdle/2))
+		q := v.(*downloadInbox)
+		select {
+		case q.queue <- append([]byte(nil), data[streamPrefix:]...):
+		default:
+		}
+	}
+}
+
+func (c *downloadClient) reserve(req *http.Request) *downloadInbox {
+	if c == nil || c.closed.Load() {
+		return nil
+	}
+	id := c.next.Add(1)
+	if id == 0 {
+		c.socket.Close()
+		return nil
+	}
+	q := &downloadInbox{pipe: downloadPipe{id, c.link}, queue: make(chan []byte, 64)}
+	c.streams.Store(id, q)
+	req.Header.Set(streamHeader, strconv.FormatUint(id, 10))
+	c.probe()
+	return q
+}
+
+// Only start delivering buffered packets after the matching POST succeeds.
+// A stalled local writer cannot stall the session or another stream.
+func (q *downloadInbox) start(ctx context.Context, local io.ReadWriteCloser) (*downloadReceiver, func()) {
+	r := &downloadReceiver{local: local, pipe: &q.pipe}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case data := <-q.queue:
+				if r.receive(data) != nil {
+					return
+				}
+			}
+		}
+	}()
+	return r, func() { cancel(); local.Close(); <-done }
+}

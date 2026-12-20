@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mergemat/continuity/internal/capacity"
@@ -58,8 +59,11 @@ type gateway struct {
 
 type connectionKey struct{}
 type connection struct {
-	cover *flowwire.Cover
-	queue *backlog
+	lifetime  context.Context
+	offer     sync.Once
+	downloads atomic.Pointer[downloadSession]
+	cover     *flowwire.Cover
+	queue     *backlog
 }
 
 func Serve(ctx context.Context, c ServerConfig) error {
@@ -134,6 +138,7 @@ func serveGateway(ctx context.Context, cfg *tls.Config, conn net.Listener, devic
 	tlsConfig.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024}
 	protocols := new(http.Protocols)
 	protocols.SetHTTP2(true)
+	var sessions sync.Map // net.Conn -> context.CancelFunc
 	server := &http.Server{Handler: g, Protocols: protocols, TLSConfig: tlsConfig,
 		ReadHeaderTimeout: 8 * time.Second, IdleTimeout: 3 * time.Minute, MaxHeaderBytes: 8192,
 		HTTP2: &http.HTTP2Config{
@@ -144,7 +149,15 @@ func serveGateway(ctx context.Context, cfg *tls.Config, conn net.Listener, devic
 		},
 		ErrorLog: log.New(io.Discard, "", 0),
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
-			return context.WithValue(ctx, connectionKey{}, &connection{cover: flowwire.NewCover(), queue: newBacklog(sendQueue(c))})
+			lifetime, cancel := context.WithCancel(g.ctx)
+			sessions.Store(c, cancel)
+			return context.WithValue(ctx, connectionKey{}, &connection{lifetime: lifetime, cover: flowwire.NewCover(), queue: newBacklog(sendQueue(c))})
+		}, ConnState: func(c net.Conn, state http.ConnState) {
+			if state == http.StateClosed || state == http.StateHijacked {
+				if cancel, ok := sessions.LoadAndDelete(c); ok {
+					cancel.(context.CancelFunc)()
+				}
+			}
 		}}
 	stop := context.AfterFunc(ctx, func() { server.Close() })
 	defer stop()

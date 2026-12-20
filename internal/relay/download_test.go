@@ -30,11 +30,16 @@ func warmDownload(t *testing.T, c net.Conn, path *udpPath) {
 
 func TestDownloadGapWithoutTCP(t *testing.T) {
 	t.Parallel()
-	f, tcp, path, _ := datagramFixture(t, false)
+	f, tcp, path, _ := datagramFixture(t, false, true)
 	f.check(t)
 	c := startFlow(t.Context(), f.client, false)
 	defer c.Close()
 	warmDownload(t, c, path)
+	// Move beyond the protected prefix, so only selective repair can
+	// close the gap with TCP stalled.
+	if err := roundTrip(c, 8192); err != nil {
+		t.Fatal(err)
+	}
 	resume := make(chan struct{})
 	release := sync.OnceFunc(func() { close(resume) })
 	defer release()
@@ -58,7 +63,7 @@ func TestDownloadFallback(t *testing.T) {
 	for _, mode := range []string{"initial", "active", "ack", "healthy"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
-			f, _, path, _ := datagramFixture(t, mode == "initial")
+			f, _, path, _ := datagramFixture(t, mode == "initial", true)
 			f.check(t)
 			c := startFlow(t.Context(), f.client, false)
 			defer c.Close()
@@ -158,7 +163,7 @@ func TestDownloadOrder(t *testing.T) {
 // it hasn't accepted, and the blocked reader must not hold the shared hub.
 func TestDownloadSlowReader(t *testing.T) {
 	t.Parallel()
-	f, _, path, hub := datagramFixture(t, false)
+	f, _, path, _ := datagramFixture(t, false, true)
 	f.check(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -190,7 +195,7 @@ func TestDownloadSlowReader(t *testing.T) {
 	deadline = time.Now().Add(2 * time.Second)
 	for {
 		count := 0
-		hub.routes.Range(func(_, _ any) bool { count++; return true })
+		f.client.flow.live.downloads.streams.Range(func(_, _ any) bool { count++; return true })
 		if count == 1 {
 			break
 		}
@@ -206,7 +211,7 @@ func TestDownloadSlowReader(t *testing.T) {
 
 func TestDownloadTailLoss(t *testing.T) {
 	t.Parallel()
-	f, _, path, _ := datagramFixture(t, false)
+	f, _, path, _ := datagramFixture(t, false, true)
 	f.check(t)
 	c := startFlow(t.Context(), f.client, false)
 	defer c.Close()
@@ -225,7 +230,7 @@ func TestDownloadTailLoss(t *testing.T) {
 }
 
 func TestDownloadTCPOnly(t *testing.T) {
-	f, _, path, _ := datagramFixture(t, false)
+	f, _, path, _ := datagramFixture(t, false, true)
 	f.client.config.UDP = false
 	f.check(t)
 	c := startFlow(t.Context(), f.client, false)
@@ -291,31 +296,80 @@ func TestDownloadReorderBudget(t *testing.T) {
 // UDP records 3 and 4 reach the receiver while record 2 is still in the
 // TCP socket. Acknowledging either twice must never grow the window twice.
 func TestDownloadCredit(t *testing.T) {
-	f := downloadFlight{base: 3, next: 6, window: 10, threshold: downloadWindow, outstanding: 2, buffered: 3500, slots: make([]downloadSegment, downloadWindow)}
+	f := downloadFlight{base: 3, next: 5, path: &downloadPath{window: initialWindow, flight: 2}, outstanding: 2, buffered: 2000, slots: make([]downloadSegment, downloadWindow)}
 	for _, i := range []uint64{3, 4} {
 		*f.slot(i) = downloadSegment{data: make([]byte, 1008), sent: time.Now(), size: 1000}
 	}
-	*f.slot(5) = downloadSegment{size: 1500}
 	ack := func(delivered, seen uint64) {
 		t.Helper()
-		if err := f.acknowledge(downloadAck{delivered, seen}); err != nil {
+		if err := f.acknowledge(downloadAck{delivered: delivered, seen: seen}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	ack(1, 4)
 	ack(1, 3)
 	ack(1, 4)
-	if f.window != 12 || f.outstanding != 0 || f.buffered != 3500 || f.base != 3 {
-		t.Fatalf("premature release or double count: %d %d %d %d", f.window, f.outstanding, f.buffered, f.base)
+	if f.path.flight != 0 || f.path.round != 2 || f.outstanding != 0 || f.buffered != 2000 || f.base != 3 {
+		t.Fatalf("premature release or double count: %d %d %d %d", f.path.round, f.outstanding, f.buffered, f.base)
 	}
 	ack(1, 99)
 	ack(99, 3)
-	if f.window != 12 || f.base != 3 {
+	if f.path.flight != 0 || f.path.round != 2 || f.base != 3 {
 		t.Fatal("accepted future acknowledgement")
 	}
 	ack(4, 0)
 	ack(4, 3)
-	if f.window != 12 || f.base != 6 || f.buffered != 0 || f.outstanding != 0 {
+	if f.path.flight != 0 || f.path.round != 2 || f.base != 5 || f.buffered != 0 || f.outstanding != 0 {
 		t.Fatal("delivery did not release the retained window exactly once")
+	}
+}
+
+func TestDownloadLostRepair(t *testing.T) {
+	t.Parallel()
+	f, tcp, path, _ := datagramFixture(t, false, true)
+	f.check(t)
+	c := startFlow(t.Context(), f.client, false)
+	defer c.Close()
+	warmDownload(t, c, path)
+	if err := roundTrip(c, 8192); err != nil {
+		t.Fatal(err)
+	}
+	resume := make(chan struct{})
+	defer close(resume)
+	tcp.pause.Store(&resume)
+	// Lose the only data packet and its first retransmission. No later
+	// data or TCP response can help the sender detect or repair the gap.
+	path.dropNext.Store(2)
+	before := path.down.Load()
+	c.SetDeadline(time.Now().Add(1500 * time.Millisecond))
+	if err := roundTrip(c, 315); err != nil {
+		t.Fatal(err)
+	}
+	if path.dropNext.Load() != 0 || path.down.Load()-before != 3 || f.dials.Load() != 1 {
+		t.Fatal("expected exactly two repairs on the same stream")
+	}
+}
+
+func TestDownloadLostAcknowledgements(t *testing.T) {
+	f := downloadFlight{path: &downloadPath{window: 10, flight: 6}, base: 31, next: 37, outstanding: 6, slots: make([]downloadSegment, downloadWindow)}
+	for i := f.base; i < f.next; i++ {
+		f.slot(i).sent = time.Now()
+	}
+	// Only the ACK for 36 arrives. It also confirms 32, 33, 34, 35.
+	// Earlier numbers in the receipt history belong to freed slots.
+	f.slot(31).repairs = 1
+	for range 2 {
+		if err := f.acknowledge(downloadAck{delivered: 30, seen: 36, history: ^uint64(1 << 5)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f.outstanding != 1 || f.path.flight != 1 || f.base != 31 || f.slot(31).received || f.path.round != 5 {
+		t.Fatal("incorrect selective credit")
+	}
+	if err := f.acknowledge(downloadAck{delivered: 36, seen: 31}); err != nil {
+		t.Fatal(err)
+	}
+	if f.base != 37 || f.outstanding != 0 || f.path.flight != 0 || f.path.round != 6 {
+		t.Fatal("delivery did not clear retained records")
 	}
 }

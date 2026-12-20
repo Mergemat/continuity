@@ -37,6 +37,9 @@ func (g *gateway) serveFlow(w http.ResponseWriter, r *http.Request, device ident
 		return
 	}
 	if r.Method == http.MethodHead {
+		if udp && g.datagrams != nil && g.datagrams.downloads && headerIs(r.Header, sessionHeader, "1") {
+			g.datagrams.grant(conn, r, w)
+		}
 		h := w.Header()
 		padHeaders(h, conn.cover)
 		h.Set(flowHeader, flowVersion)
@@ -96,14 +99,13 @@ func (g *gateway) serveFlow(w http.ResponseWriter, r *http.Request, device ident
 	var download *downloadSender
 	if packet && g.datagrams != nil && g.datagrams.packets && headerIs(r.Header, datagramHeader, "1") {
 		var unregister func()
-		local, unregister = g.datagrams.register(ctx, w, r, local, nil)
+		local, unregister = g.datagrams.register(ctx, w, r, local)
 		defer unregister()
-	} else if !packet && udp && g.datagrams != nil && g.datagrams.downloads && headerIs(r.Header, downloadHeader, "1") {
-		candidate := newDownloadSender()
-		_, unregister := g.datagrams.register(ctx, w, r, local, candidate)
-		defer unregister()
-		if w.Header().Get(downloadHeader) != "" {
-			download = candidate
+	} else if !packet && udp && r.Header.Get(streamHeader) != "" {
+		if session := conn.downloads.Load(); session != nil {
+			var releaseStream func()
+			download, releaseStream = session.add(w, r)
+			defer releaseStream()
 		}
 	}
 	padHeaders(w.Header(), conn.cover)
