@@ -14,6 +14,12 @@ GOPROXY=off go test ./...
 
 For the extra binary smoke test, run `make test` with Python 3 installed. It pairs temporary devices on loopback and checks the managed core on macOS. It leaves system routes and DNS alone.
 
+Compare two 1 MiB transfers on one connection with four short exchanges per round. The benchmark measures body time from the first byte and mean exchange latency. Use fixed bandwidth and delay in an isolated network. On unrestricted loopback the download can finish before the last exchange starts.
+
+```sh
+go test ./internal/relay -run '^$' -bench '^BenchmarkFlowMixed$' -benchtime=1x -count=5
+```
+
 ## Verify a real gateway
 
 Run `make build` on both hosts. The commands below use `dist/flow/continuity`. Use an empty private directory on each host for the files you create.

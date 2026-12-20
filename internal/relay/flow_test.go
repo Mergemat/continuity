@@ -46,12 +46,12 @@ func newFixture(t *testing.T, limit int, dial dialFunc) *fixture {
 	return fixtureOn(t, listenTest(t), limit, dial)
 }
 
-func fixtureOn(t *testing.T, pc net.Listener, limit int, dial dialFunc) *fixture {
+func fixtureOn(t testing.TB, pc net.Listener, limit int, dial dialFunc) *fixture {
 	t.Helper()
 	return fixtureWithHello(t, pc, limit, dial, nil)
 }
 
-func fixtureWithHello(t *testing.T, pc net.Listener, limit int, dial dialFunc, hello func(*tls.ClientHelloInfo) (*tls.Config, error)) *fixture {
+func fixtureWithHello(t testing.TB, pc net.Listener, limit int, dial dialFunc, hello func(*tls.ClientHelloInfo) (*tls.Config, error)) *fixture {
 	t.Helper()
 	f := new(fixture)
 	dir := t.TempDir()
@@ -111,7 +111,7 @@ func echoDial(_ context.Context, _ netip.AddrPort, _ bool) (io.ReadWriteCloser, 
 	return pipe{a}, nil
 }
 
-func (f *fixture) check(t *testing.T) {
+func (f *fixture) check(t testing.TB) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
