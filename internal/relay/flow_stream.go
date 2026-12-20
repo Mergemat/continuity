@@ -105,26 +105,17 @@ func receiveFlow(r io.Reader, local io.Writer, udp, down bool) error {
 	if udp {
 		limit = flowwire.MaxPacket
 	}
-	b := make([]byte, flowwire.MaxWire)
-	for {
-		data, err := flowwire.Read(r, b, limit)
-		if !udp && (down && err == flowwire.ErrFIN || !down && err == io.EOF) {
-			if cw, ok := local.(interface{ CloseWrite() error }); ok {
-				return cw.CloseWrite()
-			}
-			return io.ErrClosedPipe
+	err := flowwire.Copy(local, r, limit)
+	if !udp && (down && err == flowwire.ErrFIN || !down && err == nil) {
+		if cw, ok := local.(interface{ CloseWrite() error }); ok {
+			return cw.CloseWrite()
 		}
-		if err != nil {
-			return err
-		}
-		n, e := local.Write(data)
-		if e != nil {
-			return e
-		}
-		if n != len(data) {
-			return io.ErrShortWrite
-		}
+		return io.ErrClosedPipe
 	}
+	if err == nil {
+		return io.EOF
+	}
+	return err
 }
 
 // Do not let a response FIN close the independent upload. The handler owns

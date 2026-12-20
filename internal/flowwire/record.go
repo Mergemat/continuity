@@ -80,6 +80,19 @@ func Decode(b []byte, limit int) ([]byte, error) {
 	return b[Header : Header+n], nil
 }
 
+func recordSize(header []byte) (int, error) {
+	n := int(binary.BigEndian.Uint16(header))
+	if n == Header && binary.BigEndian.Uint16(header[2:]) == 0 {
+		return 0, ErrFIN
+	}
+	if n <= Header || n > MaxWire {
+		return 0, ErrRecord
+	}
+	return n, nil
+}
+
+// Read consumes exactly one record, leaving any following data in r.
+// The gateway uses it to read OPEN before admitting the stream.
 func Read(r io.Reader, buf []byte, limit int) ([]byte, error) {
 	if len(buf) < Header {
 		return nil, io.ErrShortBuffer
@@ -87,11 +100,11 @@ func Read(r io.Reader, buf []byte, limit int) ([]byte, error) {
 	if _, err := io.ReadFull(r, buf[:Header]); err != nil {
 		return nil, err
 	}
-	n := int(binary.BigEndian.Uint16(buf))
-	if n == Header && binary.BigEndian.Uint16(buf[2:]) == 0 {
-		return nil, ErrFIN
+	n, err := recordSize(buf)
+	if err != nil {
+		return nil, err
 	}
-	if n <= Header || n > len(buf) || n > MaxWire {
+	if n > len(buf) {
 		return nil, ErrRecord
 	}
 	if _, err := io.ReadFull(r, buf[Header:n]); err != nil {
