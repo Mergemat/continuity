@@ -418,7 +418,8 @@ func TestUnavailableIPv6(t *testing.T) {
 // The gateway can still receive the OPEN, so retrying it would be unsafe.
 type silentListener struct {
 	net.Listener
-	drop atomic.Bool
+	drop  atomic.Bool
+	pause atomic.Pointer[chan struct{}]
 }
 
 func (l *silentListener) Accept() (net.Conn, error) {
@@ -426,16 +427,19 @@ func (l *silentListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return silentConn{c, &l.drop}, nil
+	return silentConn{c, l}, nil
 }
 
 type silentConn struct {
 	net.Conn
-	drop *atomic.Bool
+	listener *silentListener
 }
 
 func (c silentConn) Write(b []byte) (int, error) {
-	if c.drop.Load() {
+	if resume := c.listener.pause.Load(); resume != nil {
+		<-*resume
+	}
+	if c.listener.drop.Load() {
 		return len(b), nil
 	}
 	return c.Conn.Write(b)
@@ -454,7 +458,11 @@ func TestSilentPathRecovery(t *testing.T) {
 	if err := roundTrip(a, 128); err == nil || old.h.Err() == nil {
 		t.Fatalf("dead path still in use after %v: %v", time.Since(start), err)
 	}
-	t.Log("silent path retired after", time.Since(start))
+	elapsed := time.Since(start)
+	t.Log("silent path retired after", elapsed)
+	if elapsed < 4*time.Second || elapsed >= 6*time.Second {
+		t.Fatalf("unexpected loopback outage detection time %v", elapsed)
+	}
 	l.drop.Store(false)
 	b := startFlow(t.Context(), f.client, false)
 	defer b.Close()
@@ -546,7 +554,7 @@ func TestSilentPathAfterFirstCallerLeaves(t *testing.T) {
 	if err := <-secondDone; err == nil || old.h.Err() == nil {
 		t.Fatalf("abandoned request disabled recovery after %v: %v", time.Since(start), err)
 	}
-	t.Log("recovered after", time.Since(start))
+	t.Log("silent path retired after cancellation in", time.Since(start))
 	l.drop.Store(false)
 	fresh := startFlow(t.Context(), f.client, false)
 	defer fresh.Close()
@@ -577,5 +585,77 @@ func TestProbeExpiry(t *testing.T) {
 	cancel()
 	if path.finishProbe(current, true) || path.probe != nil {
 		t.Fatal("retired the socket for an abandoned request")
+	}
+}
+
+func TestProbeWindow(t *testing.T) {
+	const ms = time.Millisecond
+	for _, tc := range []struct {
+		rtt, delay, budget time.Duration
+	}{
+		{0, 3 * time.Second, 5 * time.Second},
+		{ms, time.Second, 3 * time.Second},
+		{300 * ms, 1200 * ms, 3 * time.Second},
+		{500 * ms, 2 * time.Second, 4 * time.Second},
+		{700 * ms, 2800 * ms, 5 * time.Second},
+		{2 * time.Second, 3 * time.Second, 5 * time.Second},
+	} {
+		path := new(flowPathConn)
+		path.grantRTT.Store(int64(tc.rtt))
+		if a, b := path.probeWindow(); a != tc.delay || b != tc.budget {
+			t.Fatalf("grant %s: got delay %s, budget %s", tc.rtt, a, b)
+		}
+		path.serving.Add(1)
+		if a, b := path.probeWindow(); a != 3*time.Second || b != 5*time.Second {
+			t.Fatal("shortened the window with active traffic")
+		}
+	}
+}
+
+func TestNewStreamSurvivesAcceleratedProbeExpiry(t *testing.T) {
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://example.test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &flowProbe{accelerated: true, pending: map[*http.Request]struct{}{req: {}}}
+	path := &flowPathConn{probe: p}
+	path.serving.Add(1)
+	if path.finishProbe(p, true) || path.probe != nil {
+		t.Fatal("fast probe displaced a newly established stream")
+	}
+}
+
+// A temporary pause longer than the fast timeout must not tear down an
+// established stream. Delay whole server writes without losing TLS bytes.
+func TestBusyPathSurvivesBriefOutage(t *testing.T) {
+	t.Parallel()
+	listener := &silentListener{Listener: listenTest(t)}
+	f := fixtureOn(t, listener, 8, nil)
+	f.check(t)
+	old := startFlow(t.Context(), f.client, true)
+	defer old.Close()
+	if err := roundTrip(old, 64); err != nil {
+		t.Fatal(err)
+	}
+	resume := make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	listener.pause.Store(&resume)
+	second := startFlow(t.Context(), f.client, false)
+	defer second.Close()
+	start := time.Now()
+	timer := time.AfterFunc(4500*time.Millisecond, release)
+	defer timer.Stop()
+	if err := roundTrip(second, 128); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) < 4500*time.Millisecond {
+		t.Fatal("response escaped pause")
+	}
+	if err := roundTrip(old, 128); err != nil {
+		t.Fatal(err)
+	}
+	if f.handshakes.Load() != 1 || f.dials.Load() != 2 {
+		t.Fatal("reconnected or retried a submitted request")
 	}
 }
