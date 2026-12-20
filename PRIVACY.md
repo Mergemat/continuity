@@ -34,8 +34,8 @@ browser's. [TLS 1.3 has limits against traffic analysis](https://www.rfc-editor.
 carries all proxied flows on one HTTP/2 request. It batches small writes and adds
 bounded random padding before encryption. Size distributions can still reveal
 patterns. It retains up to 4 MiB or 8,192 records of unencrypted data per peer
-in memory to recover from short interruptions. History expires after 15 seconds
-without writes. The legacy checker's padding options are separate.
+in memory to recover from short interruptions. Each record expires within
+15 seconds even during continuous transfers. The legacy checker's padding options are separate.
 
 With Exchange, during a slow download the core can request a short sample from the same
 gateway over a second transport. The extra traffic and timing are visible

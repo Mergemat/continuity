@@ -71,7 +71,7 @@ func New(ctx context.Context, admit Admit) *Session {
 // receipt before accepting the new connection. Run or Release must follow.
 type Binding struct {
 	s       *Session
-	pending [][]byte
+	pending int
 }
 
 func (s *Session) Bind(received uint64) *Binding {
@@ -122,21 +122,31 @@ func (a *Binding) Run(ctx context.Context, l Link) {
 	}
 	workers.Go(func() {
 		defer cancel()
-		if err := s.read(physical, l.Reader); errors.Is(err, errFrame) {
+		if err := s.read(physical, l.Reader, watch); errors.Is(err, errFrame) {
 			s.cancel()
 		}
 	})
 	workers.Go(func() {
 		defer cancel()
-		if len(a.pending) != 0 {
-			watch.sent(s)
-		}
-		for _, b := range a.pending {
-			if physical.Err() != nil || writeAll(l.Writer, b) != nil {
-				return
+		if a.pending > 0 {
+			watch.arm(s)
+			var scratch [maxRecord]byte
+			for ; a.pending > 0; a.pending-- {
+				if physical.Err() != nil {
+					return
+				}
+				b := s.history.replay(a.pending, scratch[:])
+				if b == nil {
+					s.cancel()
+					return
+				}
+				err := writeAll(l.Writer, b)
+				clear(b)
+				if err != nil {
+					return
+				}
 			}
 		}
-		a.pending = nil
 		s.write(physical, l.Writer, watch)
 	})
 	<-physical.Done()
@@ -301,13 +311,14 @@ func (s *Session) dispatch(m frame) error {
 	return nil
 }
 
-func (s *Session) read(ctx context.Context, r io.Reader) error {
+func (s *Session) read(ctx context.Context, r io.Reader, watch *progress) error {
 	buf := make([]byte, maxRecord)
 	for ctx.Err() == nil {
 		b, err := readRecord(r, buf)
 		if err != nil {
 			return err
 		}
+		payload := 0
 		for len(b) > 0 {
 			f, rest, err := nextFrame(b)
 			if err != nil {
@@ -316,9 +327,13 @@ func (s *Session) read(ctx context.Context, r io.Reader) error {
 			if err = s.dispatch(f); err != nil {
 				return err
 			}
+			if f.kind == data {
+				payload += len(f.payload)
+			}
 			b = rest
 		}
 		s.received.Add(1)
+		watch.download(s, payload)
 	}
 	return ctx.Err()
 }
@@ -377,7 +392,7 @@ func (s *Session) write(ctx context.Context, w io.Writer, watch *progress) error
 		// entire record, part of it or nothing. Only the peer can say.
 		s.history.add(b)
 		if hasData {
-			watch.sent(s)
+			watch.arm(s)
 		}
 		if err := writeAll(w, b); err != nil {
 			return err

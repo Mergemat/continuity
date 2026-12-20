@@ -556,3 +556,50 @@ func TestSessionSilentLoss(t *testing.T) {
 		t.Fatal("unexpected redial or duplicate destination")
 	}
 }
+
+// No application write follows the initial request. A busy one-way transfer
+// must recover even if the broken TCP path never reports an error.
+func TestSessionSilentDownload(t *testing.T) {
+	if testing.Short() {
+		t.Skip("uses the real quiet period")
+	}
+	source, destination := net.Pipe()
+	defer source.Close()
+	defer destination.Close()
+	var dials atomic.Int64
+	lab := sessionFixture(t, func(p *Policy) {
+		p.Dial = func(context.Context, string) (exchange.Endpoint, error) {
+			dials.Add(1)
+			return pipe{destination}, nil
+		}
+	}, nil)
+	n := lab.client(t)
+	sessionCheck(t, n)
+	a, b := net.Pipe()
+	defer a.Close()
+	until := time.Now().Add(8 * time.Second)
+	a.SetDeadline(until)
+	source.SetDeadline(until)
+	go n.TCP(t.Context(), pipe{b}, testTarget)
+	transfer := func(size int) {
+		t.Helper()
+		payload := make([]byte, size)
+		rand.Read(payload)
+		sent := make(chan error, 1)
+		go func() { _, err := source.Write(payload); sent <- err }()
+		got := make([]byte, size)
+		if _, err := io.ReadFull(a, got); err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("download failed after a silent stall: %v", err)
+		}
+		if err := <-sent; err != nil {
+			t.Fatal(err)
+		}
+	}
+	transfer(320 << 10)
+	lab.meter.last.Load().silent.Store(true)
+	transfer(128 << 10)
+	transfer(32)
+	if lab.meter.tcp.Load() != 2 || dials.Load() != 1 || lab.meter.packets.Load() != 0 {
+		t.Fatal("expected one replacement, same destination")
+	}
+}

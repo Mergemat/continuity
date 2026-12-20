@@ -44,8 +44,9 @@ many records are full. Padding cannot hide the gateway address, traffic
 volume, burst timing or handshake characteristics. [See privacy limits](PRIVACY.md).
 
 No periodic application traffic is needed for an idle tunnel. An unanswered
-write can trigger one encrypted check. Operating systems can still send TCP
-control packets. A lost TCP segment can briefly delay every flow, including
+write or a pause after at least 128 KiB of incoming data in a burst can
+trigger one encrypted check. Its reply never triggers another check. The
+OS can still send TCP control packets. A lost segment can delay all flows, including
 UDP. A change of network interface can require a full reconnect. Use Exchange
 when live handoff matters.
 
@@ -57,8 +58,9 @@ requires the same device, session handle and permissions. Only one reader
 and writer can own a session at once. A confirmed destination stays open.
 
 Each peer retains up to 4 MiB or 8,192 records of **unencrypted application
-data in memory** for replay, whichever limit comes first. The history is
-released after 15 seconds without writes or on shutdown. A disconnected
+data in memory** for replay, whichever limit comes first. Each record
+expires within 15 seconds, even while more data arrives. On reconnect,
+each peer clears the records the other has acknowledged. A disconnected
 gateway session lives for up to 15 seconds. A missing prefix, changed
 permissions, expired state or a gateway restart can end the affected flows.
 The client never tries to reconstruct a lost connection by opening the
