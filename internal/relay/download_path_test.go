@@ -380,3 +380,30 @@ func TestDownloadStartupTrain(t *testing.T) {
 		})
 	}
 }
+
+func TestDownloadBodyGapBudget(t *testing.T) {
+	// Put the gap across the end of the ring. None of the outstanding
+	// slots may be treated as received by a partial repair.
+	f := downloadFlight{path: &downloadPath{history: true}, base: 127, next: 127 + 3 + groupWidth, outstanding: 3, slots: make([]downloadSegment, 64)}
+	f.slot(f.base).repairs = 3
+	for id := f.base + 3; id < f.next; id++ {
+		f.slot(id).received = true
+	}
+	if f.bodyGap(3) != 3 || f.bodyGap(2) != 0 || f.bodyGap(0) != 0 {
+		t.Fatal("incorrect remaining repair budget")
+	}
+	f.next--
+	if f.bodyGap(ackBatch) != 0 {
+		t.Fatal("bridged without enough later receipts")
+	}
+	f.next++
+	f.path.history = false
+	if f.bodyGap(ackBatch) != 0 {
+		t.Fatal("bridged without extended history")
+	}
+	f.path.history = true
+	f.slot(f.base).repairs--
+	if f.bodyGap(ackBatch) != 0 {
+		t.Fatal("skipped remaining datagram repair")
+	}
+}

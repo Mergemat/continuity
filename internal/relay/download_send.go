@@ -289,6 +289,23 @@ func (f *downloadFlight) nextRepair() *downloadSegment {
 	return nil
 }
 
+// A partial fill that stops at another gap cannot advance the
+// cumulative ACK. Only bridge complete runs followed by a receipt.
+// Larger blackouts keep the existing paced backlog recovery.
+func (f *downloadFlight) bodyGap(budget int) int {
+	if !f.path.history || f.base <= stripePrefix || f.outstanding > 64 ||
+		int(f.next-f.base)-f.outstanding < groupWidth ||
+		f.slot(f.base).received || f.slot(f.base).repairs < 3 {
+		return 0
+	}
+	for count := 1; count <= budget; count++ {
+		if f.slot(f.base + uint64(count)).received {
+			return count
+		}
+	}
+	return 0
+}
+
 // A TLS fill releases network credit without signalling UDP delivery.
 // Keep the slot until the receiver acknowledges the contiguous prefix.
 func (f *downloadFlight) fill(id uint64, stream func(uint64, []byte) error) error {
@@ -442,6 +459,7 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 	// counter alone as proof. Ignore duplicate ACKs after switching.
 	var probe uint64
 	var bridged bool
+	var bodyFills int
 	// A TLS write that exhausts the queue budget can trigger a fresh
 	// numbered copy. Retry once only after another stall and expiry of
 	// the first receipt window. Never cycle after successful recovery.
@@ -777,6 +795,19 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 					return err
 				}
 				bridged = true
+				continue
+			}
+			// Substantial selective feedback beyond a body gap means the
+			// datagram path is still working. Fill only the missing run,
+			// retaining its slots until the receiver confirms the prefix.
+			// Limit the extra ordered work to one ACK batch per transfer.
+			if count := f.bodyGap(ackBatch - bodyFills); count != 0 {
+				for id := f.base; id < f.base+uint64(count); id++ {
+					if err := f.fill(id, stream); err != nil {
+						return err
+					}
+					bodyFills++
+				}
 				continue
 			}
 			if !partial && !oldest.received && oldest.repairs < 3 && f.srtt > 0 {

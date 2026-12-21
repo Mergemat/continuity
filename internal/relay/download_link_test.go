@@ -1123,3 +1123,75 @@ func TestDownloadTerminalGap(t *testing.T) {
 		}
 	})
 }
+
+// A few missing body records can hold back hundreds of later receipts.
+// Keep the next part of the response on UDP even if all retries vanish.
+func TestDownloadBodyGaps(t *testing.T) {
+	state := downloadTLS(t)
+	for _, gaps := range []int{1, 3, ackBatch} {
+		t.Run(fmt.Sprint(gaps), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var sink downloadSink
+				path := downloadPath{expanded: true, history: true}
+				down := downloadLink{mbps: 100, delay: 37500 * time.Microsecond}
+				token := [16]byte{120}
+				s, r, stop := downloadPeers(t, state, token, &path, &down, &sink)
+				defer stop()
+				observer, err := newDatagram(state, token, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				send := s.pipe.link.send
+				lost := 0
+				s.pipe.link.send = func(p []byte) error {
+					v, ok := observer.open(bytes.Clone(p))
+					if !ok {
+						t.Fatal("bad record")
+					}
+					id := binary.BigEndian.Uint64(v[streamPrefix:])
+					if id&parityBit != 0 {
+						return nil
+					}
+					if id >= 91 && id < 91+uint64(gaps) {
+						lost++
+						return nil
+					}
+					return send(p)
+				}
+				start := time.Now()
+				blocks := make(chan *downloadBlock, 64)
+				var want bytes.Buffer
+				var rest []*downloadBlock
+				for i := range cap(blocks) {
+					b := new(downloadBlock)
+					b.n = copy(b.data[:], bytes.Repeat([]byte{byte(i)}, 12*downloadPayload))
+					want.Write(b.data[:b.n])
+					if i == cap(blocks)-1 {
+						b.err = io.EOF
+					}
+					if i < 16 {
+						blocks <- b
+					} else {
+						rest = append(rest, b)
+					}
+				}
+				time.AfterFunc(1500*time.Millisecond, func() {
+					for _, b := range rest {
+						blocks <- b
+					}
+				})
+				ordered := 0
+				err = s.transfer(t.Context(), blocks, make(chan *downloadBlock, cap(blocks)), func(id uint64, p []byte) error {
+					ordered += len(p)
+					time.Sleep(time.Duration(len(p)) * time.Millisecond / 50)
+					_, err := r.Write(append(binary.BigEndian.AppendUint64(nil, id), p...))
+					return err
+				})
+				t.Log("elapsed", sink.end.Sub(start), "TLS bytes", ordered, "drops", lost)
+				if err != nil || !bytes.Equal(sink.Bytes(), want.Bytes()) || lost < gaps*3 || ordered != gaps*downloadPayload || path.flight != 0 || path.extensions.Load() != 0 || !path.resume.IsZero() || sink.end.Sub(start) > 3*time.Second {
+					t.Fatal(err, sink.Len(), path.flight, path.resume)
+				}
+			})
+		})
+	}
+}
