@@ -3,11 +3,13 @@ package relay
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -24,6 +26,24 @@ func udpLoopback(t *testing.T, addr string) *net.UDPConn {
 	return s
 }
 
+// An ephemeral TCP port can already belong to a different UDP
+// socket. Keep both listeners reserved together for the entire test.
+func listenPair(t *testing.T) (*net.TCPListener, *net.UDPConn) {
+	t.Helper()
+	for attempt := 0; ; attempt++ {
+		tcp := listenTest(t)
+		udp, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(tcp.Addr().(*net.TCPAddr).AddrPort()))
+		if err == nil {
+			t.Cleanup(func() { udp.Close() })
+			return tcp, udp
+		}
+		tcp.Close()
+		if attempt >= 7 || !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatal(err)
+		}
+	}
+}
+
 // Give the test control over UDP loss separately from the TLS listener.
 type udpPath struct {
 	probes   atomic.Int64
@@ -37,9 +57,10 @@ type udpPath struct {
 
 func datagramFixture(t *testing.T, blocked bool, downloads bool) (*fixture, *silentListener, *udpPath, *datagramHub) {
 	t.Helper()
-	tcp := &silentListener{Listener: listenTest(t)}
+	ln, proxy := listenPair(t)
+	tcp := &silentListener{Listener: ln}
 	hub := &datagramHub{packets: true, socket: udpLoopback(t, "127.0.0.1:0"), downloads: downloads}
-	proxy := udpLoopback(t, tcp.Addr().String())
+
 	server := hub.socket.LocalAddr().(*net.UDPAddr).AddrPort()
 	path := new(udpPath)
 	path.blocked.Store(blocked)
@@ -289,8 +310,8 @@ func TestDatagramDelivery(t *testing.T) {
 
 func TestDatagramParallel(t *testing.T) {
 	t.Parallel()
-	ln := listenTest(t)
-	hub := &datagramHub{packets: true, socket: udpLoopback(t, ln.Addr().String())}
+	ln, udp := listenPair(t)
+	hub := &datagramHub{packets: true, socket: udp}
 	f := fixtureWithHub(t, ln, 32, nil, nil, hub)
 	f.check(t)
 	results := make(chan error, 16)

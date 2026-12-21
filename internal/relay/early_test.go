@@ -58,8 +58,9 @@ func (l *heldReplies) release(t *testing.T) {
 
 func delayedFixture(t *testing.T) (*fixture, *heldReplies) {
 	t.Helper()
-	l := &heldReplies{Listener: listenTest(t)}
-	hub := &datagramHub{socket: udpLoopback(t, l.Addr().String()), downloads: true}
+	ln, udp := listenPair(t)
+	l := &heldReplies{Listener: ln}
+	hub := &datagramHub{socket: udp, downloads: true}
 	f := fixtureWithHub(t, l, 16, nil, nil, hub)
 	f.check(t)
 	d := f.client.flow.live.downloads

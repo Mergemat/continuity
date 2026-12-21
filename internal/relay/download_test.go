@@ -97,8 +97,8 @@ func TestDownloadHalfClose(t *testing.T) {
 	for _, reverse := range []bool{false, true} {
 		a, client := tcpPair(t)
 		server, b := tcpPair(t)
-		ln := listenTest(t)
-		hub := &datagramHub{socket: udpLoopback(t, ln.Addr().String()), downloads: true}
+		ln, udp := listenPair(t)
+		hub := &datagramHub{socket: udp, downloads: true}
 		f := fixtureWithHub(t, ln, 4, func(context.Context, netip.AddrPort, bool) (io.ReadWriteCloser, error) { return server, nil }, nil, hub)
 		f.check(t)
 		go f.client.TCP(t.Context(), client, testTarget)
