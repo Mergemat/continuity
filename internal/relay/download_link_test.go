@@ -464,7 +464,7 @@ func TestDownloadPartialOpeningBudget(t *testing.T) {
 // original. Deliver every repair so a timeout alone cannot end the test.
 func TestDownloadSustainedRepairs(t *testing.T) {
 	state := downloadTLS(t)
-	for _, mode := range []string{"healthy-tls", "slow-tls", "slow-flushes", "lost-probe", "lost-first", "second-burst", "progress", "stale-validation", "second-stall", "slower-udp"} {
+	for _, mode := range []string{"healthy-tls", "slow-tls", "slow-flushes", "lost-probe", "lost-first", "second-burst", "progress", "stale-validation", "second-stall", "slower-udp", "busy", "blocked"} {
 		t.Run(mode, func(t *testing.T) { checkFallback(t, state, mode) })
 	}
 }
@@ -505,6 +505,11 @@ func checkFallback(t *testing.T, state *tls.ConnectionState, mode string) {
 			}
 			if fallback {
 				packetsAfterFallback++
+				if mode == "blocked" && packetsAfterFallback <= 2 {
+					down.delay = 120 * time.Millisecond
+				} else if mode == "blocked" {
+					down.delay = rtt / 2
+				}
 				if mode == "lost-probe" || mode == "lost-first" && packetsAfterFallback == 1 {
 					return nil
 				}
@@ -537,8 +542,18 @@ func checkFallback(t *testing.T, state *tls.ConnectionState, mode string) {
 		err = sender.transfer(t.Context(), blocks, make(chan *downloadBlock, cap(blocks)), func(id uint64, p []byte) error {
 			tlsBytes += len(p)
 			if len(p) > 0 {
+				if !fallback && mode == "busy" {
+					// A concurrent transfer owns the path during the first two slow writes.
+					if c, wait := shared.reserve(time.Now()); c != nil || wait != 0 {
+						t.Fatal("no credit for concurrent stream")
+					}
+					time.AfterFunc(1500*time.Millisecond, func() { shared.abandon(1, false) })
+				}
 				fallback = true
-				if mode == "slow-flushes" {
+				if mode == "blocked" {
+					// A full ordered write takes longer than the receipt deadline.
+					time.Sleep(time.Duration(len(p)) * time.Millisecond / 14)
+				} else if mode == "slow-flushes" {
 					// Each write takes under 250 ms. Two adjacent writes exceed it.
 					time.Sleep(time.Duration(len(p)) * time.Millisecond / 100)
 				} else if mode != "healthy-tls" {
@@ -553,7 +568,7 @@ func checkFallback(t *testing.T, state *tls.ConnectionState, mode string) {
 		}
 		t.Log("elapsed", time.Since(start), "ordered", tlsBytes, "packets", packetsAfterFallback)
 		switch mode {
-		case "slow-tls", "second-burst", "progress", "lost-first", "slow-flushes":
+		case "slow-tls", "busy", "blocked", "second-burst", "progress", "lost-first", "slow-flushes":
 			if packetsAfterFallback < 2 || tlsBytes >= want.Len()/2 || time.Since(start) > 5*time.Second {
 				t.Fatal(packetsAfterFallback, tlsBytes, time.Since(start))
 			}

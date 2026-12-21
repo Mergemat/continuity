@@ -591,10 +591,13 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 				if f.link == nil {
 					n := len(data)
 					if slowWrite {
-						attempts++
-						slowWrite, watchFallback = false, attempts < 2
+						slowWrite = false
 						now := time.Now()
+						// A competing stream may own the path during both
+						// stalls. Only charge checks we actually attempt.
 						if s.path.reserveOpeningRetry(now, 0, 1) {
+							attempts++
+							watchFallback = attempts < 2
 							// The same numbered bytes travel on TLS even if the
 							// probe is lost. Only an authenticated UDP receipt
 							// for this previously unsent ID can reopen the path.
@@ -606,6 +609,13 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 								probe, until, acks = f.next, now.Add(time.Second), s.acks
 							}
 						}
+					}
+					// A large write at the observed TLS rate could block
+					// past the check deadline. Poll feedback between
+					// smaller writes until the receipt window closes.
+					if probe != 0 && rate.ordered != 0 && time.Now().Before(until) {
+						budget := int(rate.ordered * uint64(maxYield) / uint64(time.Second))
+						n = min(n, max(downloadPayload, budget))
 					}
 					var start time.Time
 					if watchFallback {
