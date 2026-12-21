@@ -430,3 +430,20 @@ func TestSharedOpeningRetry(t *testing.T) {
 		t.Fatal("changed legacy feedback behavior")
 	}
 }
+
+func TestRecoveryRequiresContiguousProgress(t *testing.T) {
+	now := time.Now()
+	r := recoveryRate{start: now, ordered: 50000}
+	if r.faster(now.Add(maxYield/2), 24000) {
+		t.Fatal("sampled a partial interval")
+	}
+	if !r.faster(now.Add(maxYield), 24000) {
+		t.Fatal("ignored faster delivery")
+	}
+	if r.faster(now.Add(2*maxYield), 24000) {
+		t.Fatal("stale delivery hid a stall")
+	}
+	if r.faster(now.Add(3*maxYield), 36500) {
+		t.Fatal("equal delivery was treated as faster")
+	}
+}

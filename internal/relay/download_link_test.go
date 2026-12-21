@@ -464,7 +464,7 @@ func TestDownloadPartialOpeningBudget(t *testing.T) {
 // original. Deliver every repair so a timeout alone cannot end the test.
 func TestDownloadSustainedRepairs(t *testing.T) {
 	state := downloadTLS(t)
-	for _, mode := range []string{"healthy-tls", "slow-tls", "slow-flushes", "lost-probe", "lost-first", "second-burst", "stale-validation", "second-stall"} {
+	for _, mode := range []string{"healthy-tls", "slow-tls", "slow-flushes", "lost-probe", "lost-first", "second-burst", "progress", "stale-validation", "second-stall", "slower-udp"} {
 		t.Run(mode, func(t *testing.T) { checkFallback(t, state, mode) })
 	}
 }
@@ -493,6 +493,7 @@ func checkFallback(t *testing.T, state *tls.ConnectionState, mode string) {
 		lost := map[uint64]int{}
 		var fallback bool
 		packetsAfterFallback := 0
+		persistent := mode == "second-stall" || mode == "slower-udp"
 		sender.pipe.link.send = func(p []byte) error {
 			v, ok := observer.open(bytes.Clone(p))
 			if !ok {
@@ -508,11 +509,14 @@ func checkFallback(t *testing.T, state *tls.ConnectionState, mode string) {
 					return nil
 				}
 				// Isolate a second loss episode after a successful probe.
-				if (mode == "second-stall" || mode == "second-burst") && packetsAfterFallback == 1 {
+				if (persistent || mode == "second-burst" || mode == "progress") && packetsAfterFallback == 1 {
+					if mode == "slower-udp" {
+						down.delay = 3 * rtt
+					}
 					return send(p)
 				}
 			}
-			if (id <= groupWidth || mode == "second-burst" && id <= 100 || mode == "second-stall" || mode == "healthy-tls") && id%2 == 0 && (lost[id] == 0 || id <= 4 && lost[id] == 1) {
+			if (id <= groupWidth || mode == "second-burst" && id <= 100 || mode == "progress" && id <= 180 || persistent || mode == "healthy-tls") && id%2 == 0 && (lost[id] == 0 || id <= 4 && lost[id] == 1) {
 				lost[id]++
 				return nil
 			}
@@ -547,12 +551,18 @@ func checkFallback(t *testing.T, state *tls.ConnectionState, mode string) {
 		if err != nil || !bytes.Equal(want.Bytes(), sink.Bytes()) || !fallback || shared.flight != 0 || shared.extensions.Load() != 0 {
 			t.Fatal(err, sink.Len(), tlsBytes, shared.flight)
 		}
+		t.Log("elapsed", time.Since(start), "ordered", tlsBytes, "packets", packetsAfterFallback)
 		switch mode {
-		case "slow-tls", "second-burst", "lost-first", "slow-flushes":
+		case "slow-tls", "second-burst", "progress", "lost-first", "slow-flushes":
 			if packetsAfterFallback < 2 || tlsBytes >= want.Len()/2 || time.Since(start) > 5*time.Second {
 				t.Fatal(packetsAfterFallback, tlsBytes, time.Since(start))
 			}
 		case "second-stall":
+			// Even persistent repair traffic delivers faster than 50 kB/s here.
+			if packetsAfterFallback < 2 || tlsBytes >= want.Len()/2 || time.Since(start) > 6*time.Second {
+				t.Fatal(packetsAfterFallback, tlsBytes, time.Since(start))
+			}
+		case "slower-udp":
 			if packetsAfterFallback < 2 || tlsBytes < want.Len()/2 {
 				t.Fatal(packetsAfterFallback, tlsBytes)
 			}

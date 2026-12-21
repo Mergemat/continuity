@@ -68,6 +68,7 @@ type downloadFlight struct {
 	confirmed       uint64
 	repaired        uint64
 	highestRepaired uint64
+	deliveredBytes  uint64
 	path            *downloadPath
 	srtt, variation time.Duration
 }
@@ -243,6 +244,7 @@ func (f *downloadFlight) acknowledge(a downloadAck) {
 		}
 	}
 	for f.base <= a.delivered {
+		f.deliveredBytes += uint64(len(f.slot(f.base).data) - downloadPrefix)
 		f.received(f.base, 0)
 		f.base++
 	}
@@ -375,15 +377,39 @@ type fallbackWrites struct {
 	bytes   int
 }
 
-func (w *fallbackWrites) slow(n int, elapsed time.Duration) bool {
+func (w *fallbackWrites) slowRate(n int, elapsed time.Duration) uint64 {
 	w.blocked += elapsed
 	w.bytes += n
 	if w.blocked < maxYield && w.bytes < initialBurst {
+		return 0
+	}
+	sample := *w
+	*w = fallbackWrites{}
+	if elapsed >= maxYield || sample.blocked >= maxYield && sample.bytes <= initialBurst {
+		return uint64(sample.bytes) * uint64(time.Second) / uint64(sample.blocked)
+	}
+	return 0
+}
+
+// After a slow ordered write, compare useful delivery rather than the
+// raw count of repaired packets. Sample only contiguous bytes and expire
+// old progress even if the receiver keeps acknowledging later packets.
+type recoveryRate struct {
+	ordered, delivered uint64
+	start              time.Time
+	healthy            bool
+}
+
+func (r *recoveryRate) faster(now time.Time, delivered uint64) bool {
+	if r.start.IsZero() {
 		return false
 	}
-	slow := elapsed >= maxYield || w.blocked >= maxYield && w.bytes <= initialBurst
-	*w = fallbackWrites{}
-	return slow
+	if dt := now.Sub(r.start); dt >= maxYield {
+		rate := (delivered - r.delivered) * uint64(time.Second) / uint64(dt)
+		r.start, r.delivered = now, delivered
+		r.healthy = rate > r.ordered
+	}
+	return r.healthy
 }
 
 type downloadBlock struct {
@@ -473,6 +499,7 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 	// the first receipt window. Never cycle after successful recovery.
 	var watchFallback, slowWrite bool
 	var writes fallbackWrites
+	var rate recoveryRate
 	var attempts int
 	var until, recoveredUntil, openingDeadline time.Time
 	feedback := func(a downloadAck) {
@@ -482,6 +509,7 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 				probe = 0
 			} else if a.seen == probe {
 				recoveredUntil = a.at.Add(time.Second)
+				rate.start, rate.delivered = time.Now(), f.deliveredBytes
 				f.link = &s.pipe
 				watchFallback, slowWrite = false, false
 				probe = 0
@@ -533,7 +561,8 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 		if attempts != 0 && time.Now().Before(recoveredUntil) {
 			samples *= 4
 		}
-		if f.link != nil && f.path.history && f.confirmed >= samples && f.repaired*3 >= f.confirmed &&
+		progress := rate.ordered != 0 && f.link != nil && rate.faster(time.Now(), f.deliveredBytes)
+		if !progress && f.link != nil && f.path.history && f.confirmed >= samples && f.repaired*3 >= f.confirmed &&
 			f.base <= f.highestRepaired+initialWindow && f.path.current() <= 2*initialWindow {
 			if err := fallback(); err != nil {
 				return err
@@ -585,8 +614,11 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 					if err := stream(f.next, data[:n]); err != nil {
 						return err
 					}
-					if watchFallback && writes.slow(n, time.Since(start)) && !time.Now().Before(until) {
-						slowWrite = true
+					if watchFallback {
+						if measured := writes.slowRate(n, time.Since(start)); measured > 0 && !time.Now().Before(until) {
+							rate.ordered = measured
+							slowWrite = true
+						}
 					}
 					f.next++
 					f.base = f.next
