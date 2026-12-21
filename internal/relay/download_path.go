@@ -149,6 +149,12 @@ func (p *downloadPath) abandon(n int, stalled bool) {
 	p.release(n)
 }
 
+// The first delay that can shrink the window must also be eligible
+// for a baseline update once the path settles.
+func (p *downloadPath) delayLimit() time.Duration {
+	return p.base + p.base/4 + 5*time.Millisecond
+}
+
 // Treat an isolated reordering event differently from a round of sustained
 // loss. Use the minimum sample in the round to avoid reacting to ACK bursts.
 func (p *downloadPath) delivered(elapsed time.Duration, repaired bool) {
@@ -180,7 +186,13 @@ func (p *downloadPath) delivered(elapsed time.Duration, repaired bool) {
 		// replacing the stale minimum. A faster path still wins immediately.
 		if p.expanded && p.best > 0 {
 			floor := min(p.best, previous)
-			if floor > p.base+32*time.Millisecond && p.repairs*8 < p.round && p.best <= previous+8*time.Millisecond {
+			shift := floor > p.base+32*time.Millisecond && p.best <= previous+8*time.Millisecond
+			// A smaller shift can still reduce credit every round. Only
+			// relearn it when the cuts have left less than one baseline
+			// RTT of paced data in flight and the two minima agree.
+			plateau := floor > p.delayLimit() && (p.best-previous).Abs() <= time.Millisecond &&
+				p.spacing > 0 && p.window < int(p.base/p.spacing)
+			if (shift || plateau) && p.repairs*8 < p.round {
 				p.base = floor
 				p.shifted = true
 			}
@@ -195,7 +207,7 @@ func (p *downloadPath) delivered(elapsed time.Duration, repaired bool) {
 		case p.repairs*4 >= p.round || p.best > p.base+p.base/2+10*time.Millisecond:
 			p.windowCut = time.Now()
 			p.window = max(initialWindow, p.window*7/10)
-		case p.repairs*5 >= p.round || p.best > p.base+p.base/4+5*time.Millisecond:
+		case p.repairs*5 >= p.round || p.best > p.delayLimit():
 			p.windowCut = time.Now()
 			p.window = max(initialWindow, p.window*9/10)
 		default:

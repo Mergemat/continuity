@@ -531,3 +531,32 @@ func TestBodyGapWithLimitedFeedback(t *testing.T) {
 		}
 	}
 }
+
+// A mild delay increase also occurs when the sender fills a queue.
+// Retain the congestion response without evidence of a settled path.
+func TestDownloadDelayLimit(t *testing.T) {
+	const base = 75 * time.Millisecond
+	for _, tc := range []struct {
+		name              string
+		spacing, previous time.Duration
+		repairs           int
+	}{
+		{"first-round", time.Millisecond, base, 0},
+		{"still-rising", time.Millisecond, 97 * time.Millisecond, 0},
+		{"draining", time.Millisecond, 106 * time.Millisecond, 0},
+		{"unknown-rate", 0, 100 * time.Millisecond, 0},
+		{"full-pipe", 2 * time.Millisecond, 100 * time.Millisecond, 0},
+		{"loss", time.Millisecond, 100 * time.Millisecond, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := downloadPath{expanded: true, history: true, base: base, window: 40, flight: 40,
+				spacing: tc.spacing, previous: tc.previous}
+			for i := range 40 {
+				p.delivered(100*time.Millisecond, i < tc.repairs)
+			}
+			if p.base != base || p.window != 36 || p.shifted {
+				t.Fatal("expected delay backoff", p.base, p.window, p.shifted)
+			}
+		})
+	}
+}

@@ -402,6 +402,39 @@ func TestDownloadDelayShift(t *testing.T) {
 	})
 }
 
+// Keep capacity constant as the path settles 25 ms above its previous
+// minimum. At 75 ms this is enough to cut credit, but less than 32 ms.
+// Reuse the session long enough to expose repeated reductions.
+func TestDownloadModestDelayShift(t *testing.T) {
+	state := downloadTLS(t)
+	body := bytes.Repeat([]byte("abcdefgh"), 500000)
+	for _, lost := range []int{0, 8} {
+		t.Run(fmt.Sprintf("loss%d", lost), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := downloadPath{expanded: true, history: true}
+				for pass := range 9 {
+					rtt := 100 * time.Millisecond
+					down := downloadLink{mbps: 200, lossStart: 63, lossCount: lost}
+					if pass < 2 {
+						rtt = 75 * time.Millisecond
+						down.lossCount = 0
+					}
+					down.delay = rtt / 2
+					elapsed := runDownload(t, state, [16]byte{128, byte(lost), byte(pass)}, &p, &down, body)
+					t.Logf("pass=%d RTT=%v body=%.3fms dropped=%d window=%d base=%v",
+						pass+1, rtt, elapsed.Seconds()*1000, down.dropped, p.current(), p.base)
+					if p.flight != 0 || p.extensions.Load() != 0 || (down.dropped > 0) != (down.lossCount > 0) {
+						t.Fatalf("unexpected drops or retained credit: %d %d %d", down.dropped, p.flight, p.extensions.Load())
+					}
+					if pass >= 3 && elapsed > time.Second || pass == 8 && p.base < rtt {
+						t.Errorf("stable delay kept reducing the window: %v, base %v", elapsed, p.base)
+					}
+				}
+			})
+		})
+	}
+}
+
 // A noisy opening on ISIF left a 1,302 microsecond pacing interval.
 // Show that the same stream can recover without a new connection,
 // while a genuinely limited path keeps its original rate.
