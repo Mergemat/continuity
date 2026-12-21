@@ -15,6 +15,18 @@ func (path *flowPathConn) repliedLocked() {
 	}
 }
 
+// Sample only the initial traffic on the outer socket. A slow origin
+// alone cannot retire a gateway, and connection-lifetime counters
+// cannot justify a later refresh based on an old incident.
+func (path *flowPathConn) noteDelivery(elapsed time.Duration) {
+	if path.impaired == nil || elapsed < recoveryBudget/2 || time.Since(path.admitted) >= sessionIdle || !path.impaired() {
+		return
+	}
+	path.mu.Lock()
+	path.slowAt = time.Now()
+	path.mu.Unlock()
+}
+
 // Only a new, unsubmitted OPEN can trigger replacement. The caller
 // holds f.gate so a burst of requests shares one decision. The health
 // check and existing traffic never need the gate to report progress.

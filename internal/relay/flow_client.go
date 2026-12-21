@@ -26,6 +26,8 @@ const (
 )
 
 type flowPathConn struct {
+	impaired   func() bool
+	admitted   time.Time
 	checks     int // Active grant checks, under flowClient.gate.
 	downloads  *downloadClient
 	h          *http.ClientConn
@@ -39,6 +41,7 @@ type flowPathConn struct {
 	slowAt     time.Time
 	activeSlow atomic.Pointer[downloadReceiver]
 	grantRTT   atomic.Int64
+	setupFloor time.Duration // Shortest of TCP, TLS and initial grant, before publication.
 	serving    atomic.Int64
 	users      int // Application owners from selection through shutdown, under flowClient.gate.
 }
@@ -119,13 +122,17 @@ func (n *Native) dialFlow(ctx context.Context, addr netip.AddrPort) (*flowPathCo
 	firstConnect := n.grant.Load() == nil && len(n.flow.addresses) == 1
 	// Let net/http construct its standard HTTPS protocol offer. Admission
 	// still requires the pinned TLS 1.3 peer and negotiated h2, before data.
+	started := time.Now()
+	var connected time.Time
 	tr := http.Transport{
 		ForceAttemptHTTP2: true,
 		TLSClientConfig:   cfg,
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 			c, err := dialGateway(ctx, d, network, address, firstConnect)
 			if err == nil {
+				connected = time.Now()
 				path.upload = uploadBacklog(c)
+				path.impaired = observeDelivery(c)
 			}
 			return c, err
 		},
@@ -141,15 +148,62 @@ func (n *Native) dialFlow(ctx context.Context, addr netip.AddrPort) (*flowPathCo
 	if err != nil {
 		return nil, err
 	}
+	secured := time.Now()
 	path.h = h
 	if err := n.checkGrant(ctx, path); err != nil {
 		h.Close()
 		return nil, err
 	}
+	path.admitted = time.Now()
+	path.setupFloor = min(connected.Sub(started), secured.Sub(connected), time.Duration(path.grantRTT.Load()))
 	if path.upload != nil {
 		path.upload.minWait = time.Duration(path.grantRTT.Load())
 	}
 	return path, nil
+}
+
+// A cold dial requires three round trips. A slow but consistent
+// long-distance route does not justify spending another handshake.
+func startupBudget(elapsed, floor time.Duration) time.Duration {
+	if floor <= 0 || elapsed <= max(secondConnectDelay, 6*floor) {
+		return 0
+	}
+	return min(time.Second, elapsed*2/3)
+}
+
+// The gate is held and no destination has been submitted. Only the
+// first check on a single-address profile may compare two grants.
+// Keep the first authorized session on a network timeout. A changed
+// grant or rejected certificate must still fail the check.
+func (n *Native) startPath(ctx context.Context, addr netip.AddrPort, check bool) (*flowPathConn, error) {
+	compare := check && len(n.flow.addresses) == 1 && n.grant.Load() == nil
+	started := time.Now()
+	first, err := n.dialFlow(ctx, addr)
+	if err != nil || !compare {
+		return first, err
+	}
+	budget := startupBudget(time.Since(started), first.setupFloor)
+	if budget == 0 {
+		return first, nil
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= budget {
+		return first, nil
+	}
+	trial, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	second, err := n.dialFlow(trial, addr)
+	if ctx.Err() != nil {
+		if second != nil {
+			second.h.Close()
+		}
+		first.h.Close()
+		return nil, ctx.Err()
+	}
+	if pathUnavailable(err) && first.h.Err() == nil {
+		return first, nil
+	}
+	first.h.Close()
+	return second, err
 }
 
 // Health checks always require a fresh round trip on the authenticated session.
@@ -249,7 +303,7 @@ func (n *Native) acquireFlow(ctx context.Context, probe bool) (*flowPathConn, er
 		}
 		startup, cancel := context.WithTimeout(ctx, budget)
 		stop := context.AfterFunc(f.ctx, cancel)
-		c, err := n.dialFlow(startup, a)
+		c, err := n.startPath(startup, a, probe)
 		stop()
 		cancel()
 		if err == nil {
@@ -290,7 +344,11 @@ func (n *Native) forwardFlow(ctx context.Context, c io.ReadWriteCloser, dst neti
 	var established bool
 	path, err := n.acquireFlow(ctx, false)
 	if err == nil {
+		began := time.Now()
 		err = n.runFlow(ctx, path, c, dst, udp, &established)
+		if established && !udp {
+			path.noteDelivery(time.Since(began))
+		}
 		n.flow.releasePath(path)
 	}
 	if n.config.Stats {

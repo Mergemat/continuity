@@ -525,3 +525,97 @@ func TestSlowDownloadRecoversBeforeHandoff(t *testing.T) {
 		t.Fatal("retained evidence after throughput recovered")
 	}
 }
+
+func TestStartupBudget(t *testing.T) {
+	for _, tc := range []struct{ elapsed, floor, want time.Duration }{
+		{420, 65, 0}, {500, 70, 0}, {900, 280, 0}, {780, 75, 520}, {3000, 90, 1000}, {800, 0, 0},
+	} {
+		if got := startupBudget(tc.elapsed*time.Millisecond, tc.floor*time.Millisecond); got != tc.want*time.Millisecond {
+			t.Errorf("elapsed %d ms, floor %d ms: %v", tc.elapsed, tc.floor, got)
+		}
+	}
+}
+
+// Hold the first TLS response. The second preflight can replace the
+// candidate, time out, or fail authentication. Neither opens a destination.
+func TestSlowStartup(t *testing.T) {
+	for _, mode := range []string{"faster", "timeout", "denied", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			var hellos atomic.Int32
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			f := fixtureWithHello(t, listenTest(t), 4, nil, func(h *tls.ClientHelloInfo) (*tls.Config, error) {
+				switch hellos.Add(1) {
+				case 1:
+					time.Sleep(secondConnectDelay + 50*time.Millisecond)
+				case 2:
+					switch mode {
+					case "cancel":
+						cancel()
+					case "denied":
+						return nil, ErrDenied
+					case "timeout":
+						select {
+						case <-h.Context().Done():
+						case <-time.After(800 * time.Millisecond):
+						}
+					}
+				}
+				return nil, nil
+			})
+			err := f.client.Check(ctx)
+			if hellos.Load() != 2 || f.dials.Load() != 0 {
+				t.Fatal("unexpected startup work", hellos.Load(), f.dials.Load(), err)
+			}
+			if mode == "denied" || mode == "cancel" {
+				if err == nil || f.client.flow.live != nil {
+					t.Fatal("installed rejected session", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			live := f.client.flow.live
+			if err := f.client.Check(ctx); err != nil || live != f.client.flow.live || hellos.Load() != 2 {
+				t.Fatal("unexpected recheck", err)
+			}
+			c := startFlow(ctx, f.client, false)
+			defer c.Close()
+			if err := roundTrip(c, 256); err != nil || f.dials.Load() != 1 || hellos.Load() != 2 {
+				t.Fatal("unusable startup session", err, f.dials.Load())
+			}
+		})
+	}
+}
+
+func TestIdleRefreshAfterReorderedDownload(t *testing.T) {
+	f := newFixture(t, 4, nil)
+	f.check(t)
+	n := f.client
+	old := n.flow.live
+	bad := false
+	old.impaired = func() bool { return bad }
+	old.noteDelivery(3 * time.Second)
+	bad = true
+	old.noteDelivery(200 * time.Millisecond)
+	old.admitted = time.Now().Add(-sessionIdle)
+	old.noteDelivery(3 * time.Second)
+	if !old.slowAt.IsZero() {
+		t.Fatal("stale or insufficient evidence")
+	}
+	old.admitted = time.Now()
+	old.noteDelivery(3 * time.Second)
+	if err := n.Check(t.Context()); err != nil || n.flow.live != old {
+		t.Fatal("health check displaced old path", err)
+	}
+	next, err := n.acquireFlow(t.Context(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.flow.releasePath(next)
+	if next == old || f.dials.Load() != 0 || f.handshakes.Load() != 2 {
+		t.Fatal("expected one fresh grant before next open")
+	}
+}
