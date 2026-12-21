@@ -34,7 +34,10 @@ type downloadPath struct {
 	wake                  chan struct{}
 }
 
-const initialWindow = 10
+const (
+	initialWindow = 10
+	openingCredit = initialWindow - 4 // Leave room for the first four copies.
+)
 
 // The peer advertises its receive capacity once, on the TLS grant.
 // Only a few streams can hold additional history at once. Exhausting
@@ -90,7 +93,7 @@ func (p *downloadPath) reserve(now time.Time) (<-chan struct{}, time.Duration) {
 	}
 	// The first four records are sent twice. Leave space for their
 	// copies in the initial burst until we have a measured round trip.
-	if p.flight >= p.credit() || p.expanded && p.base == 0 && p.flight >= initialWindow-4 {
+	if p.flight >= p.credit() || p.expanded && p.base == 0 && p.flight >= openingCredit {
 		if p.wake == nil {
 			p.wake = make(chan struct{})
 		}

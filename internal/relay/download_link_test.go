@@ -1249,3 +1249,77 @@ func TestDownloadBodyGaps(t *testing.T) {
 		})
 	}
 }
+
+// After an ordered stall, a successful UDP check can be followed by
+// six data packets but only one batched ACK. Losing that ACK must not
+// strand the remaining download on the slow writer.
+func TestRecoveryLosesFirstBatch(t *testing.T) {
+	state := downloadTLS(t)
+	for _, blackout := range []bool{false, true} {
+		t.Run(fmt.Sprintf("blackout-%t", blackout), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				const rtt = 75 * time.Millisecond
+				path := downloadPath{expanded: true, history: true}
+				path.validatedAt(start.Add(-rtt), start)
+				var sink downloadSink
+				down := downloadLink{mbps: 100, delay: rtt / 2}
+				s, r, stop := downloadPeers(t, state, [16]byte{123}, &path, &down, &sink)
+				defer stop()
+				packets := 0
+				send := s.pipe.link.send
+				s.pipe.link.send = func(p []byte) error {
+					packets++
+					if packets == 1 {
+						return io.ErrClosedPipe
+					}
+					return send(p)
+				}
+				replies := 0
+				ack := r.pipe.link.send
+				r.pipe.link.send = func(p []byte) error {
+					replies++
+					if replies == 2 || blackout && replies > 2 {
+						return nil
+					}
+					return ack(p)
+				}
+				blocks := make(chan *downloadBlock, 80)
+				var want bytes.Buffer
+				for i := range 72 {
+					b := new(downloadBlock)
+					// Force the check beyond the eight individually acknowledged IDs.
+					size := 16000
+					if i < 10 {
+						size = 1600
+					}
+					b.n = copy(b.data[:], bytes.Repeat([]byte{byte(i)}, size))
+					want.Write(b.data[:b.n])
+					if i == 71 {
+						b.err = io.EOF
+					}
+					blocks <- b
+				}
+				ordered := 0
+				err := s.transfer(t.Context(), blocks, make(chan *downloadBlock, cap(blocks)), func(id uint64, p []byte) error {
+					ordered += len(p)
+					time.Sleep(time.Duration(len(p)) * time.Millisecond / 50)
+					_, err := r.Write(append(binary.BigEndian.AppendUint64(nil, id), p...))
+					return err
+				})
+				elapsed := sink.end.Sub(start)
+				t.Log("packets", packets, "replies", replies, "ordered bytes", ordered, "elapsed", elapsed)
+				if err != nil || !bytes.Equal(sink.Bytes(), want.Bytes()) || path.flight != 0 || path.extensions.Load() != 0 || replies < 2 {
+					t.Fatal("incomplete recovery", err, sink.Len(), path.flight)
+				}
+				if blackout {
+					if packets > 9 || ordered < 900000 || elapsed > 22*time.Second {
+						t.Fatal("unbounded retry or missing fallback")
+					}
+				} else if ordered > 64000 || elapsed > 3*time.Second {
+					t.Fatal("lost one batch and stayed on TLS")
+				}
+			})
+		})
+	}
+}

@@ -732,7 +732,11 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 			if !openingDeadline.IsZero() && f.shortOpening() && f.srtt == 0 && oldest.repairs > 0 && !oldest.received && openingDeadline.Before(deadline) {
 				deadline = openingDeadline
 			}
-			if f.opening > 0 && f.base == f.firstUDP && f.shortOpening() && f.srtt == 0 && f.outstanding == int(f.next-f.firstUDP) {
+			// After a successful recovery check, one batched receipt
+			// may cover the entire first flight. Ask for it again within
+			// the same timeout, even if the flight exceeds four records.
+			recovered := !recoveredUntil.IsZero() && f.firstUDP > earlyReceipts && f.outstanding <= openingCredit
+			if f.opening > 0 && f.base == f.firstUDP && (f.shortOpening() || recovered) && f.srtt == 0 && f.outstanding == int(f.next-f.firstUDP) {
 				retry := f.slot(f.next - 1).sent.Add(f.opening)
 				if retry.Add(f.opening * 2 / 3).Before(deadline) {
 					deadline = retry
@@ -765,7 +769,13 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 				delay := f.opening
 				fits := now.Add(delay * 2 / 3).Before(f.slot(f.base).sent.Add(time.Second))
 				f.opening = 0
-				if fits && s.path.reserveOpeningRetry(now, f.outstanding, f.outstanding) {
+				first := f.base
+				if !f.shortOpening() {
+					// Repeating the newest record requests a fresh cumulative
+					// receipt and bitmap without replaying the whole flight.
+					first = f.next - 1
+				}
+				if fits && s.path.reserveOpeningRetry(now, f.outstanding, int(f.next-first)) {
 					// Wait one more retry interval before filling gaps on TLS.
 					// A late wakeup cannot extend the original deadline.
 					if s.path.history {
@@ -773,7 +783,7 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 					}
 					// Keep the original send times. A failed retry must
 					// not postpone TLS fallback or produce an RTT sample.
-					for id := f.base; id < f.next; id++ {
+					for id := first; id < f.next; id++ {
 						slot := f.slot(id)
 						slot.repairs++
 						if f.link.write(slot.data) != nil {
