@@ -221,6 +221,9 @@ func (f *downloadFlight) acknowledge(a downloadAck) {
 			elapsed = time.Since(seen.sent)
 			if !a.at.IsZero() {
 				elapsed = a.at.Sub(seen.sent)
+				if f.path.history && a.seen > f.track.last {
+					f.sampleTrain(a, seen.sent)
+				}
 				f.track.observe(f.path, a, seen.sent, f.next)
 			}
 			if a.seen <= earlyReceipts && !a.at.IsZero() {

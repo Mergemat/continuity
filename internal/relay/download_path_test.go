@@ -382,6 +382,71 @@ func TestDownloadStartupTrain(t *testing.T) {
 	}
 }
 
+func TestDownloadNarrowTrain(t *testing.T) {
+	const rtt, spacing = 75 * time.Millisecond, 5 * time.Millisecond
+	now := time.Now()
+	p := downloadPath{expanded: true, history: true, window: 18, flight: 12,
+		base: rtt, best: rtt, previous: rtt, spacing: spacing, last: now}
+	// The 16 ms allowance advances three packets alongside the one due.
+	for range 4 {
+		if ch, delay := p.reserve(now); ch != nil || delay != 0 {
+			t.Fatal("blocked within train", delay)
+		}
+	}
+	if ch, delay := p.reserve(now); ch != nil || delay != 4*spacing || p.flight != 16 {
+		t.Fatal("unaccounted burst", delay, p.flight)
+	}
+	p.flight = 12
+	later := now.Add(2 * rtt)
+	p.previous = rtt + 15*time.Millisecond
+	if p.trainSize(later, spacing) != 0 {
+		t.Fatal("probed through queueing")
+	}
+	p.previous = rtt
+	p.lossy.Store(true)
+	if p.trainSize(later, spacing) != 0 {
+		t.Fatal("probed through loss")
+	}
+	p.lossy.Store(false)
+	p.history = false
+	if p.trainSize(later, spacing) != 0 {
+		t.Fatal("legacy path changed")
+	}
+}
+
+func TestDownloadSingleBatchSample(t *testing.T) {
+	const rtt = 100 * time.Millisecond
+	now := time.Now()
+	p := downloadPath{history: true, expanded: true, base: rtt, spacing: 5 * time.Millisecond, train: now}
+	f := downloadFlight{base: 15, next: 19, path: &p, slots: make([]downloadSegment, 16)}
+	for id := f.base; id < f.next; id++ {
+		*f.slot(id) = downloadSegment{sent: now, data: make([]byte, downloadPrefix+downloadPayload)}
+	}
+	a := downloadAck{seen: 18, delivered: 18, history: 15, at: now.Add(rtt + 6*time.Millisecond)}
+	if step := f.batchSpacing(a, now, rtt); step != 2*time.Millisecond {
+		t.Fatal("ignored ACK delay", step)
+	}
+	// A short, repaired or previously reported record cannot establish
+	// that three full packets crossed the bottleneck together.
+	original := *f.slot(17)
+	for _, invalid := range []downloadSegment{
+		{sent: now, data: original.data[:100]},
+		{sent: now, data: original.data, repairs: 1},
+		{sent: now, data: original.data, received: true},
+		{sent: now.Add(-5 * time.Millisecond), data: original.data},
+	} {
+		*f.slot(17) = invalid
+		if step := f.batchSpacing(a, now, rtt); step != 0 {
+			t.Fatal("invalid rate observation", step)
+		}
+	}
+	*f.slot(17) = original
+	a.delivered = 14
+	if step := f.batchSpacing(a, now, rtt); step != 0 {
+		t.Fatal("counted out-of-order delivery")
+	}
+}
+
 func TestDownloadBodyGapBudget(t *testing.T) {
 	// Put the gap across the end of the ring. None of the outstanding
 	// slots may be treated as received by a partial repair.

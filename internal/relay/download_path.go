@@ -383,6 +383,35 @@ func (p *downloadPath) paceRepair(now time.Time) time.Duration {
 	return p.pace(now)
 }
 
+// Group already budgeted packets to measure spare capacity. A slow
+// estimate can cap the window below 96 indefinitely, even after the
+// bottleneck clears. On those paths wait until pacing limits delivery
+// and both the previous and current round show little queueing.
+func (p *downloadPath) trainSize(now time.Time, spacing time.Duration) int {
+	if !p.history || p.spacing < trainMin || p.base < minRateRTT || p.flight < ackBatch ||
+		now.Sub(p.reduced) < p.base || now.Sub(p.train) < p.base/4 {
+		return 0
+	}
+	if p.window >= 96 && spacing <= twoBatchMax {
+		if p.window-p.flight >= 2*ackBatch {
+			return 2 * ackBatch
+		}
+		return 0
+	}
+	if p.window < int(p.base/spacing) || p.window-p.flight < 4 || p.cooldown > 0 ||
+		p.previous == 0 || p.best == 0 || max(p.previous, p.best) > p.base+6*time.Millisecond ||
+		p.lossy.Load() || p.repairs != 0 || now.Sub(p.windowCut) < 2*p.base || now.Sub(p.train) < p.base/2 {
+		return 0
+	}
+	// Advance at most a quarter RTT, capped at 16 ms. On slower paths
+	// even a single batch may exceed that budget.
+	n := min(p.credit()-p.flight, 1+int(min(p.base/4, 16*time.Millisecond)/spacing))
+	if spacing > twoBatchMax {
+		return min(n, ackBatch)
+	}
+	return min(n, 2*ackBatch)
+}
+
 func (p *downloadPath) pace(now time.Time) time.Duration {
 	// Pace a warm window instead of dumping a whole round into a new
 	// socket queue. Allow small batches to account for timer granularity.
@@ -392,7 +421,6 @@ func (p *downloadPath) pace(now time.Time) time.Duration {
 		if !p.expanded && p.lossy.Load() {
 			spacing += spacing * parityCount / groupWidth
 		}
-		// Occasionally group existing payload into two ACK batches.
 		// Charge every send to the same clock. The short deadline
 		// discards unused slots if the source stops producing data.
 		if p.trainLeft > 0 && now.Sub(p.train) < 5*time.Millisecond {
@@ -403,11 +431,9 @@ func (p *downloadPath) pace(now time.Time) time.Duration {
 		if p.next.After(now) {
 			return p.next.Sub(now)
 		}
-		if p.history && p.window >= 96 && p.flight >= 8 && p.window-p.flight >= 16 &&
-			p.spacing >= trainMin && spacing <= trainMax && p.base >= minRateRTT &&
-			now.Sub(p.train) >= p.base/4 && now.Sub(p.reduced) >= p.base {
+		if n := p.trainSize(now, spacing); n >= 3 {
 			p.train = now
-			p.trainLeft = 15
+			p.trainLeft = n - 1
 			p.next = now
 		}
 		if floor := now.Add(-7 * spacing); p.next.Before(floor) {
@@ -463,9 +489,6 @@ func (d *deliveryTrack) observe(p *downloadPath, a downloadAck, sent time.Time, 
 	// The protection budget is independent of congestion backoff.
 	if a.seen >= 64 && bits.OnesCount64(a.history) <= 48 {
 		d.protectTo = next + uint64(max(groupWidth*stripeLanes, p.current()/2))
-	}
-	if p.history {
-		d.sampleTrain(p, a, sent)
 	}
 	d.measure(p, a, sent)
 	n := a.seen - d.last
@@ -580,29 +603,59 @@ func (p *downloadPath) reserveOpeningRetry(now time.Time, outstanding, copies in
 }
 
 const (
-	minRateRTT = 40 * time.Millisecond
-	trainMin   = 60 * time.Microsecond
-	trainMax   = 1600 * time.Microsecond
+	minRateRTT  = 40 * time.Millisecond
+	trainMin    = 60 * time.Microsecond
+	twoBatchMax = 1600 * time.Microsecond
 )
+
+// A narrow train can fit in a single ACK. Time its contiguous, full-size
+// originals from the first send, subtracting only the baseline RTT.
+// Queueing and the receiver's delayed ACK both count against the sample.
+func (f *downloadFlight) batchSpacing(a downloadAck, sent time.Time, base time.Duration) time.Duration {
+	if a.delivered != a.seen {
+		return 0
+	}
+	first := sent
+	n := 0
+	for id := a.seen; id >= f.base && id > earlyReceipts && n < ackBatch; id-- {
+		slot := f.slot(id)
+		if slot.received || slot.repairs != 0 || len(slot.data) < downloadPrefix+1024 ||
+			sent.Sub(slot.sent) > time.Millisecond || a.history&(1<<n) == 0 {
+			break
+		}
+		first = slot.sent
+		n++
+	}
+	if n < 3 || a.at.Sub(first) < base {
+		return 0
+	}
+	return max(a.at.Sub(first)-base, sent.Sub(first)) / time.Duration(n-1)
+}
 
 // Require two separate intact bursts that both arrived substantially
 // faster than the current pacing estimate. Use the slower measurement,
 // cap the gain at 2x per RTT and ignore feedback from before a backoff.
-func (d *deliveryTrack) sampleTrain(p *downloadPath, a downloadAck, sent time.Time) {
+func (f *downloadFlight) sampleTrain(a downloadAck, sent time.Time) {
+	d, p := &f.track, f.path
 	count := a.seen - d.last
 	rx, tx := a.at.Sub(d.priorACK), sent.Sub(d.priorTX)
 	d.priorACK, d.priorTX = a.at, sent
-	if count < 6 || count > 12 || tx < 0 || tx > 3*time.Millisecond || rx <= 0 || bits.OnesCount64(a.history&(uint64(1)<<count-1)) != int(count) {
+	if count < 3 || count > 12 || tx < 0 || rx <= 0 || bits.OnesCount64(a.history&(uint64(1)<<count-1)) != int(count) {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.spacing < trainMin || p.spacing > trainMax || p.train.IsZero() || sent.Before(p.reduced) ||
+	if p.spacing < trainMin || p.train.IsZero() || sent.Before(p.reduced) ||
 		a.at.Sub(p.reduced) < 2*p.base || a.at.Sub(p.probed) < p.base || p.repairs*8 > p.round {
 		return
 	}
-	step := max(rx, tx) / time.Duration(count)
-	if step > p.spacing*3/5 || a.at.Sub(sent) > p.base+60*time.Millisecond {
+	var step time.Duration
+	if p.spacing > twoBatchMax {
+		step = f.batchSpacing(a, sent, p.base)
+	} else if count >= 6 && tx <= 3*time.Millisecond {
+		step = max(rx, tx) / time.Duration(count)
+	}
+	if step <= 0 || step > p.spacing*3/5 || a.at.Sub(sent) > p.base+60*time.Millisecond {
 		return
 	}
 	if d.fast == 0 || d.verified.Before(p.reduced) || a.at.Sub(d.verified) > p.base*2 {

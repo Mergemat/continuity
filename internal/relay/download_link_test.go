@@ -456,6 +456,47 @@ func TestDownloadRateRefresh(t *testing.T) {
 	}
 }
 
+// A slow opening leaves too little credit for the usual two-batch
+// measurement. Recover both within that response and on a reused session.
+func TestDownloadNarrowRateRefresh(t *testing.T) {
+	state := downloadTLS(t)
+	body := bytes.Repeat([]byte("abcdefgh"), 1000000)
+	for i, tc := range []struct {
+		name              string
+		rtt               time.Duration
+		warm, rate, after int
+		limit             time.Duration
+	}{
+		{"steady", 75 * time.Millisecond, 0, 2, 0, 36 * time.Second},
+		{"midstream", 75 * time.Millisecond, 0, 2, 100, 3500 * time.Millisecond},
+		{"next-stream", 75 * time.Millisecond, 2, 100, 0, 2200 * time.Millisecond},
+		{"after-loss", 100 * time.Millisecond, 1, 100, 0, 2500 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := downloadPath{expanded: true, history: true}
+				if tc.warm > 0 {
+					warm := downloadLink{mbps: tc.warm, delay: tc.rtt / 2}
+					runDownload(t, state, [16]byte{129, byte(i)}, &p, &warm, body[:1000000])
+					if (warm.dropped > 0) != (tc.warm == 1) || p.spacing < 4*time.Millisecond {
+						t.Fatal("expected a constrained path", warm.dropped, p.spacing)
+					}
+				}
+				link := downloadLink{mbps: tc.rate, after: tc.after, delay: tc.rtt / 2}
+				elapsed := runDownload(t, state, [16]byte{130, byte(i)}, &p, &link, body)
+				t.Logf("body=%v wire=%d dropped=%d spacing=%v", elapsed, link.bytes, link.dropped, p.spacing)
+				if elapsed > tc.limit || link.dropped != 0 || link.bytes > len(body)*11/10 ||
+					p.flight != 0 || p.extensions.Load() != 0 || !p.resume.IsZero() {
+					t.Fatal("slow recovery, excess traffic or retained credit")
+				}
+				if tc.rate == 2 && tc.after == 0 && p.spacing < 4*time.Millisecond {
+					t.Fatal("accelerated through a persistent bottleneck")
+				}
+			})
+		})
+	}
+}
+
 func TestDownloadPartialOpeningBudget(t *testing.T) {
 	state := downloadTLS(t)
 	synctest.Test(t, func(t *testing.T) {
