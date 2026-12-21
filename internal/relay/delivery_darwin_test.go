@@ -27,25 +27,11 @@ func TestDeliveryCounters(t *testing.T) {
 		t.Fatal("unexpected receive counter", before.received, after.received)
 	}
 	sample := observeDelivery(c)
-	if sample == nil || sample() {
+	if sample == nil || !sample().valid {
 		t.Fatal("unexpected impairment")
 	}
 	c.Close()
-	if _, ok := readDelivery(raw); ok || sample() {
+	if _, ok := readDelivery(raw); ok || sample().valid {
 		t.Fatal("used closed socket")
-	}
-}
-
-func TestDeliveryThreshold(t *testing.T) {
-	for _, tc := range []struct {
-		received, reordered uint64
-		bad                 bool
-	}{
-		{8192, 8192, false}, {128 << 10, 64 << 10, false}, {1 << 20, 900 << 10, true},
-	} {
-		d := deliveryInfo{received: tc.received, reordered: tc.reordered}
-		if d.impaired() != tc.bad {
-			t.Fatal(tc)
-		}
 	}
 }

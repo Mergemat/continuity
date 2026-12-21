@@ -26,8 +26,7 @@ const (
 )
 
 type flowPathConn struct {
-	impaired   func() bool
-	admitted   time.Time
+	delivery   func() deliverySample
 	checks     int // Active grant checks, under flowClient.gate.
 	downloads  *downloadClient
 	h          *http.ClientConn
@@ -132,7 +131,7 @@ func (n *Native) dialFlow(ctx context.Context, addr netip.AddrPort) (*flowPathCo
 			if err == nil {
 				connected = time.Now()
 				path.upload = uploadBacklog(c)
-				path.impaired = observeDelivery(c)
+				path.delivery = observeDelivery(c)
 			}
 			return c, err
 		},
@@ -154,7 +153,6 @@ func (n *Native) dialFlow(ctx context.Context, addr netip.AddrPort) (*flowPathCo
 		h.Close()
 		return nil, err
 	}
-	path.admitted = time.Now()
 	path.setupFloor = min(connected.Sub(started), secured.Sub(connected), time.Duration(path.grantRTT.Load()))
 	if path.upload != nil {
 		path.upload.minWait = time.Duration(path.grantRTT.Load())
@@ -344,10 +342,14 @@ func (n *Native) forwardFlow(ctx context.Context, c io.ReadWriteCloser, dst neti
 	var established bool
 	path, err := n.acquireFlow(ctx, false)
 	if err == nil {
+		var before deliverySample
+		if !udp && path.delivery != nil {
+			before = path.delivery()
+		}
 		began := time.Now()
 		err = n.runFlow(ctx, path, c, dst, udp, &established)
 		if established && !udp {
-			path.noteDelivery(time.Since(began))
+			path.noteDelivery(before, time.Since(began))
 		}
 		n.flow.releasePath(path)
 	}

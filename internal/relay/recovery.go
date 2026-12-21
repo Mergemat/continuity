@@ -15,11 +15,24 @@ func (path *flowPathConn) repliedLocked() {
 	}
 }
 
-// Sample only the initial traffic on the outer socket. A slow origin
-// alone cannot retire a gateway, and connection-lifetime counters
-// cannot justify a later refresh based on an old incident.
-func (path *flowPathConn) noteDelivery(elapsed time.Duration) {
-	if path.impaired == nil || elapsed < recoveryBudget/2 || time.Since(path.admitted) >= sessionIdle || !path.impaired() {
+type deliverySample struct {
+	received, reordered uint64
+	valid               bool
+}
+
+// Compare only the traffic observed during this stream. Concurrent
+// streams share the same gateway socket. Old losses cannot displace
+// a healthy connection and old successes cannot hide a new stall.
+func (end deliverySample) impairedSince(start deliverySample) bool {
+	if !start.valid || !end.valid || end.received < start.received || end.reordered < start.reordered {
+		return false
+	}
+	received := end.received - start.received
+	return received >= 128<<10 && end.reordered-start.reordered > received/2
+}
+
+func (path *flowPathConn) noteDelivery(before deliverySample, elapsed time.Duration) {
+	if !before.valid || elapsed < recoveryBudget/2 || elapsed >= sessionIdle || !path.delivery().impairedSince(before) {
 		return
 	}
 	path.mu.Lock()

@@ -7,7 +7,7 @@ import (
 )
 
 // Darwin netinet/tcp.h, tcp_connection_info through tcpi_rxoutoforderbytes.
-// Read the connection counters only after a slow transfer on a new path.
+// Snapshot the receive counters without taking ownership of the socket.
 type deliveryInfo struct {
 	_         [11]uint64
 	received  uint64
@@ -15,11 +15,7 @@ type deliveryInfo struct {
 	_         uint64
 }
 
-func (d deliveryInfo) impaired() bool {
-	return d.received >= 128<<10 && d.reordered > d.received/2
-}
-
-func observeDelivery(c net.Conn) func() bool {
+func observeDelivery(c net.Conn) func() deliverySample {
 	tcp, ok := c.(*net.TCPConn)
 	if !ok {
 		return nil
@@ -28,9 +24,9 @@ func observeDelivery(c net.Conn) func() bool {
 	if err != nil {
 		return nil
 	}
-	return func() bool {
+	return func() deliverySample {
 		d, ok := readDelivery(raw)
-		return ok && d.impaired()
+		return deliverySample{received: d.received, reordered: d.reordered, valid: ok}
 	}
 }
 

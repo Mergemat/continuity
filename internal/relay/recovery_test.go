@@ -595,18 +595,21 @@ func TestIdleRefreshAfterReorderedDownload(t *testing.T) {
 	f.check(t)
 	n := f.client
 	old := n.flow.live
-	bad := false
-	old.impaired = func() bool { return bad }
-	old.noteDelivery(3 * time.Second)
-	bad = true
-	old.noteDelivery(200 * time.Millisecond)
-	old.admitted = time.Now().Add(-sessionIdle)
-	old.noteDelivery(3 * time.Second)
+	// Earlier traffic was healthy. A severe recent loss would not
+	// have crossed a connection-lifetime percentage threshold.
+	start := deliverySample{received: 20 << 20, reordered: 300, valid: true}
+	end := start
+	old.delivery = func() deliverySample { return end }
+	old.noteDelivery(start, 3*time.Second)
+	end.received += 256 << 10
+	end.reordered += 200 << 10
+	old.noteDelivery(start, 200*time.Millisecond)
+	old.noteDelivery(start, sessionIdle)
+	old.noteDelivery(end, 3*time.Second)
 	if !old.slowAt.IsZero() {
 		t.Fatal("stale or insufficient evidence")
 	}
-	old.admitted = time.Now()
-	old.noteDelivery(3 * time.Second)
+	old.noteDelivery(start, 3*time.Second)
 	if err := n.Check(t.Context()); err != nil || n.flow.live != old {
 		t.Fatal("health check displaced old path", err)
 	}
@@ -617,5 +620,20 @@ func TestIdleRefreshAfterReorderedDownload(t *testing.T) {
 	defer n.flow.releasePath(next)
 	if next == old || f.dials.Load() != 0 || f.handshakes.Load() != 2 {
 		t.Fatal("expected one fresh grant before next open")
+	}
+}
+
+func TestDeliveryThreshold(t *testing.T) {
+	start := deliverySample{received: 1 << 20, reordered: 900 << 10, valid: true}
+	for _, tc := range []struct {
+		received, reordered uint64
+		bad                 bool
+	}{
+		{8192, 8192, false}, {128 << 10, 64 << 10, false}, {1 << 20, 900 << 10, true}, {1 << 20, 0, false},
+	} {
+		end := deliverySample{received: start.received + tc.received, reordered: start.reordered + tc.reordered, valid: true}
+		if end.impairedSince(start) != tc.bad || start.impairedSince(end) || end.impairedSince(deliverySample{}) {
+			t.Fatal(tc)
+		}
 	}
 }
