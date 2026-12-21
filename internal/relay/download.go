@@ -49,6 +49,7 @@ type downloadReceiver struct {
 	highest, history uint64
 	ack              [ackSize]byte
 	unreported       int
+	oldestACK        uint64
 	parity           *parityWindow
 }
 
@@ -222,10 +223,12 @@ func (r *downloadReceiver) deliver(p []byte) error {
 		return err
 	}
 	id := binary.BigEndian.Uint64(p)
-	// A repair outside the range of the next bitmap needs its own ACK.
-	// Flush newer receipts first so they cannot be overwritten by the gap.
+	// Coalesce nearby reordered records into the same bitmap. Send
+	// older repairs separately and flush before any pending receipt
+	// would slide out of range.
 	reordered := id < r.highest
-	if reordered && r.unreported > 0 {
+	separate := reordered && (!r.deepHistory || id <= earlyReceipts || r.highest-id >= 32)
+	if r.unreported > 0 && (separate || id >= r.oldestACK+64) {
 		if err := r.flushAck(); err != nil {
 			return err
 		}
@@ -235,11 +238,17 @@ func (r *downloadReceiver) deliver(p []byte) error {
 		r.highest = id
 	}
 	r.history |= 1 << (r.highest - id)
+	if r.unreported == 0 || id < r.oldestACK {
+		r.oldestACK = id
+	}
+	if !separate {
+		id = r.highest
+	}
 	binary.BigEndian.PutUint64(r.ack[:], delivered)
 	binary.BigEndian.PutUint64(r.ack[8:], id)
 	binary.BigEndian.PutUint64(r.ack[16:], r.history>>(r.highest-id))
 	r.unreported++
-	if id <= 4 || r.deepHistory && id <= earlyReceipts || reordered || delivered > id || r.unreported >= ackBatch {
+	if id <= 4 || r.deepHistory && id <= earlyReceipts || separate || delivered > id || r.unreported >= ackBatch {
 		return r.flushAck()
 	}
 	return nil

@@ -334,9 +334,14 @@ func (b *ackBurst) observe(p *downloadPath, a downloadAck, slot *downloadSegment
 		return
 	}
 	p.sampled = true
-	// Two packet intervals at half the observed rate, paced on the same
-	// shared path. The session can apply this sample only once before idle.
-	target := min(128, int(p.base/span))
+	// Use half the observed wire rate. On a fresh long path with
+	// extended history the first three originals span four packet
+	// intervals, including the intervening copies. Keep the startup cap.
+	target := int(p.base / span)
+	if p.history && p.base >= 125*time.Millisecond && copies == 2 && p.windowCut.IsZero() && p.reduced.IsZero() {
+		target *= 2
+	}
+	target = min(128, target)
 	// Only grow beyond the default startup cap on a consistent train.
 	// Use at most half of the inferred packets per round trip.
 	if p.spacing >= 50*time.Microsecond && max(x, y) <= min(x, y)*5/4 {
@@ -436,7 +441,13 @@ func (p *downloadPath) pace(now time.Time) time.Duration {
 			p.trainLeft = n - 1
 			p.next = now
 		}
-		if floor := now.Add(-7 * spacing); p.next.Before(floor) {
+		// A millisecond timer tick can cover more than one batch
+		// on a fast path. Reclaim elapsed slots, never future ones.
+		slack := (ackBatch - 1) * spacing
+		if p.history && p.window >= downloadWindow {
+			slack = max(slack, min(1250*time.Microsecond, (2*ackBatch-1)*spacing))
+		}
+		if floor := now.Add(-slack); p.next.Before(floor) {
 			p.next = floor
 		}
 		p.next = p.next.Add(spacing)
@@ -456,6 +467,7 @@ type deliveryTrack struct {
 	last                        uint64
 	recoverTo, protectTo        uint64
 	received, offered, runs     int
+	originals                   int
 }
 
 // When no startup rate was available, detect a growing queue before
@@ -495,11 +507,14 @@ func (d *deliveryTrack) observe(p *downloadPath, a downloadAck, sent time.Time, 
 	d.last = a.seen
 	span := a.at.Sub(d.start)
 	if n > 64 || span >= 150*time.Millisecond {
-		d.received, d.offered, d.runs, d.start = 0, 0, 0, a.at
+		d.received, d.offered, d.runs, d.originals, d.start = 0, 0, 0, 0, a.at
 		return
 	}
 	mask := uint64(1)<<n - 1
-	d.received += bits.OnesCount64(a.history & mask)
+	// The current ACK has not released its slots yet. Reconcile the
+	// previous range with unique original receipts before adding only
+	// the new bitmap positions, so repeats cannot inflate the rate.
+	d.received = max(d.received, d.originals) + bits.OnesCount64(a.history&mask)
 	// Rising edges in receipt order count successful arrivals
 	// directly following a missing record. Bit 63 has no predecessor.
 	d.runs += bits.OnesCount64((a.history &^ (a.history >> 1)) & mask &^ (uint64(1) << 63))
@@ -513,7 +528,7 @@ func (d *deliveryTrack) observe(p *downloadPath, a downloadAck, sent time.Time, 
 		return
 	}
 	received, offered := d.received, d.offered
-	d.received, d.offered, d.runs, d.start = 0, 0, 0, a.at
+	d.received, d.offered, d.runs, d.originals, d.start = 0, 0, 0, 0, a.at
 	// Cross-check the short timing sample against a full receipt
 	// history. A brief cluster can otherwise throttle a healthy path.
 	if received < 2 || received*4 > 3*offered || (a.seen >= 64 && bits.OnesCount64(a.history) > 48) {

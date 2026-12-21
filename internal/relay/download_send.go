@@ -186,6 +186,12 @@ func (f *downloadFlight) received(id uint64, elapsed time.Duration) {
 		return
 	}
 	f.confirmed++
+	// Receipt bitmaps can have holes that fill before the sample ends.
+	// Count each original once, including late arrivals, but only inside
+	// the range already offered to the current delivery sample.
+	if d := &f.track; f.path.history && slot.repairs == 0 && id <= d.last && d.last-id < uint64(d.offered) {
+		d.originals++
+	}
 	if slot.repairs > 0 {
 		f.repaired++
 		f.highestRepaired = max(f.highestRepaired, id)
@@ -273,6 +279,12 @@ func (f *downloadFlight) acknowledge(a downloadAck) {
 			continue
 		}
 		if later < 3 || slot.repairs >= 3 || slot.repairs > 0 && time.Since(slot.sent) < max(20*time.Millisecond, f.srtt+f.srtt/4) {
+			continue
+		}
+		// Allow a short, bounded reordering interval while a later
+		// batch is already on its way. Never delay a tail or a retry.
+		if f.path.history && slot.repairs == 0 && f.next-a.seen > ackBatch && later < groupWidth &&
+			f.slot(a.seen).sent.Sub(slot.sent) < min(f.srtt/16, 5*time.Millisecond) {
 			continue
 		}
 		f.queueRepair(id)

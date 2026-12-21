@@ -171,6 +171,93 @@ func TestDownloadInitialRateSample(t *testing.T) {
 	}
 }
 
+func TestDownloadUnevenStartupReceipts(t *testing.T) {
+	// Two unequal receipt intervals do not establish a persistent rate.
+	// The duplicated prefix still delivered four packet intervals in 6 ms.
+	now := time.Now()
+	for _, tc := range []struct {
+		first   uint64
+		history bool
+		want    int
+	}{
+		{1, true, 100},
+		{5, true, 50},
+		{1, false, 50},
+	} {
+		p := downloadPath{expanded: true, history: tc.history, window: initialWindow, base: 300 * time.Millisecond}
+		var b ackBurst
+		slot := downloadSegment{sent: now, data: make([]byte, downloadPayload+downloadPrefix)}
+		for i, ms := range []int{0, 2, 6} {
+			id := tc.first + uint64(i)
+			b.observe(&p, downloadAck{seen: id, delivered: id, at: now.Add(p.base + time.Duration(ms)*time.Millisecond)}, &slot)
+		}
+		if p.window != tc.want || p.spacing != 0 {
+			t.Fatal(tc, p.window, p.spacing)
+		}
+	}
+}
+
+func TestDownloadLatePacer(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		history bool
+		late    time.Duration
+		want    int
+	}{
+		{true, 0, 1},
+		{true, time.Millisecond, 13},
+		{true, time.Second, 16},
+		{false, time.Second, 8},
+	} {
+		// A recent train keeps a separate rate probe out of this burst.
+		p := downloadPath{expanded: true, history: tc.history, window: expandedWindow, base: 150 * time.Millisecond,
+			spacing: 80 * time.Microsecond, train: now, last: now, next: now.Add(-tc.late)}
+		for range tc.want {
+			if ch, wait := p.reserve(now); ch != nil || wait != 0 {
+				t.Fatal("missed elapsed slot", tc, wait)
+			}
+		}
+		if ch, wait := p.reserve(now); ch != nil || wait <= 0 || wait > p.spacing {
+			t.Fatal("unbounded burst or excessive delay", tc, wait)
+		}
+	}
+}
+
+func TestDownloadReorderingGrace(t *testing.T) {
+	const rtt = 160 * time.Millisecond
+	for _, tc := range []struct {
+		name    string
+		n, seen uint64
+		span    time.Duration
+		repair  bool
+	}{
+		{"near", 40, 4, time.Millisecond, false},
+		{"separated", 40, 4, 5 * time.Millisecond, true},
+		{"many", 64, 33, time.Millisecond, true},
+		{"tail", 4, 4, time.Millisecond, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := downloadPath{expanded: true, history: true, flight: int(tc.n), window: 128, base: rtt}
+			f := downloadFlight{base: 1, next: tc.n + 1, outstanding: int(tc.n), path: &p, srtt: rtt, slots: make([]downloadSegment, tc.n)}
+			now := time.Now()
+			for id := f.base; id < f.next; id++ {
+				f.slot(id).sent = now
+			}
+			f.slot(1).sent = now.Add(-tc.span)
+			f.acknowledge(downloadAck{seen: tc.seen, history: (1 << (tc.seen - 1)) - 1, at: now.Add(rtt)})
+			if f.slot(1).queued != tc.repair {
+				t.Fatal("unexpected repair", f.slot(1).queued)
+			}
+			if !tc.repair {
+				f.acknowledge(downloadAck{seen: tc.seen, delivered: tc.seen, history: 15, at: now.Add(rtt + time.Millisecond)})
+				if f.base != tc.seen+1 || f.nextRepair() != nil || p.flight != int(tc.n-tc.seen) {
+					t.Fatal("late delivery did not close gap")
+				}
+			}
+		})
+	}
+}
+
 func TestDownloadParityPacing(t *testing.T) {
 	now := time.Now()
 	p := downloadPath{expanded: true, base: 256 * time.Millisecond, window: 512, last: now}
@@ -243,6 +330,34 @@ func TestDownloadRecoveryFeedback(t *testing.T) {
 	d.observe(p, downloadAck{seen: 131, history: 0xffffffff, at: now.Add(1100 * time.Millisecond)}, now.Add(time.Second-p.base), 240)
 	if d.recoverTo != 112 || p.spacing != prior {
 		t.Fatal("false backoff")
+	}
+}
+
+func TestDownloadLateReceiptsInRateSample(t *testing.T) {
+	// Half the first 24 records appear to be missing. A second
+	// bitmap may close those holes without advancing the high mark.
+	for _, filled := range []bool{false, true} {
+		now := time.Now()
+		p := downloadPath{expanded: true, history: true, window: 512, flight: 40, base: 75 * time.Millisecond}
+		f := downloadFlight{path: &p, base: 1, next: 41, outstanding: 40, slots: make([]downloadSegment, 40)}
+		f.track.start = now
+		for id := f.base; id < f.next; id++ {
+			f.slot(id).sent = now.Add(-p.base - 20*time.Millisecond)
+		}
+		a := downloadAck{seen: 24, history: 0x555555, at: now.Add(6 * time.Millisecond)}
+		f.acknowledge(a)
+		if filled {
+			a.history = 0xffffff
+		}
+		for range 3 {
+			f.acknowledge(a)
+		}
+		f.acknowledge(downloadAck{seen: 40, history: a.history<<16 | 0x5555, at: now.Add(15 * time.Millisecond)})
+		// 32 of 40 delivered is above the emergency backoff threshold.
+		// Replaying the sparse bitmap must still trigger a real cut.
+		if (f.track.recoverTo == 0) != filled || (p.spacing == 0) != filled || f.track.originals != 0 {
+			t.Fatal(filled, f.track.recoverTo, p.spacing, f.track.originals)
+		}
 	}
 }
 

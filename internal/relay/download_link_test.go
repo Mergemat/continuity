@@ -229,6 +229,97 @@ func runDownload(t *testing.T, state *tls.ConnectionState, token [16]byte, share
 	return sink.end.Sub(start)
 }
 
+func TestDownloadReorderedReceiptRange(t *testing.T) {
+	state := downloadTLS(t)
+	tx, err := newDatagram(state, [16]byte{132}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rx, err := newDatagram(state, [16]byte{132}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := downloadReceiver{local: io.Discard, expanded: true, deepHistory: true, pipe: &downloadPipe{1, tx}}
+	var got [][2]uint64
+	tx.send = func(wire []byte) error {
+		data, ok := rx.open(bytes.Clone(wire))
+		if !ok || len(data) != streamPrefix+ackSize {
+			t.Fatal("invalid receipt")
+		}
+		a := data[streamPrefix:]
+		got = append(got, [2]uint64{binary.BigEndian.Uint64(a[8:]), binary.BigEndian.Uint64(a[16:])})
+		return nil
+	}
+	// 10 still fits under 73. Flush before 74 pushes it out of
+	// the bitmap, then send the distant repair 9 on its own.
+	for _, id := range []uint64{12, 10, 11, 73, 74, 9} {
+		if err := r.deliver(append(binary.BigEndian.AppendUint64(nil, id), 1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := [][2]uint64{{73, 7<<61 | 1}, {74, 3<<62 | 3}, {9, 0}}
+	if len(got) != len(want) || r.unreported != 0 {
+		t.Fatal(got, r.unreported)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("receipt %d: got %x want %x", i, got[i], want[i])
+		}
+	}
+}
+
+// A small fraction of late packets should not turn a lossless link into
+// a stream of individual receipts, retransmissions and extra parity rows.
+func TestDownloadReorderedBatches(t *testing.T) {
+	state := downloadTLS(t)
+	synctest.Test(t, func(t *testing.T) {
+		const rtt = 75 * time.Millisecond
+		p := downloadPath{expanded: true, history: true, window: 1024, base: rtt, last: time.Now(), spacing: 130 * time.Microsecond}
+		var sink downloadSink
+		down := downloadLink{delay: rtt / 2, mbps: 100}
+		s, r, stop := downloadPeers(t, state, [16]byte{131}, &p, &down, &sink)
+		defer stop()
+		send, report := s.pipe.link.send, r.pipe.link.send
+		var packets, receipts int
+		s.pipe.link.send = func(b []byte) error {
+			down.delay = rtt / 2
+			packets++
+			if packets > 32 && packets%9 == 0 {
+				down.delay += 3 * time.Millisecond
+			}
+			return send(b)
+		}
+		r.pipe.link.send = func(b []byte) error {
+			receipts++
+			return report(b)
+		}
+		blocks := make(chan *downloadBlock, 128)
+		var want bytes.Buffer
+		for i := range cap(blocks) {
+			b := new(downloadBlock)
+			b.n = copy(b.data[:], bytes.Repeat([]byte{byte(i)}, 16000))
+			want.Write(b.data[:b.n])
+			if i == cap(blocks)-1 {
+				b.err = io.EOF
+			}
+			blocks <- b
+		}
+		start := time.Now()
+		err := s.transfer(t.Context(), blocks, make(chan *downloadBlock, cap(blocks)), func(_ uint64, b []byte) error {
+			if len(b) > 0 {
+				return fmt.Errorf("unexpected TLS fallback")
+			}
+			return nil
+		})
+		if err != nil || !bytes.Equal(want.Bytes(), sink.Bytes()) || p.flight != 0 || down.dropped != 0 {
+			t.Fatal(err, sink.Len(), p.flight, down.dropped)
+		}
+		if elapsed := sink.end.Sub(start); elapsed > 300*time.Millisecond || receipts > 260 || packets > 1900 {
+			t.Fatal(elapsed, receipts, packets)
+		}
+	})
+}
+
 // A short response can lose all four records and their original copies.
 // A warm socket gets one chance to recover without extending the deadline.
 func TestDownloadSilentOpening(t *testing.T) {
