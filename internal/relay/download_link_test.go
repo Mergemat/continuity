@@ -1176,8 +1176,14 @@ func TestDownloadTerminalGap(t *testing.T) {
 // Keep the next part of the response on UDP even if all retries vanish.
 func TestDownloadBodyGaps(t *testing.T) {
 	state := downloadTLS(t)
-	for _, gaps := range []int{1, 3, ackBatch} {
-		t.Run(fmt.Sprint(gaps), func(t *testing.T) {
+	for _, tc := range []struct{ gaps, first int }{
+		{1, 16}, {3, 16}, {ackBatch, 16},
+		// The application pauses after a short flight. Only 13 or 27
+		// receipts beyond the missing run can arrive before it resumes.
+		{5, 9}, {3, 10},
+	} {
+		gaps := tc.gaps
+		t.Run(fmt.Sprintf("%d-gaps-%d-later", gaps, tc.first*12-90-gaps), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var sink downloadSink
 				path := downloadPath{expanded: true, history: true}
@@ -1217,7 +1223,7 @@ func TestDownloadBodyGaps(t *testing.T) {
 					if i == cap(blocks)-1 {
 						b.err = io.EOF
 					}
-					if i < 16 {
+					if i < tc.first {
 						blocks <- b
 					} else {
 						rest = append(rest, b)

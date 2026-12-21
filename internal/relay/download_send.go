@@ -304,8 +304,17 @@ func (f *downloadFlight) nextRepair() *downloadSegment {
 // Larger blackouts keep the existing paced backlog recovery.
 func (f *downloadFlight) bodyGap(budget int) int {
 	if !f.path.history || f.base <= stripePrefix || f.outstanding > 64 ||
-		int(f.next-f.base)-f.outstanding < groupWidth ||
 		f.slot(f.base).received || f.slot(f.base).repairs < 3 {
+		return 0
+	}
+	// A reduced window or a quiet source may never produce a full
+	// group beyond the gap. With a measured path and a group of past
+	// confirmations, accept a full ACK batch if it also covers at
+	// least as many records as are still outstanding. Keep the full
+	// requirement at the path's heavy repair threshold.
+	later := int(f.next-f.base) - f.outstanding
+	if later < groupWidth && (f.srtt <= 0 || f.confirmed < groupWidth ||
+		f.repaired*4 >= f.confirmed || later < max(ackBatch, f.outstanding)) {
 		return 0
 	}
 	for count := 1; count <= budget; count++ {

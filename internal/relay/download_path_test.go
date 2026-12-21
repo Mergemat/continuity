@@ -477,3 +477,57 @@ func TestDownloadRepairWindow(t *testing.T) {
 		round(rtt, 16)
 	})
 }
+
+// A narrow flight can run out of source data or credit before it has
+// 32 later receipts. Model the two observed flights, including records
+// that are still in transit beyond the gap.
+func TestBodyGapWithLimitedFeedback(t *testing.T) {
+	for _, tc := range []struct {
+		base, next          uint64
+		pending             int
+		confirmed, repaired uint64
+	}{
+		{115, 139, 11, 98, 24}, {818, 855, 10, 589, 139},
+	} {
+		f := downloadFlight{
+			path: &downloadPath{history: true}, slots: make([]downloadSegment, 64),
+			base: tc.base, next: tc.next, outstanding: tc.pending,
+			confirmed: tc.confirmed, repaired: tc.repaired, srtt: 80 * time.Millisecond,
+		}
+		f.slot(f.base).repairs = 3
+		for id := f.base + 1; id <= f.next-uint64(f.outstanding); id++ {
+			f.slot(id).received = true
+		}
+		if f.bodyGap(ackBatch) != 1 {
+			t.Fatalf("base %d did not isolate a single exhausted record", tc.base)
+		}
+		f.srtt = 0
+		if f.bodyGap(ackBatch) != 0 {
+			t.Fatal("unmeasured path")
+		}
+		f.srtt = 80 * time.Millisecond
+		f.confirmed, f.repaired = groupWidth-1, 0
+		if f.bodyGap(ackBatch) != 0 {
+			t.Fatal("insufficient history")
+		}
+		f.confirmed, f.repaired = groupWidth, groupWidth/4
+		if f.bodyGap(ackBatch) != 0 {
+			t.Fatal("heavy repairs")
+		}
+		f.repaired = 0
+		f.outstanding = 1
+		f.next = f.base + ackBatch
+		if f.bodyGap(ackBatch) != 0 {
+			t.Fatal("less than one batch of receipts")
+		}
+		f.next++
+		if f.bodyGap(ackBatch) != 1 {
+			t.Fatal("one complete batch")
+		}
+		f.outstanding = tc.pending
+		f.next = f.base + uint64(2*f.outstanding-1)
+		if f.bodyGap(ackBatch) != 0 {
+			t.Fatal("more missing than confirmed")
+		}
+	}
+}
