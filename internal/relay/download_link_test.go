@@ -454,7 +454,7 @@ func TestDownloadPartialOpeningBudget(t *testing.T) {
 			_, err := receiver.Write(append(binary.BigEndian.AppendUint64(nil, id), p...))
 			return err
 		})
-		if err != nil || !bytes.Equal(data, sink.Bytes()) || sent != 9 || shared.flight != 0 || time.Since(start) > 1200*time.Millisecond {
+		if err != nil || !bytes.Equal(data, sink.Bytes()) || sent != 9 || shared.flight != 0 || !shared.resume.IsZero() || time.Since(start) > 1200*time.Millisecond {
 			t.Fatal(err, sink.Len(), sent, shared.flight, time.Since(start))
 		}
 	})
@@ -810,12 +810,18 @@ func TestDownloadExhaustedStartupGap(t *testing.T) {
 // before sending the body. Lose both copies of record three and its repair.
 func TestPartialOpeningBody(t *testing.T) {
 	state := downloadTLS(t)
-	for _, outage := range []bool{false, true} {
-		t.Run(fmt.Sprint(outage), func(t *testing.T) {
+	for _, mode := range []string{"recovered", "outage", "competing", "competing-outage", "lost-check", "stalled-writer"} {
+		slow := mode == "lost-check" || mode == "stalled-writer"
+		outage := mode == "outage" || mode == "competing-outage"
+		other := 0
+		if mode == "competing" || mode == "competing-outage" {
+			other = 1
+		}
+		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				const rtt = 75 * time.Millisecond
 				var sink downloadSink
-				shared := downloadPath{expanded: true, history: true}
+				shared := downloadPath{expanded: true, history: true, flight: other, window: initialWindow, last: time.Now()}
 				down := downloadLink{mbps: 100, delay: rtt / 2}
 				s, r, stop := downloadPeers(t, state, [16]byte{111}, &shared, &down, &sink)
 				defer stop()
@@ -823,22 +829,31 @@ func TestPartialOpeningBody(t *testing.T) {
 				sent := 0
 				s.pipe.link.send = func(p []byte) error {
 					sent++
-					if sent == 5 || sent == 6 || sent == 9 || outage && sent >= 10 {
+					if sent == 5 || sent == 6 || sent == 9 || outage && sent >= 10 || mode == "lost-check" && sent == 10 {
 						return nil
 					}
 					return send(p)
 				}
 				first := new(downloadBlock)
 				first.n = copy(first.data[:], bytes.Repeat([]byte{7}, 3970))
-				blocks := make(chan *downloadBlock, 6)
+				blocks := make(chan *downloadBlock, 32)
 				blocks <- first
 				want := bytes.Clone(first.data[:first.n])
-				body := bytes.Repeat([]byte{19}, 65536)
+				size := 65536
+				if slow {
+					size = 400000
+				}
+				body := bytes.Repeat([]byte{19}, size)
 				want = append(want, body...)
 				start := time.Now()
 				ordered := 0
 				err := s.transfer(t.Context(), blocks, make(chan *downloadBlock, cap(blocks)), func(id uint64, p []byte) error {
 					ordered += len(p)
+					if mode == "stalled-writer" && id == 3 {
+						time.Sleep(1200 * time.Millisecond)
+					} else if slow {
+						time.Sleep(time.Duration(len(p)) * time.Millisecond / 50)
+					}
 					_, err := r.Write(append(binary.BigEndian.AppendUint64(nil, id), p...))
 					if id == 3 {
 						time.AfterFunc(rtt*2, func() {
@@ -859,8 +874,16 @@ func TestPartialOpeningBody(t *testing.T) {
 				if outage {
 					expected += len(body)
 				}
-				if err != nil || ordered != expected || !bytes.Equal(want, sink.Bytes()) || shared.flight != 0 || time.Since(start) > time.Second {
-					t.Fatal(err, ordered, expected, sink.Len(), sent, shared.flight, time.Since(start))
+				if slow {
+					t.Log("elapsed", time.Since(start), "TLS bytes", ordered)
+					if ordered >= len(body)/2 || time.Since(start) > 3*time.Second {
+						t.Fatal("slow fallback stranded the response")
+					}
+				} else if ordered != expected || time.Since(start) > time.Second {
+					t.Fatal(ordered, expected, time.Since(start))
+				}
+				if err != nil || !bytes.Equal(want, sink.Bytes()) || shared.flight != other || !shared.resume.IsZero() {
+					t.Fatal(err, ordered, expected, sink.Len(), sent, shared.flight, shared.resume, time.Since(start))
 				}
 			})
 		})

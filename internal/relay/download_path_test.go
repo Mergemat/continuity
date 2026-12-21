@@ -407,3 +407,26 @@ func TestDownloadBodyGapBudget(t *testing.T) {
 		t.Fatal("skipped remaining datagram repair")
 	}
 }
+
+func TestSharedOpeningRetry(t *testing.T) {
+	now := time.Now()
+	p := downloadPath{history: true, expanded: true, base: 80 * time.Millisecond, window: initialWindow, flight: 3}
+	if p.reserveOpeningRetry(now, 0, 1) || p.reserveOpeningRetry(now, 2, 2) || p.reserveOpeningRetry(now, 2, 1) {
+		t.Fatal("unreserved or batch copy slipped past competing senders")
+	}
+	if !p.reserveOpeningRetry(now, 1, 1) || !p.next.After(now) || p.flight != 3 {
+		t.Fatal("missing charge for the one outstanding repair")
+	}
+	if p.reserveOpeningRetry(now, 1, 1) {
+		t.Fatal("two streams used the same pacing interval")
+	}
+	p.flight = initialWindow + 1
+	if p.reserveOpeningRetry(p.next, 1, 1) {
+		t.Fatal("repaired above the reduced window")
+	}
+	p.flight = 3
+	p.history = false
+	if p.reserveOpeningRetry(p.next, 1, 1) {
+		t.Fatal("changed legacy feedback behavior")
+	}
+}

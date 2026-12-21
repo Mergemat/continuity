@@ -544,7 +544,12 @@ func (p *downloadPath) reserveOpeningRetry(now time.Time, outstanding, copies in
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	rtt := p.openingRTT(now)
-	if p.flight != outstanding || p.next.After(now) || rtt <= 0 {
+	// A single opening hole already owns one slot. Its last copy can
+	// use that slot while other streams are active, but must still pay
+	// for its turn on the shared pacing clock. New probes and batches
+	// require exclusive use of the path.
+	shared := p.history && outstanding == 1 && copies == 1 && p.flight > 1 && p.flight <= p.credit()
+	if (!shared && p.flight != outstanding) || p.next.After(now) || rtt <= 0 {
 		return false
 	}
 	p.next = now.Add(time.Duration(copies) * max(p.interval(), rtt/time.Duration(p.target())))

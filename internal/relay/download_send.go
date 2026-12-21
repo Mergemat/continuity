@@ -112,7 +112,15 @@ func (f *downloadFlight) releaseExtension() {
 // A single exhausted gap behind a healthy run only needs TLS on this
 // stream. Confirmed later records show that the socket still delivers.
 func (f *downloadFlight) isolatedGap() bool {
-	if !f.path.history || f.outstanding != 1 || f.next-f.base < 4 || f.confirmed < 32 || f.repaired*8 >= f.confirmed {
+	if !f.path.history || f.outstanding != 1 {
+		return false
+	}
+	// The first response can be only four records. Three receipts and
+	// one lost retry justify filling this stream, not a session pause.
+	if f.next == 5 && f.confirmed == 3 && f.srtt > 0 && f.slot(f.base).repairs > 0 {
+		return true
+	}
+	if f.next-f.base < 4 || f.confirmed < 32 || f.repaired*8 >= f.confirmed {
 		return false
 	}
 	oldest := f.slot(f.base)
@@ -577,7 +585,7 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 					if err := stream(f.next, data[:n]); err != nil {
 						return err
 					}
-					if watchFallback && writes.slow(n, time.Since(start)) && (attempts == 0 || !time.Now().Before(until)) {
+					if watchFallback && writes.slow(n, time.Since(start)) && !time.Now().Before(until) {
 						slowWrite = true
 					}
 					f.next++
@@ -742,6 +750,10 @@ func (s *downloadSender) transfer(ctx context.Context, blocks <-chan *downloadBl
 						}
 						continue
 					}
+					// An opening check can be lost or expire while the writer
+					// is blocked. If the body later stalls on TLS, let it use
+					// the same bounded checks as any other fallback.
+					watchFallback = true
 					probe = f.base
 					until = now.Add(time.Second)
 					f.link = nil
