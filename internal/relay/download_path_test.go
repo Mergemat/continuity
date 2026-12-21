@@ -3,6 +3,7 @@ package relay
 import (
 	"io"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -446,4 +447,33 @@ func TestRecoveryRequiresContiguousProgress(t *testing.T) {
 	if r.faster(now.Add(3*maxYield), 36500) {
 		t.Fatal("equal delivery was treated as faster")
 	}
+}
+
+// A delayed batch can contain both original receipts and repair receipts.
+// It does not describe two independent rounds of congestion.
+func TestDownloadRepairWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const rtt = 75 * time.Millisecond
+		p := downloadPath{history: true, expanded: true, base: rtt, window: 100}
+		round := func(elapsed time.Duration, want int) {
+			t.Helper()
+			n := p.window
+			p.flight = n
+			for i := range n {
+				p.delivered(elapsed, i%3 == 0)
+			}
+			if p.window != want || p.flight != 0 || p.round != 0 || p.repairs != 0 {
+				t.Fatalf("window %d want %d flight %d round %d repairs %d", p.window, want, p.flight, p.round, p.repairs)
+			}
+		}
+		round(rtt, 70)
+		time.Sleep(rtt)
+		round(rtt, 70)
+		time.Sleep(rtt)
+		round(rtt, 49)
+		round(2*rtt, 34)
+		round(0, 23)
+		p.history = false
+		round(rtt, 16)
+	})
 }

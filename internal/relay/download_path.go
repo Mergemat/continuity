@@ -30,6 +30,7 @@ type downloadPath struct {
 	validated             time.Time
 	validationRTT         time.Duration
 	reduced, probed       time.Time
+	windowCut             time.Time
 	wake                  chan struct{}
 }
 
@@ -82,7 +83,7 @@ func (p *downloadPath) reserve(now time.Time) (<-chan struct{}, time.Duration) {
 		p.clean = 0
 		p.lossy.Store(false)
 		p.sampled = false
-		p.reduced, p.probed = time.Time{}, time.Time{}
+		p.reduced, p.probed, p.windowCut = time.Time{}, time.Time{}, time.Time{}
 		p.spacing = 0
 		p.base, p.best = 0, 0
 		p.next = time.Time{}
@@ -138,7 +139,7 @@ func (p *downloadPath) abandon(n int, stalled bool) {
 		p.window = initialWindow
 		p.round, p.repairs = 0, 0
 		p.best = 0
-		p.reduced, p.probed = time.Time{}, time.Time{}
+		p.reduced, p.probed, p.windowCut = time.Time{}, time.Time{}, time.Time{}
 		p.spacing = 0
 		p.next = time.Time{}
 	}
@@ -182,10 +183,17 @@ func (p *downloadPath) delivered(elapsed time.Duration, repaired bool) {
 			}
 			p.previous = p.best
 		}
+		// A repair receipt can describe traffic sent a round trip before
+		// the cut, then retransmitted a round trip later. Hold the smaller
+		// window through that feedback only while fresh RTTs stay flat.
 		switch {
+		case p.history && p.repairs*5 >= p.round && p.best > 0 && p.best <= p.base+5*time.Millisecond && time.Since(p.windowCut) < 2*p.base:
+			// Neither open more credit nor charge the same loss again.
 		case p.repairs*4 >= p.round || p.best > p.base+p.base/2+10*time.Millisecond:
+			p.windowCut = time.Now()
 			p.window = max(initialWindow, p.window*7/10)
 		case p.repairs*5 >= p.round || p.best > p.base+p.base/4+5*time.Millisecond:
+			p.windowCut = time.Now()
 			p.window = max(initialWindow, p.window*9/10)
 		default:
 			p.window = min(p.ceiling(), p.target())
