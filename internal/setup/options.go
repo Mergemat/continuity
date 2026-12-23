@@ -17,6 +17,7 @@ type options struct {
 	target, address, alternate, name, device string
 	port                                     int
 	yes, allPorts, fullTunnel, app           bool
+	upgrade, check                           bool
 }
 
 var (
@@ -41,6 +42,8 @@ func parseOptions(args []string) (options, error) {
 	})
 	fs.BoolVar(&o.allPorts, "all-ports", false, "")
 	fs.BoolVar(&o.fullTunnel, "full-tunnel", false, "")
+	fs.BoolVar(&o.upgrade, "upgrade-gateway", false, "")
+	fs.BoolVar(&o.check, "check", false, "")
 	fs.BoolVar(&o.yes, "yes", false, "")
 	fs.BoolVar(&o.app, "app", false, "")
 	// Accept flags on either side of the single SSH destination.
@@ -61,6 +64,16 @@ func parseOptions(args []string) (options, error) {
 	}
 	if o.target == "" || o.app && !o.yes {
 		return o, errors.New("provide an SSH destination and confirm setup")
+	}
+	var overrides bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "port", "alternate", "all-ports", "full-tunnel":
+			overrides = true
+		}
+	})
+	if o.check && !o.upgrade || o.upgrade && overrides {
+		return o, errors.New("use --upgrade-gateway with the saved profile name and SSH host only")
 	}
 	if o.port < 1024 || o.port > 65535 {
 		return o, errors.New("use a gateway port from 1024 to 65535")

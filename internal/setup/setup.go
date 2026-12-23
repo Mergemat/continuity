@@ -46,6 +46,8 @@ type request struct {
 	AllPorts           bool
 	Device             []byte
 	Pin                []byte
+	Upgrade, Check     bool
+	DeviceID           string
 }
 type response struct {
 	Address string
@@ -57,7 +59,7 @@ type response struct {
 func Run(ctx context.Context, args []string) error {
 	o, err := parseOptions(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Println("continuity setup HOST [--name NAME] [--port 8444] [--alternate IP] [--all-ports] [--full-tunnel] [--yes]\nUse a VPS IP or root SSH alias. Full tunnel skips your global rules and blocks.")
+		fmt.Println("continuity setup HOST [--name NAME] [--port 8444] [--alternate IP] [--all-ports] [--full-tunnel] [--yes]\ncontinuity setup HOST --name NAME --upgrade-gateway [--check] [--yes]\nUse a VPS IP or root SSH alias. Full tunnel skips your global rules and blocks.")
 		return nil
 	}
 	if err != nil {
@@ -66,8 +68,12 @@ func Run(ctx context.Context, args []string) error {
 	if runtime.GOOS != "darwin" || os.Geteuid() == 0 {
 		return errors.New("run setup as your regular Mac user")
 	}
-	if !o.yes {
-		fmt.Printf("Install Flow on %s (port %d) and save %q in Celare? [y/N] ", o.target, o.port, o.name)
+	if !o.yes && !o.check {
+		if o.upgrade {
+			fmt.Printf("Update %q on %s to Flow? This may restart the gateway. [y/N] ", o.name, o.target)
+		} else {
+			fmt.Printf("Install Flow on %s (port %d) and save %q in Celare? [y/N] ", o.target, o.port, o.name)
+		}
 		var confirm string
 		if _, err := fmt.Scanln(&confirm); err != nil || !strings.EqualFold(confirm, "y") {
 			return errors.New("cancelled")
@@ -84,7 +90,7 @@ func Run(ctx context.Context, args []string) error {
 	if err == nil {
 		if o.app {
 			fmt.Println("[ready]")
-		} else {
+		} else if !o.check {
 			fmt.Printf("Ready. Select %q in Celare to connect.\n", o.name)
 		}
 		return nil
@@ -97,7 +103,7 @@ func Run(ctx context.Context, args []string) error {
 		f.code = "setup_failed"
 	}
 	fmt.Printf("[error:%s]\n", f.code)
-	return errors.New("pairing did not finish")
+	return errors.New("setup did not finish")
 }
 
 func (o options) pair(ctx context.Context, step func(int, string)) error {
@@ -120,8 +126,10 @@ func (o options) pair(ctx context.Context, step func(int, string)) error {
 		}
 	}
 	parent := filepath.Join(cli.dir, "continuity")
-	if err := os.MkdirAll(parent, 0700); err != nil {
-		return err
+	if !o.upgrade {
+		if err := os.MkdirAll(parent, 0700); err != nil {
+			return err
+		}
 	}
 	if err := safeDir(cli.dir, 0022); err != nil {
 		return err
@@ -134,6 +142,9 @@ func (o options) pair(ctx context.Context, step func(int, string)) error {
 		return err
 	}
 	defer lock.Close()
+	if o.upgrade {
+		return o.update(ctx, cli, core, step)
+	}
 	saved, err := cli.profile(ctx, o)
 	if err != nil {
 		return err
@@ -308,32 +319,41 @@ test "$(id -u)" = 0
 case "$(uname -m)" in x86_64) arch=amd64;; aarch64|arm64) arch=arm64;; *) exit 2;; esac
 dir=$(mktemp -d /opt/.flow-XXXXXXXX)
 trap 'rm -rf "$dir"' EXIT
-tar -xzf - -C "$dir"
+head -c %d > "$dir/bundle"
+tar -xzf "$dir/bundle" -C "$dir"
 "$dir/continuity-$arch" provision `
 
-func (o options) send(ctx context.Context, archive string, r request) (response, error) {
-	var reply response
+func (o options) ssh(ctx context.Context, archive string, r request) (*exec.Cmd, []byte, error) {
 	data, err := os.ReadFile(archive)
 	if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != buildinfo.GatewaysSHA256 {
-		return reply, errors.New("restore the matching gateway archive from the Mac release")
+		return nil, nil, errors.New("restore the matching gateway archive from the Mac release")
 	}
 	raw, err := json.Marshal(r)
 	if err != nil {
-		return reply, err
+		return nil, nil, err
 	}
 	args := []string{"-T", "-oConnectTimeout=15", "-oClearAllForwardings=yes", "-oForwardAgent=no"}
 	if o.app {
 		args = append(args, "-oBatchMode=yes", "-oStrictHostKeyChecking=yes")
 	}
-	args = append(args, "--", o.target, bootstrap+base64.StdEncoding.EncodeToString(raw))
-	ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
-	defer cancel()
+	args = append(args, "--", o.target, fmt.Sprintf(bootstrap, len(data))+base64.StdEncoding.EncodeToString(raw))
 	cmd := exec.CommandContext(ctx, "/usr/bin/ssh", args...)
-	cmd.Stdin = bytes.NewReader(data)
 	if !o.app {
 		cmd.Stderr = os.Stderr
 	}
 	cmd.WaitDelay = time.Second
+	return cmd, data, nil
+}
+
+func (o options) send(ctx context.Context, archive string, r request) (response, error) {
+	var reply response
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+	defer cancel()
+	cmd, data, err := o.ssh(ctx, archive, r)
+	if err != nil {
+		return reply, err
+	}
+	cmd.Stdin = bytes.NewReader(data)
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return reply, err

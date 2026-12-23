@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -26,11 +27,15 @@ func (c celare) run(ctx context.Context, dst any, args ...string) error {
 	out, err := cmd.Output()
 	var result struct {
 		OK    bool
+		Next  []string
 		Data  json.RawMessage
 		Error struct{ Code string }
 	}
 	if json.Unmarshal(out, &result) != nil {
 		return configInvalid
+	}
+	if args[0] == "status" && slices.Contains(result.Next, "celare service install") {
+		return failure{"service_outdated", "update the Celare background service first"}
 	}
 	if result.Error.Code == "routing_required" {
 		return failure{"routing_required", "check global and proxy DNS in Celare or choose Full tunnel"}
@@ -59,44 +64,18 @@ func (c celare) profile(ctx context.Context, o options) (string, error) {
 	if err := c.run(ctx, nil, args...); err != nil {
 		return "", err
 	}
-	var nodes []struct {
-		Name, Source, Protocol, Transport string
-		FullTunnel                        bool
-	}
-	if err := c.run(ctx, &nodes, "nodes", "list"); err != nil {
+	saved, err := c.loadProfile(ctx, o.name)
+	if err != nil || saved.Name == "" {
 		return "", err
 	}
-	for _, n := range nodes {
-		if n.Name != o.name {
-			continue
-		}
-		if n.Protocol != "continuity" || n.Source != "config" || n.Transport != "flow" {
-			return "", profileTaken
-		}
-		if n.FullTunnel != o.fullTunnel {
-			return "", failure{"routing_mismatch", "use the saved profile's routing mode"}
-		}
-		var saved struct {
-			Node struct {
-				Username, Address, Protocol string
-				Port                        int
-				Packet                      struct {
-					Flow, UDP, Extended bool
-					Alternate           string
-				}
-			}
-		}
-		if err := c.run(ctx, &saved, "nodes", "show", "--reveal", "--", o.name); err != nil {
-			return "", err
-		}
-		p := saved.Node
-		if p.Protocol != "continuity" || p.Username != o.device || p.Port != o.port || p.Address == "" || o.address != "" && p.Address != o.address ||
-			!p.Packet.Flow || !p.Packet.UDP || p.Packet.Extended != o.allPorts || p.Packet.Alternate != o.altEndpoint() {
-			return "", profileTaken
-		}
-		return p.Address, nil
+	if saved.FullTunnel != o.fullTunnel {
+		return "", failure{"routing_mismatch", "use the saved profile's routing mode"}
 	}
-	return "", nil
+	p := saved.Node
+	if !p.Packet.Flow || p.Username != o.device || p.Port != o.port || o.address != "" && p.Address != o.address || p.Packet.Extended != o.allPorts || p.Packet.Alternate != o.altEndpoint() {
+		return "", profileTaken
+	}
+	return p.Address, nil
 }
 
 func (c celare) add(ctx context.Context, o options, ip string) error {

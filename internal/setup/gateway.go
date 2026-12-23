@@ -49,6 +49,9 @@ func Provision(ctx context.Context, arg string) error {
 	if _, scan := fmt.Sscanf(string(version), "%d", &major); err != nil || scan != nil || major < 247 {
 		return errors.New("the VPS needs systemd 247 or newer")
 	}
+	if r.Upgrade {
+		return r.serveUpdate(ctx, os.Stdin, os.Stdout)
+	}
 	reply, err := r.install("/opt", "/etc/systemd/system", ctl)
 	if err != nil {
 		return err

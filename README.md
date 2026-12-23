@@ -17,6 +17,20 @@ The app leaves existing gateways and firewall rules in place. Each new pairing u
 
 [Pairing, routing and recovery](https://github.com/Mergemat/celare/blob/main/docs/continuity.md)
 
+## Update an existing gateway
+
+Install the latest Celare, then choose **Update** in the Celare menu if the Mac service needs it. Disconnect from the VPN you want to update or switch to another one. Right-click its profile and choose **Update Gateway…**. Confirm the SSH destination and click **Update Gateway**.
+
+Celare checks the installed version and both public certificates. A current gateway passes through the HTTPS test without a restart. An older managed gateway restarts on its existing port. Celare keeps the keys, name, access and routing rules and moves older pairings to Flow. The VPS restores its previous files if startup or verification fails. If SSH is interrupted, retry to confirm the result. Updating does not renew the pairing.
+
+To check the version from Terminal without installing anything, use the bundled Mac command with your SSH alias and exact profile name.
+
+```sh
+continuity setup HOST --name "PROFILE" --upgrade-gateway --check
+```
+
+Omit `--check` to update. The command prompts for confirmation.
+
 ## Development
 
 Run `make test` for the race tests and local gateway checks. On a Mac, `make release VERSION=...` builds the two Linux archives and a universal Mac archive with the matching gateway binaries and packet core. The Mac command verifies their checksums before use.

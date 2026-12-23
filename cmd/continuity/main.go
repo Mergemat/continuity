@@ -47,6 +47,10 @@ func run(ctx context.Context, args []string) error {
 		return setup.Run(ctx, args[1:])
 	}
 	if len(args) == 2 && args[0] == "provision" {
+		// Give an in-flight gateway update a chance to restore the old service on SSH loss.
+		signal.Ignore(syscall.SIGPIPE)
+		ctx, stop := signal.NotifyContext(ctx, syscall.SIGHUP)
+		defer stop()
 		return setup.Provision(ctx, args[1])
 	}
 	if len(args) == 3 && args[0] == "identity" {
