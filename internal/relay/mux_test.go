@@ -78,10 +78,26 @@ func muxFixture(t *testing.T, blocked bool, dropPct int, delay time.Duration) (*
 	tuneUDPSocket(hub.socket)
 	server := hub.socket.LocalAddr().(*net.UDPAddr).AddrPort()
 	var upPkts, downPkts atomic.Int64
-	var blockedFlag atomic.Bool
-	blockedFlag.Store(blocked)
 
 	go func() {
+		// A fixed delay preserves packet order. A timer goroutine per packet
+		// instead turns a burst into arbitrary reordering on busy runners.
+		type delivery struct {
+			at   time.Time
+			dest netip.AddrPort
+			data []byte
+		}
+		var pending chan delivery
+		if delay > 0 {
+			pending = make(chan delivery, 4096)
+			defer close(pending)
+			go func() {
+				for d := range pending {
+					time.Sleep(time.Until(d.at))
+					_, _ = proxy.WriteToUDPAddrPort(d.data, d.dest)
+				}
+			}()
+		}
 		var client netip.AddrPort
 		var b [muxMaxWire + 1]byte
 		var seq uint64
@@ -99,18 +115,14 @@ func muxFixture(t *testing.T, blocked bool, dropPct int, delay time.Duration) (*
 				client = src
 				upPkts.Add(1)
 			}
-			if blockedFlag.Load() || !dest.IsValid() {
+			if blocked || !dest.IsValid() {
 				continue
 			}
 			if dropPct > 0 && int((seq*37)%100) < dropPct {
 				continue
 			}
-			if delay > 0 {
-				cp := bytes.Clone(b[:n])
-				d := dest
-				time.AfterFunc(delay, func() {
-					_, _ = proxy.WriteToUDPAddrPort(cp, d)
-				})
+			if pending != nil {
+				pending <- delivery{time.Now().Add(delay), dest, bytes.Clone(b[:n])}
 			} else {
 				_, _ = proxy.WriteToUDPAddrPort(b[:n], dest)
 			}
@@ -235,7 +247,7 @@ func TestMuxHalfClose(t *testing.T) {
 }
 
 func TestMuxConcurrentLossyLink(t *testing.T) {
-	f, _, _, _ := muxFixture(t, false, 5, 15*time.Millisecond)
+	f, _, up, down := muxFixture(t, false, 5, 15*time.Millisecond)
 	f.check(t)
 	if !f.client.flow.live.mux.waitReady(t.Context(), 2*time.Second) {
 		t.Fatal("mux not ready on 5% lossy link")
@@ -260,7 +272,7 @@ func TestMuxConcurrentLossyLink(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		if err != nil {
-			t.Fatalf("concurrent lossy stream failed: %v", err)
+			t.Fatalf("concurrent lossy stream failed: %v (packets up=%d down=%d)", err, up.Load(), down.Load())
 		}
 	}
 }

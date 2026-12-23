@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 bin_dir = Path(sys.argv[1]).resolve()
 cli = bin_dir / "continuity"
@@ -54,7 +55,8 @@ def smoke(directory):
                        stdout=subprocess.DEVNULL, check=True)
     with socket.socket(type=socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
-        addr = f"127.0.0.1:{sock.getsockname()[1]}"
+        endpoint = sock.getsockname()
+        addr = f"{endpoint[0]}:{endpoint[1]}"
     server = dict(listen=addr, identity="gateway",
                   devices=[dict(certificate="device.pem", udp=True, tcp_ports="8443")])
     client = dict(remote=addr, identity="device", server_certificate="gateway.pem",
@@ -62,6 +64,18 @@ def smoke(directory):
     (directory / "gateway.json").write_text(json.dumps(server))
     p = subprocess.Popen([cli, "serve", "gateway.json"], cwd=directory)
     try:
+        # Popen returns before the gateway has opened its listener. Wait for
+        # TCP readiness without retrying any of the authentication checks.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                with socket.create_connection(endpoint, timeout=1):
+                    break
+            except ConnectionRefusedError:
+                if p.poll() is not None or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
+
         def check(config, expected):
             (directory / "client.json").write_text(json.dumps(config))
             result = subprocess.run([cli, "check", "client.json"], cwd=directory,
