@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/netip"
@@ -30,6 +31,11 @@ func LiteralIP(text string) (netip.Addr, error) {
 // The two endpoints generate different identities. Each peer receives
 // only the other endpoint's public certificate through a trusted channel.
 func Generate(id, ips string) error {
+	return Write(id, ips, os.Stdout)
+}
+
+// Write creates the local identity and reports its public fingerprint to out.
+func Write(id, ips string, out io.Writer) error {
 	cert, key, err := newPair(ips)
 	if err != nil {
 		return err
@@ -56,7 +62,7 @@ func Generate(id, ips string) error {
 	if err := save(id+".pem", cert); err != nil {
 		return err
 	}
-	fmt.Printf("public certificate SHA-256 %x\n", sha256.Sum256(cert.Bytes))
+	fmt.Fprintf(out, "public certificate SHA-256 %x\n", sha256.Sum256(cert.Bytes))
 	return nil
 }
 

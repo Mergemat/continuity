@@ -14,9 +14,11 @@ import (
 	"github.com/Mergemat/continuity/internal/buildinfo"
 	"github.com/Mergemat/continuity/internal/identity"
 	"github.com/Mergemat/continuity/internal/relay"
+	"github.com/Mergemat/continuity/internal/setup"
 )
 
-const usage = `continuity identity NAME IP    Create an identity valid for 90 days
+const usage = `continuity setup HOST         Pair a Flow gateway with Celare over SSH
+continuity identity NAME IP    Create an identity valid for 90 days
 continuity serve CONFIG.json   Start the Flow gateway
 continuity check CONFIG.json   Verify the gateway without changing routes`
 
@@ -33,11 +35,20 @@ func main() {
 	defer stop()
 	if err := run(ctx, args); err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		if errors.Is(err, setup.ErrPortTaken) {
+			os.Exit(23)
+		}
 		os.Exit(1)
 	}
 }
 
 func run(ctx context.Context, args []string) error {
+	if len(args) > 0 && args[0] == "setup" {
+		return setup.Run(ctx, args[1:])
+	}
+	if len(args) == 2 && args[0] == "provision" {
+		return setup.Provision(ctx, args[1])
+	}
 	if len(args) == 3 && args[0] == "identity" {
 		return identity.Generate(args[1], args[2])
 	}

@@ -8,7 +8,7 @@ import (
 )
 
 func allowed(dst netip.AddrPort, packet, udp bool, grant ports.Grant) bool {
-	if !dst.IsValid() || dst.Addr().Is4In6() || !public(dst.Addr()) || dst.Port() == 0 || dst.Port() == 53 {
+	if !dst.IsValid() || dst.Addr().Is4In6() || !PublicIP(dst.Addr()) || dst.Port() == 0 || dst.Port() == 53 {
 		return false
 	}
 	if packet {
@@ -30,7 +30,8 @@ var excluded = []netip.Prefix{
 }
 var v6global = netip.MustParsePrefix("2000::/3")
 
-func public(ip netip.Addr) bool {
+// PublicIP reports whether an address is public unicast under the relay policy.
+func PublicIP(ip netip.Addr) bool {
 	ip = ip.Unmap()
 	if ip.Zone() != "" || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.Is6() && !v6global.Contains(ip) {
 		return false

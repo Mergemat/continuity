@@ -5,8 +5,10 @@ import "fmt"
 
 // Release builds set these values with the Go linker's -X flag.
 var (
-	Version = "dev"
-	Commit  = "unknown"
+	Version        = "dev"
+	Commit         = "unknown"
+	MacCoreSHA256  string
+	GatewaysSHA256 string
 )
 
 // PrintVersion handles the version option before any key, device or network I/O.
