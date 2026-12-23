@@ -26,6 +26,22 @@ func (l *firstPaused) Accept() (net.Conn, error) {
 	return l.Listener.Accept()
 }
 
+// Recovery tests pause the first connection and count replacement handshakes.
+// A cold Check can compare two paths when setup takes over 500 ms. Acquire
+// a normal application path so the second handshake belongs to recovery.
+func recoveryPath(t *testing.T, f *fixture) *flowPathConn {
+	t.Helper()
+	first, err := f.client.acquireFlow(t.Context(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.client.flow.releasePath(first)
+	if f.handshakes.Load() != 1 || f.dials.Load() != 0 {
+		t.Fatal("expected one authenticated path and no open destinations")
+	}
+	return first
+}
+
 func TestNewFlowsDuringReturnPathStall(t *testing.T) {
 	testReturnPathStall(t, true)
 }
@@ -40,8 +56,7 @@ func testReturnPathStall(t *testing.T, established bool) {
 	t.Parallel()
 	l := &firstPaused{silentListener: &silentListener{Listener: listenTest(t)}}
 	f := fixtureOn(t, l, 32, nil)
-	f.check(t)
-	first := f.client.flow.live
+	first := recoveryPath(t, f)
 	resume := make(chan struct{})
 	release := sync.OnceFunc(func() { close(resume) })
 	defer release()
@@ -148,8 +163,7 @@ func TestRecoveryHandshake(t *testing.T) {
 				}
 				return nil, nil
 			})
-			f.check(t)
-			first := f.client.flow.live
+			first := recoveryPath(t, f)
 			c := startFlow(t.Context(), f.client, true)
 			defer c.Close()
 			if err := roundTrip(c, 64); err != nil {
@@ -264,8 +278,7 @@ func TestRecoveryDoesNotStackConnections(t *testing.T) {
 	later := &silentListener{Listener: listenTest(t)}
 	l := &firstPaused{silentListener: &silentListener{Listener: later}}
 	f := fixtureOn(t, l, 8, nil)
-	f.check(t)
-	first := f.client.flow.live
+	first := recoveryPath(t, f)
 	pause := func(l *silentListener) {
 		resume := make(chan struct{})
 		l.pause.Store(&resume)
@@ -304,8 +317,7 @@ func TestRecoveryRetainsPendingOpen(t *testing.T) {
 	t.Parallel()
 	l := &firstPaused{silentListener: &silentListener{Listener: listenTest(t)}}
 	f := fixtureOn(t, l, 8, nil)
-	f.check(t)
-	first := f.client.flow.live
+	first := recoveryPath(t, f)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	established := startFlow(ctx, f.client, false)
