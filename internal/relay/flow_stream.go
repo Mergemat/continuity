@@ -36,6 +36,12 @@ func sendFlow(ctx context.Context, src io.Reader, dst io.Writer, cover *flowwire
 	}
 	b := make([]byte, size)
 	remaining := pendingWindow
+	var lastDeadline time.Time
+	defer func() {
+		if ctl != nil && !lastDeadline.IsZero() {
+			_ = ctl.SetWriteDeadline(time.Time{})
+		}
+	}()
 	for {
 		if ready != nil {
 			select {
@@ -46,7 +52,7 @@ func sendFlow(ctx context.Context, src io.Reader, dst io.Writer, cover *flowwire
 		}
 		payload := b[flowwire.Header:]
 		if ready != nil && !udp && remaining > flowwire.Header {
-			payload = payload[:remaining-flowwire.Header]
+			payload = payload[:min(len(payload), remaining-flowwire.Header)]
 		}
 		n, err := src.Read(payload)
 		if n > 0 {
@@ -54,8 +60,12 @@ func sendFlow(ctx context.Context, src io.Reader, dst io.Writer, cover *flowwire
 				return flowwire.ErrRecord
 			}
 			if ctl != nil {
-				if e := ctl.SetWriteDeadline(time.Now().Add(15 * time.Second)); e != nil {
-					return e
+				now := time.Now()
+				if lastDeadline.IsZero() || now.Sub(lastDeadline) >= time.Second {
+					if e := ctl.SetWriteDeadline(now.Add(15 * time.Second)); e != nil {
+						return e
+					}
+					lastDeadline = now
 				}
 			}
 			// Hold one local read when the window is full. Always read UDP
@@ -81,9 +91,6 @@ func sendFlow(ctx context.Context, src io.Reader, dst io.Writer, cover *flowwire
 			}
 			if ctl != nil {
 				if e := ctl.Flush(); e != nil {
-					return e
-				}
-				if e := ctl.SetWriteDeadline(time.Time{}); e != nil {
 					return e
 				}
 			}
@@ -120,7 +127,7 @@ func receiveFlow(r io.Reader, local io.Writer, udp, down bool) error {
 
 // Do not let a response FIN close the independent upload. The handler owns
 // the ResponseWriter until both directions have finished or have been reset.
-func serveStream(ctx context.Context, local io.ReadWriteCloser, body io.ReadCloser, w http.ResponseWriter, ctl *http.ResponseController, udp bool, conn *connection, ordered *downloadSender) {
+func serveStream(ctx context.Context, local io.ReadWriteCloser, body io.ReadCloser, w http.ResponseWriter, ctl *http.ResponseController, udp bool, conn *connection) {
 	stop := context.AfterFunc(ctx, func() { local.Close() })
 	defer stop()
 	uploaded := make(chan error, 1)
@@ -131,13 +138,8 @@ func serveStream(ctx context.Context, local io.ReadWriteCloser, body io.ReadClos
 		}
 		uploaded <- err
 	}()
-	var err error
-	if ordered != nil {
-		err = ordered.copy(ctx, local, w, ctl, conn)
-	} else {
-		download := conn.queue.reader(ctx, local, udp)
-		err = sendFlow(ctx, download, w, conn.cover, udp, ctl, nil)
-	}
+	download := conn.queue.reader(ctx, local, udp)
+	err := sendFlow(ctx, download, w, conn.cover, udp, ctl, nil)
 	if err == nil {
 		ctl.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		err = flowwire.WriteFIN(w)

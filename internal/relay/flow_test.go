@@ -55,7 +55,7 @@ func fixtureWithHello(t testing.TB, pc net.Listener, limit int, dial dialFunc, h
 	t.Helper()
 	return fixtureWithHub(t, pc, limit, dial, hello, nil)
 }
-func fixtureWithHub(t testing.TB, pc net.Listener, limit int, dial dialFunc, hello func(*tls.ClientHelloInfo) (*tls.Config, error), hub *datagramHub) *fixture {
+func fixtureWithHub(t testing.TB, pc net.Listener, limit int, dial dialFunc, hello func(*tls.ClientHelloInfo) (*tls.Config, error), hub *muxHub) *fixture {
 	t.Helper()
 	f := new(fixture)
 	dir := t.TempDir()

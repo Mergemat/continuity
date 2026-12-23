@@ -10,7 +10,7 @@ import (
 // Linux uapi/linux/tcp.h. The frozen syscall package omits this on amd64.
 const (
 	tcpNotSentLowat = 25
-	unsentLimit     = 1
+	unsentLimit     = 256 << 10
 )
 
 // Prefer BBR without changing the host's default congestion control.

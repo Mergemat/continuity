@@ -32,8 +32,8 @@ func newWriteGate(busy func() bool) *backlog {
 }
 
 const (
-	initialBurst  = 32 << 10
-	queuedBytes   = 8 << 10
+	initialBurst  = 128 << 10
+	queuedBytes   = 256 << 10
 	maxYield      = 250 * time.Millisecond
 	sustainedWait = 32 * time.Millisecond
 	openGrace     = 40 * time.Millisecond

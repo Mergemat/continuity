@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/netip"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/Mergemat/continuity/internal/capacity"
@@ -46,7 +45,7 @@ type policy struct {
 
 type dialFunc func(context.Context, netip.AddrPort, bool) (io.ReadWriteCloser, error)
 type gateway struct {
-	datagrams *datagramHub
+	mux       *muxHub
 	ctx       context.Context
 	devices   map[identity.Pin]policy
 	dial      dialFunc
@@ -59,11 +58,10 @@ type gateway struct {
 
 type connectionKey struct{}
 type connection struct {
-	lifetime  context.Context
-	offer     sync.Once
-	downloads atomic.Pointer[downloadSession]
-	cover     *flowwire.Cover
-	queue     *backlog
+	lifetime context.Context
+	offer    sync.Once
+	cover    *flowwire.Cover
+	queue    *backlog
 }
 
 func Serve(ctx context.Context, c ServerConfig) error {
@@ -102,14 +100,15 @@ func Serve(ctx context.Context, c ServerConfig) error {
 		return err
 	}
 	defer conn.Close()
-	var hub *datagramHub
+	var hub *muxHub
 	if c.Datagrams || c.Downloads {
 		socket, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(addr))
 		if err != nil {
 			return err
 		}
 		defer socket.Close()
-		hub = &datagramHub{socket: socket, downloads: c.Downloads, packets: c.Datagrams}
+		tuneUDPSocket(socket)
+		hub = &muxHub{socket: socket}
 	}
 	return serveGateway(ctx, cfg, gatewayListener{conn}, devices, dialDestination, hub)
 }
@@ -126,14 +125,15 @@ func dialDestination(ctx context.Context, dst netip.AddrPort, udp bool) (io.Read
 	if udp {
 		return idleDatagram{conn}, nil
 	}
+	tuneTCPSocket(conn)
 	return idleTCP{conn.(*net.TCPConn)}, nil
 }
 
-func serveGateway(ctx context.Context, cfg *tls.Config, conn net.Listener, devices map[identity.Pin]policy, dial dialFunc, hub *datagramHub) error {
+func serveGateway(ctx context.Context, cfg *tls.Config, conn net.Listener, devices map[identity.Pin]policy, dial dialFunc, hub *muxHub) error {
 	if hub != nil {
 		go hub.serve()
 	}
-	g := &gateway{ctx: ctx, datagrams: hub, devices: devices, dial: dial, perDevice: map[identity.Pin]int{}}
+	g := &gateway{ctx: ctx, mux: hub, devices: devices, dial: dial, perDevice: map[identity.Pin]int{}}
 	tlsConfig := cfg.Clone()
 	tlsConfig.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024}
 	protocols := new(http.Protocols)
@@ -143,8 +143,8 @@ func serveGateway(ctx context.Context, cfg *tls.Config, conn net.Listener, devic
 		ReadHeaderTimeout: 8 * time.Second, IdleTimeout: 3 * time.Minute, MaxHeaderBytes: 8192,
 		HTTP2: &http.HTTP2Config{
 			MaxConcurrentStreams:          capacity.Max + 1,
-			MaxReceiveBufferPerStream:     2 << 20,
-			MaxReceiveBufferPerConnection: 8 << 20,
+			MaxReceiveBufferPerStream:     8 << 20,
+			MaxReceiveBufferPerConnection: 32 << 20,
 			WriteByteTimeout:              15 * time.Second,
 		},
 		ErrorLog: log.New(io.Discard, "", 0),
@@ -203,5 +203,32 @@ func (g *gateway) admit(id identity.Pin, p policy, dst netip.AddrPort, udp bool)
 		defer g.mu.Unlock()
 		g.active--
 		g.perDevice[id]--
+	}
+}
+
+func (g *gateway) muxAccept(device identity.Pin, p policy) muxAcceptFunc {
+	return func(sessionCtx context.Context, st *muxStream, dst netip.AddrPort, udp bool) bool {
+		dial, release := g.admit(device, p, dst, udp)
+		if dial == nil {
+			return false
+		}
+		ctx, cancel := context.WithCancel(sessionCtx)
+		st.mu.Lock()
+		st.cancelFn = cancel
+		st.mu.Unlock()
+		go func() {
+			defer release()
+			defer cancel()
+			defer st.Close()
+			setup, done := context.WithTimeout(ctx, 8*time.Second)
+			local, err := dial(setup)
+			done()
+			if err != nil {
+				return
+			}
+			defer local.Close()
+			_ = bridgeMuxStream(ctx, st, local, udp)
+		}()
+		return true
 	}
 }

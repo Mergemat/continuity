@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -26,9 +27,8 @@ const (
 )
 
 type flowPathConn struct {
-	delivery   func() deliverySample
 	checks     int // Active grant checks, under flowClient.gate.
-	downloads  *downloadClient
+	mux        *muxSession
 	h          *http.ClientConn
 	upload     *backlog
 	addr       string
@@ -37,8 +37,6 @@ type flowPathConn struct {
 	probe      *flowProbe
 	quiet      *time.Timer
 	lastReply  time.Time
-	slowAt     time.Time
-	activeSlow atomic.Pointer[downloadReceiver]
 	grantRTT   atomic.Int64
 	setupFloor time.Duration // Shortest of TCP, TLS and initial grant, before publication.
 	serving    atomic.Int64
@@ -46,16 +44,15 @@ type flowPathConn struct {
 }
 
 type flowClient struct {
-	ctx          context.Context
-	cancel       context.CancelFunc
-	gate         chan struct{}
-	live         *flowPathConn
-	draining     *flowPathConn
-	addresses    []netip.AddrPort
-	index        int
-	failed       error
-	retry        time.Time
-	refreshAfter time.Time
+	ctx       context.Context
+	cancel    context.CancelFunc
+	gate      chan struct{}
+	live      *flowPathConn
+	draining  *flowPathConn
+	addresses []netip.AddrPort
+	index     int
+	failed    error
+	retry     time.Time
 }
 
 func newFlowNative(parent context.Context, c NativeConfig, cfg *tls.Config, index int) (*Native, error) {
@@ -130,16 +127,16 @@ func (n *Native) dialFlow(ctx context.Context, addr netip.AddrPort) (*flowPathCo
 			c, err := dialGateway(ctx, d, network, address, firstConnect)
 			if err == nil {
 				connected = time.Now()
+				tuneTCPSocket(c)
 				path.upload = uploadBacklog(c)
-				path.delivery = observeDelivery(c)
 			}
 			return c, err
 		},
 		DisableCompression:     true,
 		MaxResponseHeaderBytes: 8192,
 		HTTP2: &http.HTTP2Config{
-			MaxReceiveBufferPerConnection: 8 << 20,
-			MaxReceiveBufferPerStream:     2 << 20,
+			MaxReceiveBufferPerConnection: 32 << 20,
+			MaxReceiveBufferPerStream:     8 << 20,
 			WriteByteTimeout:              15 * time.Second,
 		},
 	}
@@ -212,10 +209,7 @@ func (n *Native) checkGrant(ctx context.Context, path *flowPathConn) error {
 	}
 	negotiate := n.config.UDP && path.grantRTT.Load() == 0
 	if negotiate {
-		req.Header.Set(sessionHeader, "1")
-		req.Header.Set(modeHeader, stripedMode)
-		req.Header.Set(historyHeader, historySize)
-		req.Header.Set(receiptHeader, dataReceipt)
+		req.Header.Set(muxHeader, muxVersion)
 	}
 	start := time.Now()
 	res, err := path.h.RoundTrip(req)
@@ -232,8 +226,8 @@ func (n *Native) checkGrant(ctx context.Context, path *flowPathConn) error {
 		return err
 	}
 	path.grantRTT.Store(int64(time.Since(start)))
-	if negotiate && res.Header.Get(sessionHeader) != "" {
-		n.openDownloads(ctx, path, res)
+	if negotiate && res.Header.Get(muxHeader) != "" {
+		n.openMux(ctx, path, res)
 	}
 	path.mu.Lock()
 	path.repliedLocked()
@@ -342,15 +336,7 @@ func (n *Native) forwardFlow(ctx context.Context, c io.ReadWriteCloser, dst neti
 	var established bool
 	path, err := n.acquireFlow(ctx, false)
 	if err == nil {
-		var before deliverySample
-		if !udp && path.delivery != nil {
-			before = path.delivery()
-		}
-		began := time.Now()
 		err = n.runFlow(ctx, path, c, dst, udp, &established)
-		if established && !udp {
-			path.noteDelivery(before, time.Since(began))
-		}
 		n.flow.releasePath(path)
 	}
 	if n.config.Stats {
@@ -364,7 +350,43 @@ func (n *Native) forwardFlow(ctx context.Context, c io.ReadWriteCloser, dst neti
 	}
 }
 
+func (n *Native) openMux(ctx context.Context, path *flowPathConn, res *http.Response) {
+	value, err := base64.RawURLEncoding.DecodeString(res.Header.Get(muxHeader))
+	if err != nil || len(value) != 16 || len(res.Header.Values(muxHeader)) != 1 {
+		return
+	}
+	c, err := newMuxCipher(res.TLS, [16]byte(value), false)
+	if err != nil {
+		return
+	}
+	socket, err := n.dialMuxSocket(ctx, path)
+	if err != nil {
+		return
+	}
+	sess := newMuxSession(n.flow.ctx, c, false, nil)
+	sess.startClient(socket)
+	path.mux = sess
+	path.h.SetStateHook(func(h *http.ClientConn) {
+		if h.Err() != nil {
+			sess.Close()
+		}
+	})
+}
+
 func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWriteCloser, dst netip.AddrPort, udp bool, established *bool) error {
+	if path.mux != nil {
+		path.mux.waitReady(ctx, 250*time.Millisecond)
+		if path.mux.isHealthy() {
+			st, err := path.mux.OpenStream(dst, udp)
+			if err == nil {
+				path.serving.Add(1)
+				defer path.leaveStream()
+				path.activity(n, true)
+				*established = true
+				return bridgeMuxStream(ctx, st, c, udp)
+			}
+		}
+	}
 	open, err := flowwire.Open(dst, udp)
 	if err != nil {
 		return err
@@ -385,42 +407,11 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 	req.Body = reader
 	req.ContentLength = -1
 	req.Header.Set("Content-Type", "application/octet-stream")
-	var inbox *downloadInbox
-	var packets *datagramReader
-	var source io.Reader = c
-	if udp {
-		req.Header.Set(datagramHeader, "1")
-		packets = &datagramReader{ReadWriteCloser: c, client: true}
-		source = packets
-	} else if n.config.UDP {
-		inbox = path.downloads.reserve(req, path)
-		if inbox != nil {
-			defer inbox.retire()
-			defer path.downloads.streams.Delete(inbox.pipe.id)
-		}
-	}
-	var ordered *downloadReceiver
-	var receiveErr error
-	var ready chan struct{}
-	if inbox != nil {
-		ready = inbox.ready
-		var stopPackets func()
-		ordered, stopPackets = inbox.start(ctx, c)
-		defer func() {
-			stopPackets()
-			if receiveErr != nil && ordered.slowFailure() {
-				path.mu.Lock()
-				path.slowAt = time.Now()
-				path.mu.Unlock()
-			}
-		}()
-	} else {
-		ready = make(chan struct{})
-	}
+	ready := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
 		// Yield before feeding the HTTP/2 body pipe so other streams can write.
-		src := path.upload.reader(ctx, trafficReader{source, n, path, false}, udp)
+		src := path.upload.reader(ctx, trafficReader{c, n, path, false}, udp)
 		err := sendFlow(ctx, src, writer, path.cover, udp, nil, ready)
 		writer.CloseWithError(err)
 		if err != nil {
@@ -450,38 +441,15 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 	if res.ProtoMajor != 2 || res.StatusCode != 200 || !headerIs(res.Header, flowHeader, flowVersion) {
 		return ErrDenied
 	}
-	hasStream := len(res.Header.Values(streamHeader)) != 0
-	if hasStream && (inbox == nil || !headerIs(res.Header, streamHeader, req.Header.Get(streamHeader))) {
-		return ErrDenied
-	}
-	if inbox != nil {
-		if !inbox.decide(hasStream) {
-			return ErrDenied
-		}
-	} else {
-		close(ready)
-	}
-	if !hasStream {
-		path.serving.Add(1)
-		defer path.leaveStream()
-	}
+	close(ready)
+	path.serving.Add(1)
+	defer path.leaveStream()
 	path.activity(n, true)
 	*established = true
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
-	var sink io.Writer = c
-	if packets != nil && res.Header.Get(datagramHeader) != "" {
-		stopPackets := n.startDatagrams(ctx, path, res, packets, c)
-		defer stopPackets()
-	} else if hasStream {
-		sink = ordered
-	} else if inbox != nil && inbox.history {
-		// The current stream stays on TLS. A new challenge can restore
-		// the datagram grant for later requests without replaying this one.
-		path.downloads.probe(true)
-	}
-	if receiveErr = receiveFlow(trafficReader{res.Body, n, path, true}, sink, udp, true); receiveErr != nil {
-		return receiveErr
+	if err := receiveFlow(trafficReader{res.Body, n, path, true}, c, udp, true); err != nil {
+		return err
 	}
 	// A peer FIN leaves the upload open. Continue to observe a stream reset.
 	var tail [1]byte

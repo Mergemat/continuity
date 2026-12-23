@@ -8,10 +8,9 @@ import (
 // Darwin netinet/tcp.h. Go omits TCP_NOTSENT_LOWAT on darwin/amd64.
 const tcpNotSentLowat = 0x201
 
-// Leave enough unsent data for a few records without allowing a large
-// upload to fill the socket ahead of interactive streams. SO_NWRITE
-// would also count bytes waiting for a remote acknowledgement.
-const uploadLowWater = 64 << 10
+// Leave enough unsent data for high-BDP bulk uploads without allowing
+// unbounded bufferbloat ahead of interactive streams.
+const uploadLowWater = 256 << 10
 
 func uploadBacklog(c net.Conn) *backlog {
 	tcp, ok := c.(*net.TCPConn)

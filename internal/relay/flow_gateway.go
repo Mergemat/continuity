@@ -37,8 +37,8 @@ func (g *gateway) serveFlow(w http.ResponseWriter, r *http.Request, device ident
 		return
 	}
 	if r.Method == http.MethodHead {
-		if udp && g.datagrams != nil && g.datagrams.downloads && headerIs(r.Header, sessionHeader, "1") {
-			g.datagrams.grant(conn, r, w)
+		if udp && g.mux != nil && headerIs(r.Header, muxHeader, muxVersion) {
+			g.mux.grant(conn, r, w, g, device, p)
 		}
 		h := w.Header()
 		padHeaders(h, conn.cover)
@@ -96,18 +96,6 @@ func (g *gateway) serveFlow(w http.ResponseWriter, r *http.Request, device ident
 		return
 	}
 	defer local.Close()
-	var download *downloadSender
-	if packet && g.datagrams != nil && g.datagrams.packets && headerIs(r.Header, datagramHeader, "1") {
-		var unregister func()
-		local, unregister = g.datagrams.register(ctx, w, r, local)
-		defer unregister()
-	} else if !packet && udp && r.Header.Get(streamHeader) != "" {
-		if session := conn.downloads.Load(); session != nil {
-			var releaseStream func()
-			download, releaseStream = session.add(w, r)
-			defer releaseStream()
-		}
-	}
 	padHeaders(w.Header(), conn.cover)
 	w.Header().Set(flowHeader, flowVersion)
 	w.Header().Set("Content-Type", "application/octet-stream")
@@ -115,7 +103,7 @@ func (g *gateway) serveFlow(w http.ResponseWriter, r *http.Request, device ident
 	if ctl.Flush() != nil {
 		return
 	}
-	serveStream(ctx, local, r.Body, w, ctl, packet, conn, download)
+	serveStream(ctx, local, r.Body, w, ctl, packet, conn)
 }
 
 func headerIs(h http.Header, key, value string) bool {
