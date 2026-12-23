@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -71,6 +72,10 @@ func muxFixture(t *testing.T, blocked bool, dropPct int, delay time.Duration) (*
 	t.Helper()
 	ln, proxy := listenPair(t)
 	hub := &muxHub{socket: udpLoopback(t, "127.0.0.1:0")}
+	// Match the gateway's buffers on both loopback hops. Otherwise a burst
+	// can overflow the proxy before it applies the requested loss pattern.
+	tuneUDPSocket(proxy)
+	tuneUDPSocket(hub.socket)
 	server := hub.socket.LocalAddr().(*net.UDPAddr).AddrPort()
 	var upPkts, downPkts atomic.Int64
 	var blockedFlag atomic.Bool
@@ -275,6 +280,14 @@ func TestMuxFallbackWhenUDPBlocked(t *testing.T) {
 
 func TestMuxLossyThroughputSpeed(t *testing.T) {
 	state := muxTLS(t)
+	// Only the TLS fixture needs real sockets. Run the simulated link and
+	// the pacers on the same clock, independent of host scheduling delays.
+	synctest.Test(t, func(t *testing.T) {
+		testMuxLossyThroughput(t, state)
+	})
+}
+
+func testMuxLossyThroughput(t *testing.T, state *tls.ConnectionState) {
 	token := [16]byte{99, 88, 77, 66}
 	clientCipher, err := newMuxCipher(state, token, false)
 	if err != nil {
@@ -361,6 +374,9 @@ func TestMuxLossyThroughputSpeed(t *testing.T) {
 	cliSess.sendRaw = simPipe(srvSess, 200, 20*time.Millisecond, 33)
 	srvSess.sendRaw = simPipe(cliSess, 200, 20*time.Millisecond, 33)
 
+	// Bound a stalled transfer in simulated time, even with keepalives.
+	timeout := time.AfterFunc(5*time.Second, cliSess.Close)
+	defer timeout.Stop()
 	go srvSess.runTX()
 	go cliSess.runTX()
 	go cliSess.runClientHandshake()

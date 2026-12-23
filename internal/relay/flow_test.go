@@ -221,17 +221,23 @@ func TestBlockedDestination(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	var ok atomic.Int32
+	var firstFailure sync.Once
 	for i := range siblings {
 		wg.Go(func() {
 			udp := i%4 == 0
 			a := startFlow(t.Context(), f.client, udp)
 			defer a.Close()
+			// The first sibling waits for every other OPEN before its echo
+			// can start. Budget for the whole wave under the race detector.
+			a.SetDeadline(time.Now().Add(30 * time.Second))
 			size := 16 << 10
 			if udp {
 				size = 1400
 			}
 			if err := roundTrip(a, size); err == nil {
 				ok.Add(1)
+			} else {
+				firstFailure.Do(func() { t.Errorf("sibling %d (udp=%t): %v", i, udp, err) })
 			}
 		})
 	}
