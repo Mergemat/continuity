@@ -33,6 +33,15 @@ func socket(fd int) (*net.UnixConn, int, error) {
 			return nil, 0, errSocket
 		}
 	}
+	if kind == syscall.SOCK_STREAM {
+		for _, opt := range []int{syscall.SO_SNDBUF, syscall.SO_RCVBUF} {
+			for _, sz := range []int{512 << 10, 256 << 10, 128 << 10} {
+				if syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, opt, sz) == nil {
+					break
+				}
+			}
+		}
+	}
 	c, err := net.FileConn(f)
 	if err != nil {
 		return nil, 0, err
