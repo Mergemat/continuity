@@ -26,7 +26,9 @@ type sentPacket struct {
 	pktNum              uint64
 	sentAt              time.Time
 	size                int
+	wireSize            int // size * (K+P)/K when FEC-protected, else size (for physical wire-capacity BBR)
 	ackEliciting        bool
+	fecWait             uint64 // minimum pktNum gap before packet-threshold loss (lets FEC parity arrive first)
 	deliveredAtSend     uint64
 	deliveredTimeAtSend time.Time
 	firstSentAtSend     time.Time
@@ -264,8 +266,11 @@ func (t *packetTracker) recordLost(pktNum uint64) {
 	t.recentLostIdx = (t.recentLostIdx + 1) % len(t.recentLost)
 }
 
-func (t *packetTracker) checkSpurious(ack parsedAck) bool {
-	found := false
+// consumeRecentLost removes any previously-declared-lost packet numbers now
+// acknowledged by ack. When adaptThreshold is true (genuine reordering, not
+// FEC recovery), it raises pktThreshold so future reordering avoids false loss.
+func (t *packetTracker) consumeRecentLost(ack parsedAck, adaptThreshold bool) int {
+	matched := 0
 	for i := range t.recentLost {
 		pn := t.recentLost[i]
 		if pn == 0 || pn > ack.largest {
@@ -274,13 +279,15 @@ func (t *packetTracker) checkSpurious(ack parsedAck) bool {
 		for _, r := range ack.ranges {
 			if pn >= r.lo && pn <= r.hi {
 				t.recentLost[i] = 0
-				t.spuriousLosses++
-				delta := ack.largest - pn
-				if delta+2 > t.pktThreshold {
-					t.pktThreshold = min(32, delta+2)
+				matched++
+				if adaptThreshold {
+					t.spuriousLosses++
+					delta := ack.largest - pn
+					if delta+2 > t.pktThreshold {
+						t.pktThreshold = min(32, delta+2)
+					}
+					t.cleanAcked = 0
 				}
-				t.cleanAcked = 0
-				found = true
 				break
 			}
 			if pn > r.hi {
@@ -288,7 +295,11 @@ func (t *packetTracker) checkSpurious(ack parsedAck) bool {
 			}
 		}
 	}
-	return found
+	return matched
+}
+
+func (t *packetTracker) checkSpurious(ack parsedAck) bool {
+	return t.consumeRecentLost(ack, true) > 0
 }
 
 func (t *packetTracker) onSent(p *sentPacket) {
@@ -334,13 +345,12 @@ func (t *packetTracker) onAck(now time.Time, ack parsedAck, cc *muxCC) (lost []*
 		newFecRec = int(delta)
 		t.peerFecRecovered = ack.fecRecovered
 	}
-	var spurious bool
-	if newFecRec == 0 {
-		spurious = t.checkSpurious(ack)
-	}
+	alreadyLost := t.consumeRecentLost(ack, newFecRec == 0)
+	spurious := newFecRec == 0 && alreadyLost > 0
+	netFecLoss := max(0, newFecRec-alreadyLost)
 	if len(t.sent) == 0 {
-		if newFecRec > 0 {
-			for range newFecRec {
+		if netFecLoss > 0 {
+			for range netFecLoss {
 				cc.recordOutcome(true)
 			}
 		}
@@ -350,7 +360,7 @@ func (t *packetTracker) onAck(now time.Time, ack parsedAck, cc *muxCC) (lost []*
 
 	var rttSample time.Duration
 	var bestSample *sentPacket
-	var ackedBytes, ackedCount int
+	var ackedBytes, deliveredWireBytes, ackedCount int
 	var lostBytes, lostCount int
 
 	// Match sent packets against descending ACK ranges in O(len(sent) + len(ranges)).
@@ -380,6 +390,11 @@ func (t *packetTracker) onAck(now time.Time, ack parsedAck, cc *muxCC) (lost []*
 			newlyAckedAny = true
 			if p.ackEliciting {
 				ackedBytes += p.size
+				ws := p.wireSize
+				if ws <= 0 {
+					ws = p.size
+				}
+				deliveredWireBytes += ws
 				ackedCount++
 				t.totalAcked++
 				if bestSample == nil || p.sentAt.After(bestSample.sentAt) || (p.sentAt.Equal(bestSample.sentAt) && p.pktNum > bestSample.pktNum) {
@@ -395,8 +410,12 @@ func (t *packetTracker) onAck(now time.Time, ack parsedAck, cc *muxCC) (lost []*
 		}
 
 		// Not ACKed: check RACK + adaptive packet-threshold loss if below largestAcked.
+		// For FEC-protected shards, wait until the block's parity packets have had
+		// a chance to arrive (fecWait) before declaring packet-threshold loss, so
+		// we never waste bandwidth retransmitting packets recovered in 0 RTT by FEC.
 		if p.pktNum < t.largestAcked {
-			if t.largestAcked-p.pktNum >= pktThreshold || !p.sentAt.After(lostSendTime) {
+			thresh := max(pktThreshold, p.fecWait)
+			if t.largestAcked-p.pktNum >= thresh || !p.sentAt.After(lostSendTime) {
 				if p.ackEliciting {
 					lostBytes += p.size
 					lostCount++
@@ -433,12 +452,19 @@ func (t *packetTracker) onAck(now time.Time, ack parsedAck, cc *muxCC) (lost []*
 			}
 		}
 	}
-	if newlyAckedAny || lostCount > 0 || newFecRec > 0 {
-		// Attribute FEC-recovered packets as raw physical losses for CC/FEC
-		// calibration without triggering retransmission or cutting deliveredBytes.
-		rawAcked := max(0, ackedCount-newFecRec)
-		rawLost := lostCount + newFecRec
-		cc.onAckBatch(now, ackedBytes, rawAcked, lostBytes, rawLost, bestSample, rttSample, ack.delay)
+	// If ack.largest was a non-tracked FEC parity packet, derive RTT from
+	// bestSample when it was sent immediately before parity (<= 4 packets).
+	if rttSample == 0 && bestSample != nil && ack.largest >= bestSample.pktNum && ack.largest-bestSample.pktNum <= 4 {
+		if d := now.Sub(bestSample.sentAt); d > 0 {
+			rttSample = d
+		}
+	}
+	if newlyAckedAny || lostCount > 0 || netFecLoss > 0 {
+		// Attribute FEC-recovered packets as raw physical losses for FEC
+		// calibration without triggering retransmission or congestion collapse.
+		rawAcked := max(0, ackedCount-netFecLoss)
+		rawLost := lostCount + netFecLoss
+		cc.onAckBatch(now, ackedBytes, deliveredWireBytes, rawAcked, lostBytes, rawLost, lostCount, bestSample, rttSample, ack.delay)
 	}
 	cc.syncInFlight(inFlight)
 	return lost
@@ -485,7 +511,7 @@ func (t *packetTracker) detectTimedOutLosses(now time.Time, cc *muxCC) (lost []*
 	clear(t.sent[len(kept):])
 	t.sent = kept
 	if lostCount > 0 {
-		cc.onAckBatch(now, 0, 0, lostBytes, lostCount, nil, 0, 0)
+		cc.onAckBatch(now, 0, 0, 0, lostBytes, lostCount, lostCount, nil, 0, 0)
 	}
 	cc.syncInFlight(inFlight)
 	return lost

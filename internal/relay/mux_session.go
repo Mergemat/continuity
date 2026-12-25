@@ -506,39 +506,43 @@ func (s *muxSession) handlePacket(wire []byte, src netip.AddrPort, ackScratch []
 	}
 
 	observedLen := len(plain)
-	ackEliciting, immediateAck, needWake, recovered := s.processFrames(now, pktNum, plain, observedLen, ackScratch, false)
+	ackEliciting, immediateAck, needWake, suppressAck, recovered := s.processFrames(now, pktNum, plain, observedLen, ackScratch, false)
 
 	// Record every authenticated packet number in ackRx (with ackEliciting=false
 	// for parity/ACK-only packets) so non-ack-eliciting parity packets never punch
 	// artificial gaps in SACK ranges or trigger spurious immediate ACKs.
-	s.mu.Lock()
-	s.ackRx.onReceive(pktNum, now, ackEliciting)
-	if ackEliciting {
-		if immediateAck {
-			s.ackRx.immediate = true
+	// Never record packets whose frames were rejected due to a missing FRAME_OPEN
+	// (suppressAck), otherwise the sender will treat dropped data as delivered!
+	if !suppressAck {
+		s.mu.Lock()
+		s.ackRx.onReceive(pktNum, now, ackEliciting)
+		if ackEliciting {
+			if immediateAck {
+				s.ackRx.immediate = true
+			}
+			ackEvery := 2
+			if s.cc.maxBw > 50*1024*1024 {
+				ackEvery = 4
+			}
+			if s.ackRx.immediate || s.ackRx.ackEliciting >= ackEvery {
+				needWake = true
+			} else if s.ackDue.IsZero() {
+				s.ackDue = now.Add(muxMaxAckDelay)
+				needWake = true
+			}
 		}
-		ackEvery := 2
-		if s.cc.maxBw > 50*1024*1024 {
-			ackEvery = 4
-		}
-		if s.ackRx.immediate || s.ackRx.ackEliciting >= ackEvery {
-			needWake = true
-		} else if s.ackDue.IsZero() {
-			s.ackDue = now.Add(muxMaxAckDelay)
-			needWake = true
-		}
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 
 	// Deliver any packets recovered in 0 RTT via RS FEC, acknowledge their
 	// original packet numbers so the sender doesn't waste bandwidth retransmitting
 	// them, and increment fecRecovered so CC/FEC tracks the true physical loss rate.
 	for _, rec := range recovered {
-		recAck, recImm, recWake, _ := s.processFrames(now, rec.pktNum, rec.frames, len(rec.frames), ackScratch, true)
+		recAck, recImm, recWake, recSuppress, _ := s.processFrames(now, rec.pktNum, rec.frames, len(rec.frames), ackScratch, true)
 		if recWake {
 			needWake = true
 		}
-		if recAck {
+		if recAck && !recSuppress {
 			s.mu.Lock()
 			s.ackRx.onReceive(rec.pktNum, now, true)
 			s.ackRx.fecRecovered++
@@ -555,7 +559,7 @@ func (s *muxSession) handlePacket(wire []byte, src netip.AddrPort, ackScratch []
 	}
 }
 
-func (s *muxSession) processFrames(now time.Time, pktNum uint64, b []byte, observedLen int, ackScratch []ackRange, isRecovered bool) (ackEliciting, immediateAck, needWake bool, recovered []fecRecoveredPacket) {
+func (s *muxSession) processFrames(now time.Time, pktNum uint64, b []byte, observedLen int, ackScratch []ackRange, isRecovered bool) (ackEliciting, immediateAck, needWake, suppressAck bool, recovered []fecRecoveredPacket) {
 	for len(b) > 0 {
 		kind := b[0]
 		b = b[1:]
@@ -702,8 +706,9 @@ func (s *muxSession) processFrames(now time.Time, pktNum uint64, b []byte, obser
 			s.mu.Unlock()
 			if st == nil && s.server && !opened {
 				// FRAME_OPEN for this stream hasn't arrived yet (reordered/lost).
-				// Do not ACK this packet so the sender retransmits it after OPEN.
-				return false, false, needWake, recovered
+				// Suppress ACK recording completely so the sender retransmits this
+				// packet after OPEN arrives.
+				return false, false, needWake, true, recovered
 			}
 			if st != nil && !st.udp {
 				credit, err := st.onPeerData(offset, payload, fin)
@@ -828,7 +833,7 @@ func (s *muxSession) processFrames(now time.Time, pktNum uint64, b []byte, obser
 			return
 		}
 	}
-	return ackEliciting, immediateAck, needWake, recovered
+	return ackEliciting, immediateAck, needWake, suppressAck, recovered
 }
 
 func (s *muxSession) handleOpen(streamID uint32, dst netip.AddrPort, udp bool) {
@@ -987,13 +992,14 @@ func (s *muxSession) drainTX(now time.Time, wire []byte) time.Time {
 		}
 
 		// 3. Emit any queued FEC parity packets immediately so they travel in
-		// the same flight as their data block for 0-RTT recovery.
+		// the same flight as their data block for 0-RTT recovery, deducting
+		// their wire bytes from the pacer so parity never overflows router queues.
 		if parity, ok := s.fecTx.popPending(); ok {
 			plain := appendFecParityFrame(wire[muxHdrSize:muxHdrSize], parity)
 			s.nextPktNum++
 			pktNum := s.nextPktNum
 			sealed := s.cipher.seal(wire, pktNum, plain)
-			s.cc.onPacketSent(now, len(sealed), false)
+			s.cc.onParitySent(now, len(sealed))
 			sendFn := s.sendRaw
 			s.mu.Unlock()
 			if sendFn != nil {
@@ -1012,9 +1018,9 @@ func (s *muxSession) drainTX(now time.Time, wire []byte) time.Time {
 		hasDataWork := len(s.retransmitQueue) > 0 || s.hasActiveStreamWorkLocked()
 
 		if !hasImmediateCtrl && !hasDataWork {
-			// Flush partial FEC tail (>= 2 packets) before going idle so stream tails
-			// also get 0-RTT loss recovery.
-			if s.fecTx.count >= 2 {
+			// Flush partial FEC tail (>= 1 packet) before going idle so stream tails
+			// and final FIN packets get 0-RTT loss recovery instead of tail RTT stalls.
+			if s.fecTx.count >= 1 {
 				s.fecTx.flushTail()
 				if s.fecTx.hasPending() {
 					s.mu.Unlock()
@@ -1205,8 +1211,13 @@ func (s *muxSession) drainTX(now time.Time, wire []byte) time.Time {
 
 		// Attach FEC metadata only when this packet carries tracked reliable frames.
 		useFec := fecCandidate && ackEliciting && len(trackedFrames) > 0
+		var fecWait uint64
+		fecK, fecP := 0, 0
 		var fullPlain []byte
 		if useFec {
+			fecK = s.fecTx.targetK
+			fecP = s.fecTx.targetP
+			fecWait = uint64((fecK - 1 - int(fecShardIdx)) + fecP + 2)
 			s.fecTx.addDataShard(pktNum, plain)
 			appendFecMetaFrame(wire[muxHdrSize:muxHdrSize], fecGroupID, fecShardIdx)
 			fullPlain = wire[muxHdrSize : bodyStart+len(plain)]
@@ -1230,6 +1241,10 @@ func (s *muxSession) drainTX(now time.Time, wire []byte) time.Time {
 
 		sealed := s.cipher.seal(wire, pktNum, fullPlain)
 		pktSize := len(sealed)
+		wireSize := pktSize
+		if useFec && fecK > 0 {
+			wireSize = pktSize * (fecK + fecP) / fecK
+		}
 
 		if ackEliciting {
 			delAt, delTimeAt, firstAt, appLim := s.cc.onPacketSent(now, pktSize, true)
@@ -1237,7 +1252,9 @@ func (s *muxSession) drainTX(now time.Time, wire []byte) time.Time {
 				pktNum:              pktNum,
 				sentAt:              now,
 				size:                pktSize,
+				wireSize:            wireSize,
 				ackEliciting:        true,
+				fecWait:             fecWait,
 				deliveredAtSend:     delAt,
 				deliveredTimeAtSend: delTimeAt,
 				firstSentAtSend:     firstAt,

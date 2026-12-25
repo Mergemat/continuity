@@ -16,19 +16,26 @@ import (
 type muxCC struct {
 	mtu int
 
-	// RTT estimation (RFC 9002).
+	// RTT estimation (RFC 9002) plus fast EWMA for responsive queue detection.
 	srtt        time.Duration
+	fastRTT     time.Duration
 	rttvar      time.Duration
 	latestRTT   time.Duration
 	minRTT      time.Duration
 	minRTTStamp time.Time
 	hasRTT      bool
 
-	// Delivery rate tracking (BBR).
-	deliveredBytes uint64
-	deliveredTime  time.Time
-	firstSentTime  time.Time
-	appLimited     uint64 // non-zero: deliveredBytes target to exit app-limited state
+	// Delivery rate tracking (BBR) + first-flight exact arrival-span tracking
+	// so cold-start transfers discover true bottleneck bandwidth in Round 1
+	// instead of dividing by RTT + drainTime.
+	deliveredBytes      uint64
+	deliveredTime       time.Time
+	firstSentTime       time.Time
+	appLimited          uint64 // non-zero: deliveredBytes target to exit app-limited state
+	flightOriginDel     uint64 // deliveredBytes when current idle-start flight began
+	flightFirstAckAt    time.Time
+	flightFirstAckSent  time.Time
+	flightFirstAckBytes uint64
 
 	// Round counter (incremented each time a packet sent at/after roundStart is ACKed).
 	roundCount uint64
@@ -48,17 +55,24 @@ type muxCC struct {
 	cycleRound     uint64
 
 	// Loss tracking over recent packets (sliding window).
-	lossWindow          [256]bool // true = lost, false = acked
+	// lossRate tracks physical link loss (including FEC-recovered drops) for FEC calibration;
+	// unrecLossRate tracks only unrecovered drops that escaped FEC and required retransmission.
+	lossWindow          [256]bool // true = physically lost, false = received directly
 	lossIdx             int
 	lossCount           int
 	lossFilled          int
 	lossRate            float64
+	unrecWindow         [256]bool // true = unrecovered (retransmitted), false = delivered (direct or FEC)
+	unrecIdx            int
+	unrecCount          int
+	unrecFilled         int
+	unrecLossRate       float64
 	inflightCap         int // soft cap set only on severe congestive loss
 	lastCongestionRound uint64
 	lastCongestionAt    time.Time
 
 	// Token-bucket burst pacer.
-	pacingRate float64 // bytes/sec
+	pacingRate float64 // bytes/sec (total wire rate including FEC parity)
 	tokens     float64
 	lastRefill time.Time
 	bytesInFly int
@@ -81,19 +95,19 @@ const (
 )
 
 const (
-	ccInitialPackets = 96
-	ccMinPackets     = 32
+	ccInitialPackets = 384   // ~512 KiB smoothly paced initial flight saturates high-BDP paths in 1-2 RTTs
+	ccMinPackets     = 48
 	ccMaxPackets     = 16384 // ~22 MiB at 1360B MTU -> 1+ Gbps @ 175ms RTT
 
-	ccStartupGainLow  = 2.00 // fast ramp below 50 Mbps without 3x policer overshoot
-	ccStartupGainHigh = 1.50 // smooth ramp above 50 Mbps
-	ccStartupCwndGain = 2.00
-	ccCruiseGain      = 1.05
+	ccStartupGainLow  = 2.25 // fast ramp at low measured bw
+	ccStartupGainHigh = 1.50 // smooth ramp near bottleneck avoids queue-overflow cliff drops
+	ccStartupCwndGain = 2.50 // keep cwnd above Startup pacingGain so cwnd never stalls Startup
+	ccCruiseGain      = 1.03 // hold 100% of bottleneck wire rate without queue runaway
 	ccCruiseCwndGain  = 2.00
-	ccDrainGain       = 0.80
-	ccProbeDownGain   = 0.85
+	ccDrainGain       = 0.85 // gentle drain trims Startup queue in 1 RTT without starving throughput
+	ccProbeDownGain   = 0.88
 
-	ccInitialRate = 30 * 1024 * 1024  // 30 MB/s (240 Mbps) initial smooth burst rate
+	ccInitialRate = 16 * 1024 * 1024  // 16 MB/s (128 Mbps) smooth initial pacing rate (zero micro-burst)
 	ccMinRate     = 2 * 1024 * 1024   // 2 MB/s (16 Mbps) floor prevents collapse under random ISP drops
 	ccMaxRate     = 250 * 1024 * 1024 // 250 MB/s (2 Gbps) ceiling
 )
@@ -105,7 +119,7 @@ func newMuxCC(mtu int, now time.Time) *muxCC {
 	cc := &muxCC{
 		mtu:         mtu,
 		state:       ccStartup,
-		probeUpGain: 1.35,
+		probeUpGain: 1.25,
 		pacingRate:  ccInitialRate,
 		tokens:      float64(16 * mtu),
 		lastRefill:  now,
@@ -125,6 +139,16 @@ func (c *muxCC) initialCwnd() int { return ccInitialPackets * c.mtu }
 func (c *muxCC) minCwnd() int     { return ccMinPackets * c.mtu }
 func (c *muxCC) maxCwnd() int     { return ccMaxPackets * c.mtu }
 
+// onParitySent deducts FEC parity bytes from the wire pacer token bucket so
+// parity + data never overshoot the bottleneck and trigger queue tail-drops.
+func (c *muxCC) onParitySent(now time.Time, size int) {
+	c.refill(now)
+	c.tokens -= float64(size)
+	if c.tokens < -float64(32*c.mtu) {
+		c.tokens = -float64(32 * c.mtu)
+	}
+}
+
 // onPacketSent updates inflight accounting and pacer tokens.
 func (c *muxCC) onPacketSent(now time.Time, size int, ackEliciting bool) (deliveredAtSend uint64, deliveredTimeAtSend, firstSentTimeAtSend time.Time, isAppLimited bool) {
 	if !ackEliciting {
@@ -133,6 +157,8 @@ func (c *muxCC) onPacketSent(now time.Time, size int, ackEliciting bool) (delive
 	if c.bytesInFly == 0 {
 		c.firstSentTime = now
 		c.deliveredTime = now
+		c.flightOriginDel = c.deliveredBytes
+		c.flightFirstAckAt = time.Time{}
 	}
 	deliveredAtSend = c.deliveredBytes
 	deliveredTimeAtSend = c.deliveredTime
@@ -174,10 +200,28 @@ func (c *muxCC) recordOutcome(lost bool) {
 		c.lossCount++
 	}
 	c.lossIdx = (c.lossIdx + 1) % len(c.lossWindow)
-	if c.lossFilled >= 16 {
+	if c.lossFilled >= 8 {
 		c.lossRate = float64(c.lossCount) / float64(c.lossFilled)
 	} else {
 		c.lossRate = 0
+	}
+}
+
+func (c *muxCC) recordUnrecOutcome(lost bool) {
+	if c.unrecFilled < len(c.unrecWindow) {
+		c.unrecFilled++
+	} else if c.unrecWindow[c.unrecIdx] {
+		c.unrecCount--
+	}
+	c.unrecWindow[c.unrecIdx] = lost
+	if lost {
+		c.unrecCount++
+	}
+	c.unrecIdx = (c.unrecIdx + 1) % len(c.unrecWindow)
+	if c.unrecFilled >= 16 {
+		c.unrecLossRate = float64(c.unrecCount) / float64(c.unrecFilled)
+	} else {
+		c.unrecLossRate = 0
 	}
 }
 
@@ -189,6 +233,7 @@ func (c *muxCC) updateRTT(now time.Time, sample, ackDelay time.Duration) {
 	if !c.hasRTT {
 		c.hasRTT = true
 		c.srtt = sample
+		c.fastRTT = sample
 		c.rttvar = sample / 2
 		c.minRTT = sample
 		c.minRTTStamp = now
@@ -211,11 +256,18 @@ func (c *muxCC) updateRTT(now time.Time, sample, ackDelay time.Duration) {
 	}
 	c.rttvar = (3*c.rttvar + diff) / 4
 	c.srtt = (7*c.srtt + adjusted) / 8
+	c.fastRTT = (3*c.fastRTT + adjusted) / 4
 }
 
 // onAckBatch processes a batch of newly acknowledged packets and any packets
 // declared lost during the same ACK event.
-func (c *muxCC) onAckBatch(now time.Time, ackedBytes, ackedCount, lostBytes, lostCount int, bestSample *sentPacket, rttSample, ackDelay time.Duration) {
+// deliveredWireBytes accounts for total wire-equivalent bytes delivered (including
+// each FEC-protected packet's proportional parity share) so maxBw measures true
+// physical link capacity regardless of active FEC (K, P).
+// rawAcked/rawLost track physical delivery vs physical loss (including FEC-recovered drops)
+// so FEC stays accurately calibrated; unrecLost tracks only packets that escaped FEC and
+// required retransmission so FEC-recovered ISP drops never trigger congestion collapse.
+func (c *muxCC) onAckBatch(now time.Time, ackedBytes, deliveredWireBytes, rawAcked, lostBytes, rawLost, unrecLost int, bestSample *sentPacket, rttSample, ackDelay time.Duration) {
 	if rttSample > 0 {
 		c.updateRTT(now, rttSample, ackDelay)
 	}
@@ -225,15 +277,22 @@ func (c *muxCC) onAckBatch(now time.Time, ackedBytes, ackedCount, lostBytes, los
 		c.bytesInFly = 0
 	}
 
-	for range ackedCount {
+	for range rawAcked {
 		c.recordOutcome(false)
 	}
-	for range lostCount {
+	for range rawLost {
 		c.recordOutcome(true)
 	}
+	deliveredCount := rawAcked + max(0, rawLost-unrecLost)
+	for range deliveredCount {
+		c.recordUnrecOutcome(false)
+	}
+	for range unrecLost {
+		c.recordUnrecOutcome(true)
+	}
 
-	if ackedBytes > 0 {
-		c.deliveredBytes += uint64(ackedBytes)
+	if deliveredWireBytes > 0 {
+		c.deliveredBytes += uint64(deliveredWireBytes)
 		if c.appLimited > 0 && c.deliveredBytes >= c.appLimited {
 			c.appLimited = 0
 		}
@@ -252,6 +311,31 @@ func (c *muxCC) onAckBatch(now time.Time, ackedBytes, ackedCount, lostBytes, los
 		sendElapsed := bestSample.sentAt.Sub(bestSample.firstSentAtSend)
 		ackElapsed := now.Sub(bestSample.deliveredTimeAtSend)
 		interval := max(sendElapsed, ackElapsed)
+
+		// First-flight exact delivery-rate sampling: for packets sent from idle
+		// before the first ACK returned (deliveredTimeAtSend == firstSentAtSend),
+		// standard BBR's ackElapsed includes a full RTT in the denominator,
+		// under-measuring Round-1 bandwidth by 3-5x on high-RTT paths. Using the
+		// arrival span since the flight's first ACK (bounded below by sendElapsed
+		// to stay immune to ACK compression) discovers true bottleneck capacity
+		// in Round 1!
+		if bestSample.deliveredTimeAtSend.Equal(bestSample.firstSentAtSend) && bestSample.deliveredAtSend == c.flightOriginDel {
+			if c.flightFirstAckAt.IsZero() {
+				c.flightFirstAckAt = now
+				c.flightFirstAckSent = bestSample.sentAt
+				c.flightFirstAckBytes = c.deliveredBytes
+			} else if c.deliveredBytes > c.flightFirstAckBytes {
+				fDel := c.deliveredBytes - c.flightFirstAckBytes
+				fSend := bestSample.sentAt.Sub(c.flightFirstAckSent)
+				fAck := now.Sub(c.flightFirstAckAt)
+				fInt := max(fSend, fAck)
+				if fInt >= 10*time.Millisecond && fDel >= uint64(32*c.mtu) {
+					delivered = fDel
+					interval = fInt
+				}
+			}
+		}
+
 		// Advance the delivery-rate reference point to the newly ACKed packet.
 		if bestSample.sentAt.After(c.firstSentTime) {
 			c.firstSentTime = bestSample.sentAt
@@ -273,7 +357,7 @@ func (c *muxCC) onAckBatch(now time.Time, ackedBytes, ackedCount, lostBytes, los
 		c.deliveredTime = now
 	}
 
-	c.updateState(now, roundStarted, currentRate, lostCount > 0)
+	c.updateState(now, roundStarted, currentRate, unrecLost > 0)
 	c.updatePacingRate()
 }
 
@@ -326,6 +410,17 @@ func (c *muxCC) queueDelay() time.Duration {
 	return q
 }
 
+func (c *muxCC) fastQueueDelay() time.Duration {
+	if !c.hasRTT || c.minRTT <= 0 {
+		return 0
+	}
+	q := c.fastRTT - c.minRTT
+	if q < 0 {
+		return 0
+	}
+	return q
+}
+
 func (c *muxCC) bdp() int {
 	if c.maxBw <= 0 || !c.hasRTT || c.minRTT <= 0 {
 		return c.initialCwnd()
@@ -334,13 +429,14 @@ func (c *muxCC) bdp() int {
 	return clampInt(b, c.minCwnd(), c.maxCwnd())
 }
 
-func (c *muxCC) updateState(now time.Time, roundStarted bool, currentRate float64, hadLoss bool) {
+func (c *muxCC) updateState(now time.Time, roundStarted bool, currentRate float64, hadUnrecLoss bool) {
 	qDelay := c.queueDelay()
-	// Only treat loss as congestive when real queueing delay accompanies it, OR
-	// extreme loss (>=60%) indicates a hard policer ceiling. Random low-qDelay
-	// ISP drops (<60% with qDelay < max(60ms, 3/4 minRTT)) must NEVER collapse throughput!
-	hardCongestion := hadLoss && c.lossFilled >= 32 &&
-		((c.lossRate >= 0.25 && qDelay > max(60*time.Millisecond, c.minRTT*3/4)) || c.lossRate >= 0.60)
+	// Only treat loss as congestive when real unrecovered loss (past FEC) AND
+	// substantial queueing delay occur together, or unrecovered loss exceeds 55%
+	// (a hard policer ceiling). Random ISP drops recovered by FEC or low-qDelay
+	// jitter must NEVER collapse throughput or abort Startup!
+	hardCongestion := hadUnrecLoss && c.unrecFilled >= 32 &&
+		((c.unrecLossRate >= 0.30 && qDelay > max(80*time.Millisecond, c.minRTT)) || c.unrecLossRate >= 0.55)
 
 	if hardCongestion {
 		// Gate congestion cuts to at most once per RTT/round so a burst of ACKs
@@ -353,7 +449,7 @@ func (c *muxCC) updateState(now time.Time, roundStarted bool, currentRate float6
 			if targetBw <= 0 && c.maxBw > 0 {
 				targetBw = c.maxBw * 0.85
 			} else if c.maxBw > 0 {
-				targetBw = max(targetBw, c.maxBw*0.75)
+				targetBw = max(targetBw, c.maxBw*0.80)
 				targetBw = min(targetBw, c.maxBw*0.92)
 			}
 			if targetBw > 0 {
@@ -361,22 +457,33 @@ func (c *muxCC) updateState(now time.Time, roundStarted bool, currentRate float6
 			}
 			c.inflightCap = max(c.minCwnd(), int(float64(c.bdp())*1.5))
 		}
-		if c.state == ccStartup || c.state == ccProbeUp {
+		if (c.state == ccStartup && c.roundCount >= 3) || c.state == ccProbeUp {
 			c.state = ccProbeDown
 			c.cycleRound = c.roundCount
 			c.cycleStamp = now
-			c.probeUpGain = 1.25
+			c.probeUpGain = 1.35
 		}
 		return
 	}
 
-	// Clear soft inflight cap once queue clears or loss moderates.
-	if c.inflightCap > 0 && (c.lossRate < 0.20 || qDelay < 25*time.Millisecond) {
+	// Clear soft inflight cap once queue clears or unrecovered loss moderates.
+	if c.inflightCap > 0 && (c.unrecLossRate < 0.20 || qDelay < 30*time.Millisecond) {
 		c.inflightCap = 0
 	}
 
 	switch c.state {
 	case ccStartup:
+		// Queue-aware Startup exit (HyStart/BBRv3): once we've measured real
+		// bandwidth for >= 2 rounds and fast queue delay builds substantially,
+		// we have found the bottleneck — drain immediately instead of dumping
+		// excess packets into a full router queue and causing burst tail-drops.
+		fq := c.fastQueueDelay()
+		if c.roundCount >= 2 && c.maxBw > 0 && fq > max(25*time.Millisecond, c.minRTT/4) {
+			c.state = ccDrain
+			c.cycleRound = c.roundCount
+			c.cycleStamp = now
+			return
+		}
 		if !roundStarted {
 			return
 		}
@@ -388,8 +495,8 @@ func (c *muxCC) updateState(now time.Time, roundStarted bool, currentRate float6
 			c.startupFullCnt = 0
 		} else if c.maxBw > 0 {
 			c.startupFullCnt++
-			if c.startupFullCnt >= 3 {
-				if c.bytesInFly > c.bdp()*3/2 && qDelay > 25*time.Millisecond {
+			if c.startupFullCnt >= 2 {
+				if c.bytesInFly > c.bdp()*5/4 && fq > 15*time.Millisecond {
 					c.state = ccDrain
 				} else {
 					c.state = ccProbeBW
@@ -400,15 +507,17 @@ func (c *muxCC) updateState(now time.Time, roundStarted bool, currentRate float6
 		}
 
 	case ccDrain:
-		if c.bytesInFly <= c.bdp() || qDelay < 15*time.Millisecond {
+		if c.bytesInFly <= c.bdp()*5/4 || c.fastQueueDelay() < 20*time.Millisecond || (roundStarted && c.roundCount > c.cycleRound) {
 			c.state = ccProbeBW
 			c.cycleRound = c.roundCount
 			c.cycleStamp = now
 		}
 
 	case ccProbeBW:
-		// Probe upward every 3 rounds (or 250ms) when queue delay is low.
-		if qDelay < max(35*time.Millisecond, c.minRTT/2) && (c.roundCount >= c.cycleRound+3 || now.Sub(c.cycleStamp) >= 250*time.Millisecond) {
+		// Probe upward every 5 rounds (or 600ms) when queue delay is low
+		// (BBRv3 cadence: discovers newly available bandwidth without
+		// periodically overflowing shallow router buffers).
+		if c.fastQueueDelay() < max(30*time.Millisecond, c.minRTT/3) && (c.roundCount >= c.cycleRound+5 || now.Sub(c.cycleStamp) >= 600*time.Millisecond) {
 			c.state = ccProbeUp
 			c.probeUpStart = now
 			c.cycleRound = c.roundCount
@@ -417,16 +526,24 @@ func (c *muxCC) updateState(now time.Time, roundStarted bool, currentRate float6
 		}
 
 	case ccProbeUp:
-		// Probe up for 1 full round (>= 1 minRTT).
+		// Probe up for 1 full round (>= 1 minRTT), stopping immediately if queue builds.
+		fq := c.fastQueueDelay()
+		if fq > max(35*time.Millisecond, c.minRTT/3) {
+			c.probeUpGain = 1.25
+			c.state = ccProbeDown
+			c.cycleRound = c.roundCount
+			c.cycleStamp = now
+			return
+		}
 		if roundStarted && (c.roundCount > c.cycleRound) && (!c.hasRTT || now.Sub(c.probeUpStart) >= c.minRTT) {
-			if c.maxBw > c.startupFullBw*1.10 && qDelay < max(35*time.Millisecond, c.minRTT/2) {
-				c.probeUpGain = min(1.60, c.probeUpGain*1.15)
+			if c.maxBw > c.startupFullBw*1.10 && fq < max(25*time.Millisecond, c.minRTT/4) {
+				c.probeUpGain = min(1.50, c.probeUpGain*1.15)
 				c.startupFullBw = c.maxBw
 				c.cycleRound = c.roundCount
 				c.probeUpStart = now
 			} else {
 				c.probeUpGain = 1.25
-				if qDelay > max(30*time.Millisecond, c.minRTT/2) {
+				if fq > max(20*time.Millisecond, c.minRTT/4) {
 					c.state = ccProbeDown
 				} else {
 					c.state = ccProbeBW
@@ -448,10 +565,29 @@ func (c *muxCC) updateState(now time.Time, roundStarted bool, currentRate float6
 func (c *muxCC) pacingGain() float64 {
 	switch c.state {
 	case ccStartup:
-		if c.maxBw >= 6*1024*1024 { // >= ~50 Mbps
+		// Taper Startup overshoot as fast queue delay rises so we hit 100% of
+		// the bottleneck without overflowing router buffers.
+		fq := c.fastQueueDelay()
+		if c.hasRTT && c.maxBw > 0 {
+			if fq >= max(25*time.Millisecond, c.minRTT/4) {
+				return 1.00
+			}
+			if fq >= max(12*time.Millisecond, c.minRTT/8) {
+				return 1.25
+			}
+		}
+		// Smooth monotonic taper from 2.25x (<= 32 Mbps) down to 1.50x (>= 96 Mbps)
+		// so pacingRate never drops backwards as maxBw grows.
+		const loBw = 4 * 1024 * 1024  // 32 Mbps
+		const hiBw = 12 * 1024 * 1024 // 96 Mbps
+		if c.maxBw <= loBw {
+			return ccStartupGainLow
+		}
+		if c.maxBw >= hiBw {
 			return ccStartupGainHigh
 		}
-		return ccStartupGainLow
+		frac := (c.maxBw - loBw) / (hiBw - loBw)
+		return ccStartupGainLow - frac*(ccStartupGainLow-ccStartupGainHigh)
 	case ccDrain:
 		return ccDrainGain
 	case ccProbeUp:
@@ -479,15 +615,19 @@ func (c *muxCC) updatePacingRate() {
 		c.pacingRate = ccInitialRate
 		return
 	}
+	// maxBw already measures physical wire capacity (via wireSize on delivered
+	// packets), and parity packets draw from the same wire token bucket, so
+	// maxBw * pacingGain directly targets the exact physical bottleneck rate.
 	rate := c.maxBw * c.pacingGain()
 
-	// Hysteria-style Brutal loss compensation: when random ISP drops occur
-	// WITHOUT queue buildup (low qDelay), scale wire rate by 1/(1-loss)
-	// (capped at 2.2x) so retransmissions never erode delivered goodput.
-	if c.lossRate > 0.005 && c.lossRate < 0.60 {
+	// Loss-compensated pacing for unrecovered drops in steady-state: when random
+	// ISP drops escape FEC WITHOUT queue buildup, scale wire rate by 1/(1-unrecLoss)
+	// so retransmissions never erode delivered goodput. Skip during Startup where
+	// pacingGain already provides headroom (avoiding queue-overflow cliff drops).
+	if c.state != ccStartup && c.unrecLossRate > 0.005 && c.unrecLossRate < 0.60 {
 		qDelay := c.queueDelay()
-		if !c.hasRTT || qDelay < max(50*time.Millisecond, c.minRTT*3/4) {
-			effLoss := min(c.lossRate, 0.55)
+		if !c.hasRTT || qDelay < max(40*time.Millisecond, c.minRTT/2) {
+			effLoss := min(c.unrecLossRate, 0.55)
 			rate /= (1.0 - effLoss)
 		}
 	}
@@ -506,9 +646,10 @@ func (c *muxCC) cwnd() int {
 	}
 	gain := c.cwndGain()
 	// Under low-qDelay random loss, widen cwnd proportionally to 1/(1-loss) so
-	// retransmissions and in-flight packets coexist without stalling the pipe.
-	if c.lossRate > 0.02 && c.lossRate < 0.60 && c.queueDelay() < max(50*time.Millisecond, c.minRTT*3/4) {
-		gain /= (1.0 - min(c.lossRate, 0.55))
+	// FEC blocks, retransmissions, and in-flight packets coexist without stalling.
+	effLoss := max(c.unrecLossRate, c.lossRate*0.5)
+	if effLoss > 0.02 && effLoss < 0.60 && c.queueDelay() < max(60*time.Millisecond, c.minRTT*3/4) {
+		gain /= (1.0 - min(effLoss, 0.50))
 	}
 	w := int(float64(c.bdp()) * gain)
 	if c.state == ccStartup {

@@ -2,8 +2,15 @@ package relay
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
+	"io"
+	randv2 "math/rand/v2"
+	"net/netip"
+	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 // TestMuxFECExhaustiveRecovery verifies GF(2^8) Cauchy RS recovery across
@@ -207,5 +214,181 @@ func TestMuxCIDRotation(t *testing.T) {
 	}
 	if _, got, ok := srv.open(newSealed); !ok || string(got) != "after-rotate" {
 		t.Fatal("rejected rotated DCID")
+	}
+}
+
+// TestMuxColdStartHighLossHighRTT simulates the real-world ISIF path:
+// cold 10 MB downloads over 100 Mbps / 140 ms RTT with 12-20% loss & jitter,
+// plus clean 200 Mbps / 40 ms fiber, measuring goodput and verifying zero
+// double-retransmit/loss-inflation collapse.
+func TestMuxColdStartHighLossHighRTT(t *testing.T) {
+	state := muxTLS(t)
+	cases := []struct {
+		name      string
+		rateMbps  float64
+		oneWay    time.Duration
+		jitter    time.Duration
+		downLoss  int
+		upLoss    int
+		queueCap  time.Duration
+		minMbps   float64
+	}{
+		{"clean-200M-40ms", 200, 20 * time.Millisecond, 0, 0, 0, 80 * time.Millisecond, 145},
+		{"isif-100M-140ms-12pct", 100, 70 * time.Millisecond, 0, 12, 3, 120 * time.Millisecond, 48},
+		{"isif-100M-140ms-12pct-jitter", 100, 70 * time.Millisecond, 20 * time.Millisecond, 12, 3, 120 * time.Millisecond, 45},
+		{"harsh-100M-140ms-20pct", 100, 70 * time.Millisecond, 10 * time.Millisecond, 20, 5, 120 * time.Millisecond, 40},
+		{"slow-20M-60ms-smallbuf", 20, 30 * time.Millisecond, 5 * time.Millisecond, 2, 1, 50 * time.Millisecond, 14},
+	}
+
+	const transferBytes = 10 * 1000 * 1000 // 10 MB (exact celare nodes bench size)
+	payload := make([]byte, transferBytes)
+	rand.Read(payload)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				token := [16]byte{1, 2, 3, 4, 5, 6, 7, 8}
+				cliC, err := newMuxCipher(state, token, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				srvC, err := newMuxCipher(state, token, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+
+				srvSess := newMuxSession(ctx, srvC, true, func(_ context.Context, st *muxStream, _ netip.AddrPort, _ bool) bool {
+					go func() {
+						defer st.Close()
+						_, _ = st.Write(payload)
+						_ = st.CloseWrite()
+					}()
+					return true
+				})
+				cliSess := newMuxSession(ctx, cliC, false, nil)
+
+				type deliv struct {
+					at  time.Time
+					pkt []byte
+				}
+				var pipeWG sync.WaitGroup
+				var randDrops, qDrops int64
+				simPipe := func(dst *muxSession, rateMbps float64, oneWay, jitter, queueCap time.Duration, lossPct int, seed uint64, countDrops bool) func([]byte) error {
+					var mu sync.Mutex
+					var nextSend time.Time
+					var lastAt time.Time
+					rng := randv2.New(randv2.NewPCG(seed, seed+1))
+					inCh := make(chan deliv, 16384)
+					pipeWG.Add(1)
+					go func() {
+						defer pipeWG.Done()
+						var scratch [muxMaxAckRanges]ackRange
+						for {
+							select {
+							case <-ctx.Done():
+								return
+							case d := <-inCh:
+								if w := time.Until(d.at); w > 0 {
+									timer := time.NewTimer(w)
+									select {
+									case <-timer.C:
+									case <-ctx.Done():
+										timer.Stop()
+										return
+									}
+								}
+								dst.handlePacket(d.pkt, netip.AddrPort{}, scratch[:])
+							}
+						}
+					}()
+					return func(b []byte) error {
+						cp := bytes.Clone(b)
+						mu.Lock()
+						now := time.Now()
+						if nextSend.Before(now) {
+							nextSend = now
+						}
+						ser := time.Duration(float64(len(cp)*8) / (rateMbps * 1e6) * float64(time.Second))
+						if nextSend.Add(ser).Sub(now) > queueCap {
+							if countDrops {
+								qDrops++
+							}
+							mu.Unlock()
+							return nil
+						}
+						nextSend = nextSend.Add(ser)
+						// Apply random link loss after bottleneck serialization (realistic ISP link).
+						if lossPct > 0 && rng.IntN(100) < lossPct {
+							if countDrops {
+								randDrops++
+							}
+							mu.Unlock()
+							return nil
+						}
+						jit := time.Duration(0)
+						if jitter > 0 {
+							jit = time.Duration(rng.Int64N(int64(jitter)))
+						}
+						at := nextSend.Add(oneWay + jit)
+						if at.Before(lastAt) {
+							at = lastAt
+						}
+						lastAt = at
+						mu.Unlock()
+						select {
+						case inCh <- deliv{at: at, pkt: cp}:
+						default:
+						}
+						return nil
+					}
+				}
+
+				srvSess.sendRaw = simPipe(cliSess, tc.rateMbps, tc.oneWay, tc.jitter, tc.queueCap, tc.downLoss, 42, true)
+				cliSess.sendRaw = simPipe(srvSess, tc.rateMbps, tc.oneWay, tc.jitter/2, tc.queueCap, tc.upLoss, 99, false)
+
+				go srvSess.runTX()
+				go cliSess.runTX()
+				go cliSess.runClientHandshake()
+				defer func() {
+					cliSess.Close()
+					srvSess.Close()
+					cancel()
+					pipeWG.Wait()
+				}()
+
+				if !cliSess.waitReady(ctx, 2*time.Second) {
+					t.Fatal("handshake did not complete")
+				}
+				t0 := time.Now()
+				st, err := cliSess.OpenStream(netip.MustParseAddrPort("1.1.1.1:443"), false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				n, err := io.Copy(io.Discard, st)
+				dur := time.Since(t0)
+				st.Close()
+				if err != nil || n != transferBytes {
+					t.Fatalf("download failed: n=%d err=%v", n, err)
+				}
+				mbps := float64(n*8) / dur.Seconds() / 1e6
+				srvSess.mu.Lock()
+				stSent := srvSess.tracker.totalSent
+				stLost := srvSess.tracker.totalLost
+				stFec := srvSess.tracker.peerFecRecovered
+				ccLoss := srvSess.cc.lossRate
+				ccUnrec := srvSess.cc.unrecLossRate
+				ccMaxBw := srvSess.cc.maxBw * 8 / 1e6
+				ccState := srvSess.cc.state
+				wirePkts := srvSess.nextPktNum
+				srvSess.mu.Unlock()
+				t.Logf("%s -> %.1f Mbps (%v) | data=%d wire=%d lost=%d fecRec=%d randDrop=%d qDrop=%d loss=%.1f%% unrec=%.1f%% maxBw=%.1fM st=%d",
+					tc.name, mbps, dur.Round(time.Millisecond), stSent, wirePkts, stLost, stFec, randDrops, qDrops, ccLoss*100, ccUnrec*100, ccMaxBw, ccState)
+				if mbps < tc.minMbps {
+					t.Errorf("%s too slow: %.1f Mbps < %.1f Mbps", tc.name, mbps, tc.minMbps)
+				}
+			})
+		})
 	}
 }

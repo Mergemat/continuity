@@ -84,21 +84,21 @@ func gfMulAdd(dst, src []byte, coeff byte) {
 
 // fecSelectParams picks (K, P) from the sender's observed physical loss rate.
 // Returns (0, 0) when the link is clean (< 1.5% loss) for zero overhead.
+// Activates early (lossFilled >= 8) under heavy loss so cold-start downloads
+// on lossy ISP links get 0-RTT protection right after the first flight.
 func fecSelectParams(lossRate float64, lossFilled int) (k, p int) {
-	if lossFilled < 16 || lossRate < 0.015 {
+	if lossFilled < 8 || (lossFilled < 16 && lossRate < 0.05) || lossRate < 0.02 {
 		return 0, 0
 	}
 	switch {
-	case lossRate < 0.05:
-		return 10, 1 // +10% overhead: recovers 1 drop in 10
-	case lossRate < 0.10:
-		return 8, 2 // +25% overhead: recovers any 2 drops in 8 (burst-safe)
-	case lossRate < 0.18:
-		return 6, 2 // +33% overhead: 12% loss -> ~0.7% unrecovered
-	case lossRate < 0.28:
-		return 6, 3 // +50% overhead: 20% loss -> ~1.5% unrecovered
+	case lossRate < 0.08:
+		return 12, 1 // +8.3% overhead: recovers single drops in 0 RTT near Shannon min
+	case lossRate < 0.16:
+		return 12, 2 // +16.7% overhead: high efficiency at 10-15% ISP loss
+	case lossRate < 0.25:
+		return 10, 3 // +30% overhead: burst-safe at 16-25% loss
 	default:
-		return 5, 3 // +60% overhead: extreme loss resilience
+		return 8, 3 // +37.5% overhead: extreme loss survival
 	}
 }
 
@@ -166,10 +166,11 @@ func (e *fecEncoder) addDataShard(pktNum uint64, frames []byte) {
 	}
 }
 
-// flushTail emits parity for a partial group (>= 2 packets) when TX goes idle
-// so the tail of a download/response also gets 0-RTT loss recovery.
+// flushTail emits parity for a partial group (>= 1 packet) when TX goes idle
+// so stream tails and final FIN packets also get 0-RTT loss recovery without
+// waiting a full RACK/PTO timeout on lossy links.
 func (e *fecEncoder) flushTail() {
-	if e.count < 2 {
+	if e.count < 1 {
 		e.count = 0
 		e.maxLen = 0
 		return

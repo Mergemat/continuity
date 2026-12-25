@@ -8,7 +8,7 @@ import (
 
 const (
 	muxConnRecvWindow   = 32 << 20 // 32 MiB connection receive window
-	muxStreamRecvWindow = 8 << 20  // 8 MiB per-stream receive window
+	muxStreamRecvWindow = 16 << 20 // 16 MiB per-stream receive window (lazy-allocated; prevents OOO stall on high-BDP lossy links)
 	muxStreamSendBuf    = 4 << 20  // 4 MiB per-stream send ring buffer
 	muxDgramQueueSize   = 512      // per-UDP-stream datagram queue depth
 )
