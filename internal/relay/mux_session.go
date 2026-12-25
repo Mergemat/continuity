@@ -18,6 +18,9 @@ const (
 	muxKeepaliveInterval = 15 * time.Second
 	muxIdleSilenceLimit  = 10 * time.Second
 	muxMaxAckDelay       = 4 * time.Millisecond
+	muxCIDRotateInterval = 60 * time.Second
+	muxCIDRotatePackets  = 50000
+	muxEarlyStreamBytes  = 4096 // mask inner TLS ClientHello/ServerHello bursts
 )
 
 // muxAcceptFunc is called on the server when a client opens a new stream.
@@ -40,7 +43,8 @@ type muxSession struct {
 	peerMu  sync.RWMutex
 	peer    netip.AddrPort // learned on server from authenticated packets
 
-	accept muxAcceptFunc
+	accept      muxAcceptFunc
+	onRotateCID func(muxID) bool // server-side hook to register rotated DCID in muxHub
 
 	// Handshake / readiness state.
 	ready      atomic.Bool
@@ -71,11 +75,14 @@ type muxSession struct {
 	connLocalMaxData uint64
 	connConsumed     uint64
 
-	// Packet number, loss tracker, ACK tracker, and congestion controller.
+	// Packet number, loss tracker, ACK tracker, congestion controller, and adaptive FEC.
 	nextPktNum uint64
 	tracker    packetTracker
 	ackRx      ackTracker
 	cc         *muxCC
+	fecTx      fecEncoder
+	fecRx      fecDecoder // owned exclusively by single RX goroutine
+	padRNG     uint64     // seeded from crypto/rand for zero-syscall packet-size jitter
 
 	// Outbound priority queues.
 	pendingPong     bool
@@ -89,7 +96,11 @@ type muxSession struct {
 	ptoProbeQueue   []muxFrame // PTO probe copies (unremoved from tracker)
 
 	// Timers tracked in TX loop.
-	ackDue time.Time
+	ackDue        time.Time
+	lastCIDRotate time.Time
+	lastCIDPkt    uint64
+	pendingTxCID  muxID
+	hasPendingCID bool
 
 	closeOnce sync.Once
 }
@@ -97,6 +108,12 @@ type muxSession struct {
 func newMuxSession(parent context.Context, c *muxCipher, server bool, accept muxAcceptFunc) *muxSession {
 	ctx, cancel := context.WithCancel(parent)
 	now := time.Now()
+	var seed [8]byte
+	rand.Read(seed[:])
+	rng := binary.BigEndian.Uint64(seed[:])
+	if rng == 0 {
+		rng = 0x9e3779b97f4a7c15
+	}
 	s := &muxSession{
 		server:           server,
 		cipher:           c,
@@ -112,6 +129,8 @@ func newMuxSession(parent context.Context, c *muxCipher, server bool, accept mux
 		connPeerMaxData:  muxConnRecvWindow,
 		connLocalMaxData: muxConnRecvWindow,
 		cc:               newMuxCC(muxSafePayload, now),
+		padRNG:           rng,
+		lastCIDRotate:    now,
 	}
 	s.mtu.Store(muxSafePayload)
 	s.lastRxNano.Store(now.UnixNano())
@@ -372,16 +391,17 @@ func (s *muxSession) sendProbe(targetPayload int) {
 }
 
 func (s *muxSession) runClientHandshake() {
-	// Rapid startup probes tolerate startup loss and auto-detect 1360B vs 1200B MTU.
+	// Rapid startup probes tolerate startup loss and auto-detect 1360B vs 1200B MTU
+	// in 1 RTT even under 15%+ packet loss.
 	probes := []struct {
 		wait time.Duration
 		mtu  int
 	}{
 		{0, muxTargetPayload},
-		{80 * time.Millisecond, muxTargetPayload},
-		{100 * time.Millisecond, muxSafePayload},
-		{140 * time.Millisecond, muxSafePayload},
-		{180 * time.Millisecond, muxSafePayload},
+		{30 * time.Millisecond, muxTargetPayload},
+		{70 * time.Millisecond, muxSafePayload},
+		{120 * time.Millisecond, muxSafePayload},
+		{200 * time.Millisecond, muxSafePayload},
 		{300 * time.Millisecond, muxSafePayload},
 	}
 	for _, p := range probes {
@@ -457,6 +477,17 @@ func (s *muxSession) handlePacket(wire []byte, src netip.AddrPort, ackScratch []
 	if !ok {
 		return
 	}
+	// When the server receives a client packet already using the rotated DCID,
+	// commit the new outbound DCID on the server side too.
+	if s.server {
+		gotID := muxID(wire[1:9])
+		s.mu.Lock()
+		if s.hasPendingCID && gotID == s.pendingTxCID {
+			s.cipher.setTXID(gotID)
+			s.hasPendingCID = false
+		}
+		s.mu.Unlock()
+	}
 	now := time.Now()
 	s.lastRxNano.Store(now.UnixNano())
 
@@ -475,15 +506,92 @@ func (s *muxSession) handlePacket(wire []byte, src netip.AddrPort, ackScratch []
 	}
 
 	observedLen := len(plain)
-	b := plain
-	ackEliciting := false
-	immediateAck := false
-	var needWake bool
+	ackEliciting, immediateAck, needWake, recovered := s.processFrames(now, pktNum, plain, observedLen, ackScratch, false)
 
+	// Record every authenticated packet number in ackRx (with ackEliciting=false
+	// for parity/ACK-only packets) so non-ack-eliciting parity packets never punch
+	// artificial gaps in SACK ranges or trigger spurious immediate ACKs.
+	s.mu.Lock()
+	s.ackRx.onReceive(pktNum, now, ackEliciting)
+	if ackEliciting {
+		if immediateAck {
+			s.ackRx.immediate = true
+		}
+		ackEvery := 2
+		if s.cc.maxBw > 50*1024*1024 {
+			ackEvery = 4
+		}
+		if s.ackRx.immediate || s.ackRx.ackEliciting >= ackEvery {
+			needWake = true
+		} else if s.ackDue.IsZero() {
+			s.ackDue = now.Add(muxMaxAckDelay)
+			needWake = true
+		}
+	}
+	s.mu.Unlock()
+
+	// Deliver any packets recovered in 0 RTT via RS FEC, acknowledge their
+	// original packet numbers so the sender doesn't waste bandwidth retransmitting
+	// them, and increment fecRecovered so CC/FEC tracks the true physical loss rate.
+	for _, rec := range recovered {
+		recAck, recImm, recWake, _ := s.processFrames(now, rec.pktNum, rec.frames, len(rec.frames), ackScratch, true)
+		if recWake {
+			needWake = true
+		}
+		if recAck {
+			s.mu.Lock()
+			s.ackRx.onReceive(rec.pktNum, now, true)
+			s.ackRx.fecRecovered++
+			if recImm {
+				s.ackRx.immediate = true
+			}
+			needWake = true
+			s.mu.Unlock()
+		}
+	}
+
+	if needWake {
+		s.wakeTX()
+	}
+}
+
+func (s *muxSession) processFrames(now time.Time, pktNum uint64, b []byte, observedLen int, ackScratch []ackRange, isRecovered bool) (ackEliciting, immediateAck, needWake bool, recovered []fecRecoveredPacket) {
 	for len(b) > 0 {
 		kind := b[0]
 		b = b[1:]
 		switch kind {
+		case framePadding:
+			continue
+
+		case frameFecMeta:
+			if len(b) < 3 {
+				return
+			}
+			groupID := binary.BigEndian.Uint16(b[:2])
+			shardIdx := b[2]
+			b = b[3:]
+			if !isRecovered {
+				if recs := s.fecRx.onData(groupID, shardIdx, pktNum, b); len(recs) > 0 {
+					recovered = append(recovered, recs...)
+				}
+			}
+
+		case frameFecParity:
+			if len(b) < 5 {
+				return
+			}
+			groupID := binary.BigEndian.Uint16(b[:2])
+			parityIdx := b[2]
+			k := b[3]
+			p := b[4]
+			payload := b[5:]
+			b = nil
+			if !isRecovered {
+				if recs := s.fecRx.onParity(groupID, parityIdx, k, p, payload); len(recs) > 0 {
+					recovered = append(recovered, recs...)
+				}
+			}
+
 		case framePing:
 			if len(b) < 8 {
 				return
@@ -595,7 +703,7 @@ func (s *muxSession) handlePacket(wire []byte, src netip.AddrPort, ackScratch []
 			if st == nil && s.server && !opened {
 				// FRAME_OPEN for this stream hasn't arrived yet (reordered/lost).
 				// Do not ACK this packet so the sender retransmits it after OPEN.
-				return
+				return false, false, needWake, recovered
 			}
 			if st != nil && !st.udp {
 				credit, err := st.onPeerData(offset, payload, fin)
@@ -701,35 +809,26 @@ func (s *muxSession) handlePacket(wire []byte, src netip.AddrPort, ackScratch []
 				st.onPeerDatagram(dgramID, frag, payload)
 			}
 
+		case frameRotateCID:
+			ackEliciting = true
+			immediateAck = true
+			if len(b) < 8 {
+				return
+			}
+			var newID muxID
+			copy(newID[:], b[:8])
+			b = b[8:]
+			if !s.server {
+				s.cipher.acceptNewRX(newID)
+				s.cipher.setTXID(newID)
+				needWake = true
+			}
+
 		default:
 			return
 		}
 	}
-
-	if ackEliciting {
-		s.mu.Lock()
-		s.ackRx.onReceive(pktNum, now, true)
-		if immediateAck {
-			s.ackRx.immediate = true
-		}
-		// Scale ACK frequency at high speed: every 2 packets normally, every 4
-		// above 50 MB/s to slash ACK CPU & upstream PPS on gigabit links.
-		ackEvery := 2
-		if s.cc.maxBw > 50*1024*1024 {
-			ackEvery = 4
-		}
-		if s.ackRx.immediate || s.ackRx.ackEliciting >= ackEvery {
-			needWake = true
-		} else if s.ackDue.IsZero() {
-			s.ackDue = now.Add(muxMaxAckDelay)
-			needWake = true
-		}
-		s.mu.Unlock()
-	}
-
-	if needWake {
-		s.wakeTX()
-	}
+	return ackEliciting, immediateAck, needWake, recovered
 }
 
 func (s *muxSession) handleOpen(streamID uint32, dst netip.AddrPort, udp bool) {
@@ -830,6 +929,25 @@ func (s *muxSession) drainTX(now time.Time, wire []byte) time.Time {
 		now = time.Now()
 		s.mu.Lock()
 
+		// 0. Server-initiated periodic QUIC DCID rotation (every 60s or 50k packets)
+		// to prevent long-lived static Connection ID correlation.
+		if s.server && s.onRotateCID != nil && !s.hasPendingCID && s.nextPktNum > 0 &&
+			(now.Sub(s.lastCIDRotate) >= muxCIDRotateInterval || s.nextPktNum-s.lastCIDPkt >= muxCIDRotatePackets) {
+			var newID muxID
+			rand.Read(newID[:])
+			if newID != (muxID{}) && s.onRotateCID(newID) {
+				s.cipher.acceptNewRX(newID)
+				s.pendingTxCID = newID
+				s.hasPendingCID = true
+				s.lastCIDRotate = now
+				s.lastCIDPkt = s.nextPktNum
+				s.ctrlQueue = append(s.ctrlQueue, muxFrame{
+					kind: frameRotateCID,
+					data: append([]byte(nil), newID[:]...),
+				})
+			}
+		}
+
 		// 1. Check RACK time-based loss timer.
 		if lost := s.tracker.detectTimedOutLosses(now, s.cc); len(lost) > 0 {
 			s.requeueLostLocked(lost)
@@ -868,7 +986,23 @@ func (s *muxSession) drainTX(now time.Time, wire []byte) time.Time {
 			}
 		}
 
-		// 3. Determine what needs to be sent right now.
+		// 3. Emit any queued FEC parity packets immediately so they travel in
+		// the same flight as their data block for 0-RTT recovery.
+		if parity, ok := s.fecTx.popPending(); ok {
+			plain := appendFecParityFrame(wire[muxHdrSize:muxHdrSize], parity)
+			s.nextPktNum++
+			pktNum := s.nextPktNum
+			sealed := s.cipher.seal(wire, pktNum, plain)
+			s.cc.onPacketSent(now, len(sealed), false)
+			sendFn := s.sendRaw
+			s.mu.Unlock()
+			if sendFn != nil {
+				_ = sendFn(sealed)
+			}
+			continue
+		}
+
+		// 4. Determine what needs to be sent right now.
 		ackEvery := 2
 		if s.cc.maxBw > 50*1024*1024 {
 			ackEvery = 4
@@ -878,6 +1012,15 @@ func (s *muxSession) drainTX(now time.Time, wire []byte) time.Time {
 		hasDataWork := len(s.retransmitQueue) > 0 || s.hasActiveStreamWorkLocked()
 
 		if !hasImmediateCtrl && !hasDataWork {
+			// Flush partial FEC tail (>= 2 packets) before going idle so stream tails
+			// also get 0-RTT loss recovery.
+			if s.fecTx.count >= 2 {
+				s.fecTx.flushTail()
+				if s.fecTx.hasPending() {
+					s.mu.Unlock()
+					continue
+				}
+			}
 			// Nothing to send right now. Compute earliest timer wakeup.
 			wake := earliestTime(s.ackDue, s.tracker.lossTime, ptoDue)
 			s.mu.Unlock()
@@ -908,10 +1051,29 @@ func (s *muxSession) drainTX(now time.Time, wire []byte) time.Time {
 			return wake
 		}
 
-		// 4. Assemble one UDP packet (in-place inside wire[muxHdrSize:]).
-		plain := wire[muxHdrSize:muxHdrSize]
+		// 5. Assemble one UDP packet (in-place inside wire[muxHdrSize:]).
+		// When adaptive FEC is active and this packet can carry reliable frames,
+		// reserve fecMetaHdrLen bytes at the start and fecReserve bytes of MTU
+		// headroom so the resulting parity packet fits inside mtu cleanly.
+		// If the head of retransmitQueue was packed before FEC turned on and
+		// needs full mtu, send this packet without FEC so it never stalls.
+		var fecGroupID uint16
+		var fecShardIdx byte
+		fecCandidate := false
+		fecPlainLimit := mtu - fecReserve - fecMetaHdrLen
+		retransmitNeedsFullMTU := len(s.retransmitQueue) > 0 && muxFrameWireSize(s.retransmitQueue[0]) > fecPlainLimit
+		if allowData && !s.pendingPing && !retransmitNeedsFullMTU {
+			fecGroupID, fecShardIdx, fecCandidate = s.fecTx.startOrContinue(s.cc.lossRate, s.cc.lossFilled)
+		}
+		bodyStart := muxHdrSize
 		maxPlain := mtu
+		if fecCandidate {
+			bodyStart = muxHdrSize + fecMetaHdrLen
+			maxPlain = fecPlainLimit
+		}
+		plain := wire[bodyStart:bodyStart]
 		ackEliciting := false
+		hasPing := false
 		var trackedFrames []muxFrame
 
 		// Priority 1: PONG / PING.
@@ -929,6 +1091,7 @@ func (s *muxSession) drainTX(now time.Time, wire []byte) time.Time {
 				}
 				plain = appendPingFrame(plain, s.pingChallenge, s.pingPadLen)
 				s.pendingPing = false
+				hasPing = true
 				if s.ready.Load() && s.tracker.hasAckEliciting() {
 					ackEliciting = true
 				}
@@ -1007,14 +1170,29 @@ func (s *muxSession) drainTX(now time.Time, wire []byte) time.Time {
 		}
 
 		// Priority 6: Unreliable UDP datagrams + round-robin stream DATA frames.
+		earlyStream := false
 		if allowData && allowNewData && maxPlain-len(plain) >= 24 {
-			plain, trackedFrames, ackEliciting = s.packStreamDataLocked(plain, maxPlain, trackedFrames, ackEliciting)
+			plain, trackedFrames, ackEliciting, earlyStream = s.packStreamDataLocked(plain, maxPlain, trackedFrames, ackEliciting)
 		}
 
 		if len(plain) == 0 {
 			wake := earliestTime(s.ackDue, s.tracker.lossTime, ptoDue)
 			s.mu.Unlock()
 			return wake
+		}
+
+		// Mask inner TLS handshake bursts (first 4 KiB of any new TCP stream) with
+		// randomized QUIC padding so inner ClientHello/ServerHello sizes cannot be
+		// fingerprinted by TLS-in-TLS ML classifiers.
+		if earlyStream && !hasPing && maxPlain-len(plain) >= 16 {
+			s.padRNG ^= s.padRNG << 13
+			s.padRNG ^= s.padRNG >> 7
+			s.padRNG ^= s.padRNG << 17
+			room := maxPlain - len(plain)
+			padLen := 16 + int(s.padRNG%uint64(room-15))
+			n := len(plain)
+			plain = plain[:n+padLen]
+			clear(plain[n:])
 		}
 
 		// If we couldn't fill cwnd because no more app data is waiting, mark app-limited.
@@ -1024,7 +1202,33 @@ func (s *muxSession) drainTX(now time.Time, wire []byte) time.Time {
 
 		s.nextPktNum++
 		pktNum := s.nextPktNum
-		sealed := s.cipher.seal(wire, pktNum, plain)
+
+		// Attach FEC metadata only when this packet carries tracked reliable frames.
+		useFec := fecCandidate && ackEliciting && len(trackedFrames) > 0
+		var fullPlain []byte
+		if useFec {
+			s.fecTx.addDataShard(pktNum, plain)
+			appendFecMetaFrame(wire[muxHdrSize:muxHdrSize], fecGroupID, fecShardIdx)
+			fullPlain = wire[muxHdrSize : bodyStart+len(plain)]
+		} else {
+			if bodyStart != muxHdrSize {
+				copy(wire[muxHdrSize:], plain)
+			}
+			fullPlain = wire[muxHdrSize : muxHdrSize+len(plain)]
+			// Add light random QUIC-style padding on small non-probe packets
+			// so ACK/OPEN/RESET packet sizes do not form a fixed fingerprint.
+			if !hasPing && len(fullPlain) < 160 && mtu-len(fullPlain) >= 16 {
+				s.padRNG ^= s.padRNG << 13
+				s.padRNG ^= s.padRNG >> 7
+				s.padRNG ^= s.padRNG << 17
+				padLen := 8 + int(s.padRNG%uint64(min(56, mtu-len(fullPlain)-8)))
+				n := len(fullPlain)
+				fullPlain = wire[muxHdrSize : muxHdrSize+n+padLen]
+				clear(fullPlain[n:])
+			}
+		}
+
+		sealed := s.cipher.seal(wire, pktNum, fullPlain)
 		pktSize := len(sealed)
 
 		if ackEliciting {
@@ -1069,10 +1273,10 @@ func (s *muxSession) hasActiveStreamWorkLocked() bool {
 	return false
 }
 
-func (s *muxSession) packStreamDataLocked(plain []byte, maxPlain int, tracked []muxFrame, ackEliciting bool) ([]byte, []muxFrame, bool) {
+func (s *muxSession) packStreamDataLocked(plain []byte, maxPlain int, tracked []muxFrame, ackEliciting bool) ([]byte, []muxFrame, bool, bool) {
 	n := len(s.streamOrder)
 	if n == 0 {
-		return plain, tracked, ackEliciting
+		return plain, tracked, ackEliciting, false
 	}
 
 	// Prune closed streams occasionally from streamOrder.
@@ -1086,12 +1290,13 @@ func (s *muxSession) packStreamDataLocked(plain []byte, maxPlain int, tracked []
 	s.streamOrder = s.streamOrder[:live]
 	if live == 0 {
 		s.rrCursor = 0
-		return plain, tracked, ackEliciting
+		return plain, tracked, ackEliciting, false
 	}
 	if s.rrCursor >= live {
 		s.rrCursor = 0
 	}
 
+	earlyStream := false
 	for tried := 0; tried < live && maxPlain-len(plain) >= 24; tried++ {
 		idx := (s.rrCursor + tried) % live
 		st := s.streams[s.streamOrder[idx]]
@@ -1107,18 +1312,14 @@ func (s *muxSession) packStreamDataLocked(plain []byte, maxPlain int, tracked []
 				if hdr+len(dg.data) <= avail {
 					plain = appendDatagramFrame(plain, st.id, dg.id, 0, dg.data)
 					s.rrCursor = (idx + 1) % live
-					return plain, tracked, ackEliciting
+					return plain, tracked, ackEliciting, earlyStream
 				}
 				// Fragment large UDP datagram (> ~1300B, up to 2048B) across 2 packets.
 				if len(plain) == 0 && len(dg.data) <= flowwire.MaxPacket {
 					half := min(len(dg.data), maxPlain-datagramFrameHeaderSize(st.id, maxPlain))
 					if half > 0 && half < len(dg.data) {
 						plain = appendDatagramFrame(plain, st.id, dg.id, 1, dg.data[:half])
-						// Queue tail immediately onto a secondary send via ctrl? Put back tail in dgramOut isn't needed;
-						// send tail via re-queued datagram with frag=2 by putting a tiny helper or direct send:
 						tail := dg.data[half:]
-						// Send tail in next iteration? Store in a pending tail? Even simpler:
-						// just put a special tail frame in ptoProbeQueue (untracked, immediate)!
 						s.ptoProbeQueue = append(s.ptoProbeQueue, muxFrame{
 							kind:     frameDatagram,
 							streamID: st.id,
@@ -1127,7 +1328,7 @@ func (s *muxSession) packStreamDataLocked(plain []byte, maxPlain int, tracked []
 							data:     tail,
 						})
 						s.rrCursor = (idx + 1) % live
-						return plain, tracked, ackEliciting
+						return plain, tracked, ackEliciting, earlyStream
 					}
 				}
 				// Doesn't fit alongside existing frames; leave for next packet.
@@ -1135,7 +1336,7 @@ func (s *muxSession) packStreamDataLocked(plain []byte, maxPlain int, tracked []
 				case st.dgramOut <- dg:
 				default:
 				}
-				return plain, tracked, ackEliciting
+				return plain, tracked, ackEliciting, earlyStream
 			default:
 				continue
 			}
@@ -1155,6 +1356,9 @@ func (s *muxSession) packStreamDataLocked(plain []byte, maxPlain int, tracked []
 		off, chunk, fin, ok := st.popSendChunk(maxPayload, connBudget)
 		if !ok {
 			continue
+		}
+		if off < muxEarlyStreamBytes {
+			earlyStream = true
 		}
 		kind := frameData
 		if fin {
@@ -1176,7 +1380,7 @@ func (s *muxSession) packStreamDataLocked(plain []byte, maxPlain int, tracked []
 			break
 		}
 	}
-	return plain, tracked, ackEliciting
+	return plain, tracked, ackEliciting, earlyStream
 }
 
 func muxFrameWireSize(f muxFrame) int {
@@ -1195,6 +1399,8 @@ func muxFrameWireSize(f muxFrame) int {
 		return 1 + 2*binary.MaxVarintLen64
 	case frameDatagram:
 		return datagramFrameHeaderSize(f.streamID, len(f.data)) + len(f.data)
+	case frameRotateCID:
+		return 1 + 8
 	default:
 		return 0
 	}
@@ -1218,6 +1424,10 @@ func appendMuxFrame(dst []byte, f muxFrame) []byte {
 		return appendMaxStreamDataFrame(dst, f.streamID, f.limit)
 	case frameDatagram:
 		return appendDatagramFrame(dst, f.streamID, uint16(f.offset), byte(f.errCode), f.data)
+	case frameRotateCID:
+		var id muxID
+		copy(id[:], f.data)
+		return appendRotateCIDFrame(dst, id)
 	default:
 		return dst
 	}

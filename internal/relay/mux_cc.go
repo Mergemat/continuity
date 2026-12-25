@@ -81,7 +81,7 @@ const (
 )
 
 const (
-	ccInitialPackets = 64
+	ccInitialPackets = 96
 	ccMinPackets     = 32
 	ccMaxPackets     = 16384 // ~22 MiB at 1360B MTU -> 1+ Gbps @ 175ms RTT
 
@@ -407,8 +407,8 @@ func (c *muxCC) updateState(now time.Time, roundStarted bool, currentRate float6
 		}
 
 	case ccProbeBW:
-		// Probe upward every 4 rounds (or 350ms) when queue delay is low.
-		if qDelay < max(35*time.Millisecond, c.minRTT/2) && (c.roundCount >= c.cycleRound+4 || now.Sub(c.cycleStamp) >= 350*time.Millisecond) {
+		// Probe upward every 3 rounds (or 250ms) when queue delay is low.
+		if qDelay < max(35*time.Millisecond, c.minRTT/2) && (c.roundCount >= c.cycleRound+3 || now.Sub(c.cycleStamp) >= 250*time.Millisecond) {
 			c.state = ccProbeUp
 			c.probeUpStart = now
 			c.cycleRound = c.roundCount

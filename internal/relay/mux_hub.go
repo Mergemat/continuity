@@ -30,10 +30,10 @@ func (h *muxHub) serve() {
 		if err != nil {
 			return
 		}
-		if n <= muxOverhead || n > muxMaxWire {
+		if n <= muxOverhead || n > muxMaxWire || buf[0]&0xC0 != 0x40 {
 			continue
 		}
-		v, ok := h.routes.Load(muxID(buf[:8]))
+		v, ok := h.routes.Load(muxID(buf[1:9]))
 		if !ok {
 			continue
 		}
@@ -66,10 +66,33 @@ func (h *muxHub) grant(conn *connection, r *http.Request, w http.ResponseWriter,
 			return
 		}
 		sess := newMuxSession(conn.lifetime, c, true, g.muxAccept(device, p))
+		activeIDs := []muxID{c.id}
+		var idMu sync.Mutex
+		sess.onRotateCID = func(newID muxID) bool {
+			if _, exists := h.routes.LoadOrStore(newID, box); exists {
+				return false
+			}
+			idMu.Lock()
+			activeIDs = append(activeIDs, newID)
+			var retire []muxID
+			if len(activeIDs) > 2 {
+				retire = append(retire, activeIDs[:len(activeIDs)-2]...)
+				activeIDs = activeIDs[len(activeIDs)-2:]
+			}
+			idMu.Unlock()
+			for _, old := range retire {
+				h.routes.Delete(old)
+			}
+			return true
+		}
 		sess.startServer(h.socket, box)
 		go func() {
 			<-sess.done
-			h.routes.Delete(c.id)
+			idMu.Lock()
+			for _, id := range activeIDs {
+				h.routes.Delete(id)
+			}
+			idMu.Unlock()
 		}()
 		w.Header().Set(muxHeader, base64.RawURLEncoding.EncodeToString(token[:]))
 	})

@@ -91,6 +91,9 @@ func (c celare) add(ctx context.Context, o options, ip string) error {
 	if o.alternate != "" {
 		q.Set("alt", o.altEndpoint())
 	}
+	if o.coverHost() != "" {
+		q.Set("cover", o.coverHost())
+	}
 	link := url.URL{Scheme: "continuity", User: url.User(o.device), Host: net.JoinHostPort(ip, strconv.Itoa(o.port)), RawQuery: q.Encode(), Fragment: o.name}
 	args := []string{"nodes", "add", "--name", o.name}
 	if o.fullTunnel {

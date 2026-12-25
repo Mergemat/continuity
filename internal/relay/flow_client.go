@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Mergemat/continuity/internal/flowwire"
+	"github.com/Mergemat/continuity/internal/identity"
 	"github.com/Mergemat/continuity/internal/link"
 )
 
@@ -29,6 +31,8 @@ const (
 type flowPathConn struct {
 	checks     int // Active grant checks, under flowClient.gate.
 	mux        *muxSession
+	ekm        muxEKM
+	tlsState   tls.ConnectionState
 	h          *http.ClientConn
 	upload     *backlog
 	addr       string
@@ -55,14 +59,14 @@ type flowClient struct {
 	retry     time.Time
 }
 
-func newFlowNative(parent context.Context, c NativeConfig, cfg *tls.Config, index int) (*Native, error) {
+func newFlowNative(parent context.Context, c NativeConfig, cfg *tls.Config, gatewayPin identity.Pin, index int) (*Native, error) {
 	addrs, err := gatewayAddresses(c.Remote, c.AlternateRemote)
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
 	f := &flowClient{ctx: ctx, cancel: cancel, gate: make(chan struct{}, 1), addresses: addrs, index: index}
-	return &Native{flow: f, config: c, tls: cfg}, nil
+	return &Native{flow: f, config: c, tls: cfg, gatewayPin: gatewayPin}, nil
 }
 
 func (f *flowClient) close() {
@@ -98,13 +102,37 @@ func (n *Native) flowRequest(ctx context.Context, path *flowPathConn, method str
 
 func (n *Native) dialFlow(ctx context.Context, addr netip.AddrPort) (*flowPathConn, error) {
 	cfg := n.tls.Clone()
-	cfg.ServerName = addr.Addr().String()
-	verify := cfg.VerifyConnection
-	cfg.VerifyConnection = func(st tls.ConnectionState) error {
-		if verify == nil || !hybridProtocol(&st, "h2") {
-			return ErrDenied
+	gatewayIP := addr.Addr().String()
+	coverSNI := n.config.CoverSNI
+	if coverSNI == "" {
+		coverSNI = defaultCoverHost
+	}
+	hasPin := n.gatewayPin != (identity.Pin{})
+	if hasPin {
+		cfg.ServerName = coverSNI
+		cfg.InsecureSkipVerify = true
+		cfg.Rand = newStealthRand(n.gatewayPin)
+		pin := n.gatewayPin
+		cfg.VerifyConnection = func(st tls.ConnectionState) error {
+			if !hybridProtocolTLS13(&st, "h2") || len(st.PeerCertificates) != 1 {
+				return ErrDenied
+			}
+			leaf := st.PeerCertificates[0]
+			now := time.Now()
+			if identity.Pin(sha256.Sum256(leaf.Raw)) != pin || now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) || leaf.VerifyHostname(gatewayIP) != nil {
+				return ErrDenied
+			}
+			return nil
 		}
-		return verify(st)
+	} else {
+		cfg.ServerName = gatewayIP
+		verify := cfg.VerifyConnection
+		cfg.VerifyConnection = func(st tls.ConnectionState) error {
+			if verify == nil || !hybridProtocol(&st, "h2") {
+				return ErrDenied
+			}
+			return verify(st)
+		}
 	}
 	d := &net.Dialer{Timeout: 6 * time.Second}
 	if n.config.Interface != "" {
@@ -120,18 +148,19 @@ func (n *Native) dialFlow(ctx context.Context, addr netip.AddrPort) (*flowPathCo
 	// still requires the pinned TLS 1.3 peer and negotiated h2, before data.
 	started := time.Now()
 	var connected time.Time
+	dialTCP := func(ctx context.Context, network, address string) (net.Conn, error) {
+		c, err := dialGateway(ctx, d, network, address, firstConnect)
+		if err == nil {
+			connected = time.Now()
+			tuneTCPSocket(c)
+			path.upload = uploadBacklog(c)
+		}
+		return c, err
+	}
 	tr := http.Transport{
-		ForceAttemptHTTP2: true,
-		TLSClientConfig:   cfg,
-		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			c, err := dialGateway(ctx, d, network, address, firstConnect)
-			if err == nil {
-				connected = time.Now()
-				tuneTCPSocket(c)
-				path.upload = uploadBacklog(c)
-			}
-			return c, err
-		},
+		ForceAttemptHTTP2:      true,
+		TLSClientConfig:        cfg,
+		DialContext:            dialTCP,
 		DisableCompression:     true,
 		MaxResponseHeaderBytes: 8192,
 		HTTP2: &http.HTTP2Config{
@@ -139,6 +168,21 @@ func (n *Native) dialFlow(ctx context.Context, addr netip.AddrPort) (*flowPathCo
 			MaxReceiveBufferPerStream:     8 << 20,
 			WriteByteTimeout:              15 * time.Second,
 		},
+	}
+	if customTLS := getClientTLSDialer(); customTLS != nil && hasPin {
+		tr.DialTLSContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			raw, err := dialTCP(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			c, ekm, err := customTLS(ctx, raw, cfg, n.gatewayPin, coverSNI, gatewayIP)
+			if err != nil {
+				raw.Close()
+				return nil, err
+			}
+			path.ekm = ekm
+			return c, nil
+		}
 	}
 	h, err := tr.NewClientConn(ctx, "https", addr.String())
 	if err != nil {
@@ -157,48 +201,8 @@ func (n *Native) dialFlow(ctx context.Context, addr netip.AddrPort) (*flowPathCo
 	return path, nil
 }
 
-// A cold dial requires three round trips. A slow but consistent
-// long-distance route does not justify spending another handshake.
-func startupBudget(elapsed, floor time.Duration) time.Duration {
-	if floor <= 0 || elapsed <= max(secondConnectDelay, 6*floor) {
-		return 0
-	}
-	return min(time.Second, elapsed*2/3)
-}
-
-// The gate is held and no destination has been submitted. Only the
-// first check on a single-address profile may compare two grants.
-// Keep the first authorized session on a network timeout. A changed
-// grant or rejected certificate must still fail the check.
 func (n *Native) startPath(ctx context.Context, addr netip.AddrPort, check bool) (*flowPathConn, error) {
-	compare := check && len(n.flow.addresses) == 1 && n.grant.Load() == nil
-	started := time.Now()
-	first, err := n.dialFlow(ctx, addr)
-	if err != nil || !compare {
-		return first, err
-	}
-	budget := startupBudget(time.Since(started), first.setupFloor)
-	if budget == 0 {
-		return first, nil
-	}
-	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= budget {
-		return first, nil
-	}
-	trial, cancel := context.WithTimeout(ctx, budget)
-	defer cancel()
-	second, err := n.dialFlow(trial, addr)
-	if ctx.Err() != nil {
-		if second != nil {
-			second.h.Close()
-		}
-		first.h.Close()
-		return nil, ctx.Err()
-	}
-	if pathUnavailable(err) && first.h.Err() == nil {
-		return first, nil
-	}
-	first.h.Close()
-	return second, err
+	return n.dialFlow(ctx, addr)
 }
 
 // Health checks always require a fresh round trip on the authenticated session.
@@ -226,6 +230,9 @@ func (n *Native) checkGrant(ctx context.Context, path *flowPathConn) error {
 		return err
 	}
 	path.grantRTT.Store(int64(time.Since(start)))
+	if res.TLS != nil {
+		path.tlsState = *res.TLS
+	}
 	if negotiate && res.Header.Get(muxHeader) != "" {
 		n.openMux(ctx, path, res)
 	}
@@ -360,7 +367,14 @@ func (n *Native) openMux(ctx context.Context, path *flowPathConn, res *http.Resp
 	if err != nil || len(value) != 16 || len(res.Header.Values(muxHeader)) != 1 {
 		return
 	}
-	c, err := newMuxCipher(res.TLS, [16]byte(value), false)
+	var c *muxCipher
+	if path.ekm != nil && res.TLS != nil && res.TLS.HandshakeComplete && hybridProtocolTLS13(res.TLS, "h2") {
+		c, err = newMuxCipherWithEKM(path.ekm, [16]byte(value), false)
+	} else if res.TLS != nil && res.TLS.HandshakeComplete && hybridProtocolTLS13(res.TLS, "h2") {
+		c, err = newMuxCipherWithEKM(res.TLS.ExportKeyingMaterial, [16]byte(value), false)
+	} else {
+		err = ErrDenied
+	}
 	if err != nil {
 		return
 	}

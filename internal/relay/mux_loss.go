@@ -47,6 +47,7 @@ type ackTracker struct {
 	ackEliciting int
 	immediate    bool
 	hasPackets   bool
+	fecRecovered uint64
 }
 
 func (a *ackTracker) onReceive(pktNum uint64, now time.Time, ackEliciting bool) {
@@ -142,9 +143,10 @@ func (a *ackTracker) appendFrame(dst []byte, now time.Time, maxBytes int) []byte
 	}
 	// Determine how many extra ranges fit in maxBytes.
 	var tmp [binary.MaxVarintLen64]byte
+	fecLen := binary.PutUvarint(tmp[:], a.fecRecovered)
 	baseLen := 1 + binary.PutUvarint(tmp[:], largest) +
 		binary.PutUvarint(tmp[:], delayUs) +
-		binary.PutUvarint(tmp[:], firstRange) + 1
+		binary.PutUvarint(tmp[:], firstRange) + 1 + fecLen
 	if baseLen > maxBytes {
 		return dst
 	}
@@ -171,6 +173,7 @@ func (a *ackTracker) appendFrame(dst []byte, now time.Time, maxBytes int) []byte
 		dst = binary.AppendUvarint(dst, gap)
 		dst = binary.AppendUvarint(dst, rlen)
 	}
+	dst = binary.AppendUvarint(dst, a.fecRecovered)
 	_ = start
 	a.ackEliciting = 0
 	a.immediate = false
@@ -178,9 +181,10 @@ func (a *ackTracker) appendFrame(dst []byte, now time.Time, maxBytes int) []byte
 }
 
 type parsedAck struct {
-	largest uint64
-	delay   time.Duration
-	ranges  []ackRange // descending inclusive ranges
+	largest      uint64
+	delay        time.Duration
+	ranges       []ackRange // descending inclusive ranges
+	fecRecovered uint64
 }
 
 func parseAckFrame(b []byte, scratch []ackRange) (parsedAck, []byte, error) {
@@ -223,30 +227,36 @@ func parseAckFrame(b []byte, scratch []ackRange) (parsedAck, []byte, error) {
 		ranges = append(ranges, ackRange{lo: lo, hi: hi})
 		smallest = lo
 	}
+	fecRec, b, err := readUvarint(b)
+	if err != nil {
+		return parsedAck{}, nil, err
+	}
 	return parsedAck{
-		largest: largest,
-		delay:   time.Duration(delayUs) * time.Microsecond,
-		ranges:  ranges,
+		largest:      largest,
+		delay:        time.Duration(delayUs) * time.Microsecond,
+		ranges:       ranges,
+		fecRecovered: fecRec,
 	}, b, nil
 }
 
 // packetTracker maintains in-flight packets in ascending pktNum order and
 // implements RFC 9002 RACK + adaptive reordering-aware loss detection.
 type packetTracker struct {
-	sent           []*sentPacket // ascending pktNum
-	largestAcked   uint64
-	lossTime       time.Time
-	lastPTO        time.Time
-	ptoCount       int
-	pktThreshold   uint64 // starts at 3, adapts upward on detected reordering and decays back
-	cleanAcked     uint64 // clean ACKed packets since last spurious loss
-	recentLost     [256]uint64
-	recentLostIdx  int
-	totalSent      uint64
-	totalAcked     uint64
-	totalLost      uint64
-	spuriousLosses uint64
-	totalPTOs      uint64
+	sent             []*sentPacket // ascending pktNum
+	largestAcked     uint64
+	lossTime         time.Time
+	lastPTO          time.Time
+	ptoCount         int
+	pktThreshold     uint64 // starts at 3, adapts upward on detected reordering and decays back
+	cleanAcked       uint64 // clean ACKed packets since last spurious loss
+	peerFecRecovered uint64 // cumulative peer FEC recoveries (keeps cc.lossRate calibrated to raw link loss)
+	recentLost       [256]uint64
+	recentLostIdx    int
+	totalSent        uint64
+	totalAcked       uint64
+	totalLost        uint64
+	spuriousLosses   uint64
+	totalPTOs        uint64
 }
 
 func (t *packetTracker) recordLost(pktNum uint64) {
@@ -315,8 +325,25 @@ func (t *packetTracker) onAck(now time.Time, ack parsedAck, cc *muxCC) (lost []*
 	if t.pktThreshold < 3 {
 		t.pktThreshold = 3
 	}
-	spurious := t.checkSpurious(ack)
+	var newFecRec int
+	if ack.fecRecovered > t.peerFecRecovered {
+		delta := ack.fecRecovered - t.peerFecRecovered
+		if delta > 64 {
+			delta = 64
+		}
+		newFecRec = int(delta)
+		t.peerFecRecovered = ack.fecRecovered
+	}
+	var spurious bool
+	if newFecRec == 0 {
+		spurious = t.checkSpurious(ack)
+	}
 	if len(t.sent) == 0 {
+		if newFecRec > 0 {
+			for range newFecRec {
+				cc.recordOutcome(true)
+			}
+		}
 		cc.syncInFlight(0)
 		return nil
 	}
@@ -406,8 +433,12 @@ func (t *packetTracker) onAck(now time.Time, ack parsedAck, cc *muxCC) (lost []*
 			}
 		}
 	}
-	if newlyAckedAny || lostCount > 0 {
-		cc.onAckBatch(now, ackedBytes, ackedCount, lostBytes, lostCount, bestSample, rttSample, ack.delay)
+	if newlyAckedAny || lostCount > 0 || newFecRec > 0 {
+		// Attribute FEC-recovered packets as raw physical losses for CC/FEC
+		// calibration without triggering retransmission or cutting deliveredBytes.
+		rawAcked := max(0, ackedCount-newFecRec)
+		rawLost := lostCount + newFecRec
+		cc.onAckBatch(now, ackedBytes, rawAcked, lostBytes, rawLost, bestSample, rttSample, ack.delay)
 	}
 	cc.syncInFlight(inFlight)
 	return lost

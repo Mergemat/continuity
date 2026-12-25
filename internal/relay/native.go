@@ -22,6 +22,7 @@ type NativeConfig struct {
 	Remote            string `json:"remote"`
 	AlternateRemote   string `json:"alternate_remote,omitempty"`
 	Interface         string `json:"interface"`
+	CoverSNI          string `json:"cover_sni,omitempty"`
 	Extended          bool   `json:"extended_ports,omitempty"`
 	UDP               bool   `json:"udp,omitempty"`
 	Limit             int    `json:"limit,omitempty"`
@@ -29,10 +30,11 @@ type NativeConfig struct {
 }
 
 type Native struct {
-	flow   *flowClient
-	config NativeConfig
-	tls    *tls.Config
-	grant  atomic.Pointer[ports.Grant]
+	flow       *flowClient
+	config     NativeConfig
+	tls        *tls.Config
+	gatewayPin identity.Pin
+	grant      atomic.Pointer[ports.Grant]
 }
 
 func gatewayAddresses(primary, alternate string) ([]netip.AddrPort, error) {
@@ -67,11 +69,11 @@ func NewNative(ctx context.Context, c NativeConfig) (*Native, error) {
 		}
 		index = dev.Index
 	}
-	cfg, _, err := identity.Load(c.Identity, []string{c.ServerCertificate}, false)
+	cfg, pins, err := identity.Load(c.Identity, []string{c.ServerCertificate}, false)
 	if err != nil {
 		return nil, err
 	}
-	return newFlowNative(ctx, c, cfg, index)
+	return newFlowNative(ctx, c, cfg, pins[0], index)
 }
 
 func (n *Native) Close() { n.flow.close() }

@@ -79,7 +79,7 @@ func (m *Managed) Prepare(parent context.Context, name string, index int, addres
 		cfg.Remote, cfg.AlternateRemote = cfg.AlternateRemote, cfg.Remote
 	}
 	cfg.Interface = name
-	next, err := newFlowNative(m.ctx, cfg, old.tls, index)
+	next, err := newFlowNative(m.ctx, cfg, old.tls, old.gatewayPin, index)
 	if err != nil {
 		return err
 	}

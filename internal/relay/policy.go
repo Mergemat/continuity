@@ -45,7 +45,11 @@ func PublicIP(ip netip.Addr) bool {
 }
 
 func hybridProtocol(state *tls.ConnectionState, protocol string) bool {
-	if state == nil || state.Version != tls.VersionTLS13 || state.NegotiatedProtocol != protocol || len(state.VerifiedChains) == 0 {
+	return state != nil && len(state.VerifiedChains) > 0 && hybridProtocolTLS13(state, protocol)
+}
+
+func hybridProtocolTLS13(state *tls.ConnectionState, protocol string) bool {
+	if state == nil || state.Version != tls.VersionTLS13 || state.NegotiatedProtocol != protocol || len(state.PeerCertificates) == 0 {
 		return false
 	}
 	switch state.CurveID {

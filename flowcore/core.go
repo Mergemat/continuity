@@ -6,17 +6,39 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Mergemat/continuity/internal/capacity"
 	"github.com/Mergemat/continuity/internal/flowbridge"
 	"github.com/Mergemat/continuity/internal/relay"
 )
+
+// ClientTLSDialer customizes the Flow client's TLS 1.3 ClientHello (for example
+// with uTLS Chrome fingerprinting) while returning ExportKeyingMaterial for UDP mux.
+type ClientTLSDialer = func(ctx context.Context, raw net.Conn, cfg *tls.Config, gatewayPin [32]byte, coverSNI, gatewayIP string) (conn net.Conn, ekm func(label string, context []byte, length int) ([]byte, error), err error)
+
+// SetClientTLSDialer registers an optional TLS dialer for Flow clients.
+func SetClientTLSDialer(fn ClientTLSDialer) {
+	if fn == nil {
+		relay.SetClientTLSDialer(nil)
+		return
+	}
+	relay.SetClientTLSDialer(relay.ClientTLSDialer(fn))
+}
+
+// StealthSessionID computes the 32-byte authenticated TLS 1.3 ClientHello
+// SessionID expected by Flow gateways with active-probe camouflage enabled.
+func StealthSessionID(gatewayPin [32]byte, clientRandom []byte, now time.Time) [32]byte {
+	return relay.StealthSessionID(gatewayPin, clientRandom, now)
+}
 
 // RunManagedFlows reads one JSON NativeConfig line from stdin, serves routed
 // flows received on flowFD until stdin closes or ctx is cancelled, and writes

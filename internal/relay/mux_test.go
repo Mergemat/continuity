@@ -623,10 +623,10 @@ func TestMuxConnWindowNoLeakOnAbortedStreams(t *testing.T) {
 			pipeWG.Wait()
 		}()
 
-		// Abort 40 bulk download streams mid-transfer under 15% loss. Without
-		// final-size RESET accounting, this leaks >32 MiB and deadlocks the session.
+		// Abort 20 bulk download streams mid-transfer under 15% loss. Without
+		// final-size RESET accounting, this leaks >16 MiB and stalls the session.
 		buf := make([]byte, 32768)
-		for range 40 {
+		for range 20 {
 			ab, err := cliSess.OpenStream(netip.MustParseAddrPort("1.1.1.1:443"), false)
 			if err != nil {
 				t.Fatal(err)

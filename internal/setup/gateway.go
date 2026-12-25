@@ -130,7 +130,7 @@ func (r request) install(base, units string, ctl func(...string) error) (respons
 		grant.TCPPorts = "1-52,54-65535"
 		grant.UDPPorts = grant.TCPPorts
 	}
-	cfg := relay.ServerConfig{Identity: "gateway", Listen: net.JoinHostPort(host, port), Devices: []relay.Device{grant}, Datagrams: true}
+	cfg := relay.ServerConfig{Identity: "gateway", Listen: net.JoinHostPort(host, port), CoverDest: r.CoverDest, Devices: []relay.Device{grant}, Datagrams: true}
 	config, err := json.Marshal(cfg)
 	if err != nil {
 		return result, err

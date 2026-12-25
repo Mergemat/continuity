@@ -93,11 +93,11 @@ func fixtureWithHub(t testing.TB, pc net.Listener, limit int, dial dialFunc, hel
 			t.Error(err)
 		}
 	})
-	tc, _, err := identity.Load(client, []string{server + ".pem"}, false)
+	tc, gwPins, err := identity.Load(client, []string{server + ".pem"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.client, err = newFlowNative(ctx, NativeConfig{Remote: pc.Addr().String(), UDP: true}, tc, 0)
+	f.client, err = newFlowNative(ctx, NativeConfig{Remote: pc.Addr().String(), UDP: true}, tc, gwPins[0], 0)
 	if err != nil {
 		t.Fatal(err)
 	}

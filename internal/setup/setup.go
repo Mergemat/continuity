@@ -40,13 +40,13 @@ var (
 )
 
 type request struct {
-	Address, Alternate string
-	Port               int
-	AllPorts           bool
-	Device             []byte
-	Pin                []byte
-	Upgrade, Check     bool
-	DeviceID           string
+	Address, Alternate, CoverDest string
+	Port                          int
+	AllPorts                      bool
+	Device                        []byte
+	Pin                           []byte
+	Upgrade, Check                bool
+	DeviceID                      string
 }
 type response struct {
 	Address string
@@ -236,7 +236,7 @@ func certificate(data []byte, hosts ...string) ([]byte, error) {
 }
 
 func (o options) deviceRequest(dir string, saved bool) (request, error) {
-	r := request{Address: o.address, Alternate: o.alternate, Port: o.port, AllPorts: o.allPorts}
+	r := request{Address: o.address, Alternate: o.alternate, CoverDest: o.coverDest(), Port: o.port, AllPorts: o.allPorts}
 	if err := safeDir(dir, 0077); errors.Is(err, os.ErrNotExist) && !saved {
 		tmp, err := os.MkdirTemp(filepath.Dir(dir), ".pair-*")
 		if err != nil {

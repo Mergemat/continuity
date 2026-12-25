@@ -14,16 +14,17 @@ import (
 )
 
 type options struct {
-	target, address, alternate, name, device string
-	port                                     int
-	yes, allPorts, fullTunnel, app           bool
-	upgrade, check                           bool
+	target, address, alternate, name, device, cover string
+	port                                            int
+	yes, allPorts, fullTunnel, app                  bool
+	upgrade, check                                  bool
 }
 
 var (
 	numericHost = regexp.MustCompile(`^[0-9.]+$`)
 	sshName     = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,252}$`)
 	profileName = regexp.MustCompile(`^[\pL\pN][\pL\pN ._-]{0,47}$`)
+	coverDomain = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$`)
 )
 
 func parseOptions(args []string) (options, error) {
@@ -42,6 +43,7 @@ func parseOptions(args []string) (options, error) {
 	})
 	fs.BoolVar(&o.allPorts, "all-ports", false, "")
 	fs.BoolVar(&o.fullTunnel, "full-tunnel", false, "")
+	fs.StringVar(&o.cover, "cover", "", "")
 	fs.BoolVar(&o.upgrade, "upgrade-gateway", false, "")
 	fs.BoolVar(&o.check, "check", false, "")
 	fs.BoolVar(&o.yes, "yes", false, "")
@@ -68,7 +70,7 @@ func parseOptions(args []string) (options, error) {
 	var overrides bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
-		case "port", "alternate", "all-ports", "full-tunnel":
+		case "port", "alternate", "all-ports", "full-tunnel", "cover":
 			overrides = true
 		}
 	})
@@ -81,7 +83,40 @@ func parseOptions(args []string) (options, error) {
 	if !profileName.MatchString(o.name) || strings.TrimSpace(o.name) != o.name {
 		return o, errors.New("use a profile name of 1–48 characters with letters, digits, spaces, periods, underscores or hyphens")
 	}
+	if o.cover != "" {
+		host, portText, hasPort := strings.Cut(o.cover, ":")
+		if len(host) > 253 || !coverDomain.MatchString(host) || numericHost.MatchString(host) {
+			return o, errors.New("cover must be a valid domain name (for example www.icloud.com or mydomain.example:443)")
+		}
+		if hasPort && (portText == "" || len(portText) > 5) {
+			return o, errors.New("invalid cover port")
+		}
+		if hasPort {
+			var p int
+			if _, err := fmt.Sscanf(portText, "%d", &p); err != nil || p < 1 || p > 65535 || fmt.Sprint(p) != portText {
+				return o, errors.New("invalid cover port")
+			}
+		}
+	}
 	return o, o.destination()
+}
+
+func (o options) coverHost() string {
+	if o.cover == "" {
+		return ""
+	}
+	host, _, _ := strings.Cut(o.cover, ":")
+	return strings.ToLower(host)
+}
+
+func (o options) coverDest() string {
+	if o.cover == "" {
+		return ""
+	}
+	if strings.Contains(o.cover, ":") {
+		return strings.ToLower(o.cover)
+	}
+	return strings.ToLower(o.cover) + ":443"
 }
 
 func gatewayIP(text string) (netip.Addr, error) {

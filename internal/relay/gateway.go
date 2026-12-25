@@ -34,6 +34,7 @@ type ServerConfig struct {
 	Datagrams bool     `json:"datagrams,omitempty"`
 	Listen    string   `json:"listen"`
 	Identity  string   `json:"identity"`
+	CoverDest string   `json:"cover_dest,omitempty"`
 	Devices   []Device `json:"devices"`
 }
 
@@ -110,7 +111,16 @@ func Serve(ctx context.Context, c ServerConfig) error {
 		tuneUDPSocket(socket)
 		hub = &muxHub{socket: socket}
 	}
-	return serveGateway(ctx, cfg, gatewayListener{conn}, devices, dialDestination, hub)
+	var listener net.Listener = gatewayListener{conn}
+	coverDest := c.CoverDest
+	if coverDest == "" {
+		coverDest = defaultCoverDest
+	}
+	if coverDest != "none" && len(cfg.Certificates) > 0 && len(cfg.Certificates[0].Certificate) > 0 {
+		gwPin := identity.Pin(sha256.Sum256(cfg.Certificates[0].Certificate[0]))
+		listener = newStealthListener(ctx, listener, gwPin, coverDest)
+	}
+	return serveGateway(ctx, cfg, listener, devices, dialDestination, hub)
 }
 
 func dialDestination(ctx context.Context, dst netip.AddrPort, udp bool) (io.ReadWriteCloser, error) {

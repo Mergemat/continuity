@@ -60,13 +60,10 @@ func (c observedConn) Write(b []byte) (int, error) {
 func TestWirePrivacy(t *testing.T) {
 	view := new(wireView)
 	f := fixtureOn(t, observedListener{listenTest(t), view}, 8, nil)
-	// Handshake metadata is visible independently of the HTTP body.
-	var state tls.ConnectionState
-	verify := f.client.tls.VerifyConnection
-	f.client.tls.VerifyConnection = func(st tls.ConnectionState) error { state = st; return verify(st) }
 	f.check(t)
-	if !hybridProtocol(&state, "h2") {
-		t.Fatal("unexpected TLS negotiation")
+	state := f.client.flow.live.tlsState
+	if !hybridProtocolTLS13(&state, "h2") || state.ServerName != defaultCoverHost {
+		t.Fatalf("unexpected TLS negotiation: proto=%s sni=%q", state.NegotiatedProtocol, state.ServerName)
 	}
 	marker := []byte("flow-test-private-8b8903f64043")
 	for _, udp := range []bool{false, true} {
@@ -146,6 +143,8 @@ func TestHTTPControl(t *testing.T) {
 	defer server.Close()
 	client := server.Client()
 	client.Transport.(*http.Transport).TLSClientConfig.MinVersion = tls.VersionTLS13
+	client.Transport.(*http.Transport).TLSClientConfig.ServerName = defaultCoverHost
+	client.Transport.(*http.Transport).TLSClientConfig.InsecureSkipVerify = true
 	r, err := client.Get(server.URL)
 	if err != nil {
 		t.Fatal(err)
