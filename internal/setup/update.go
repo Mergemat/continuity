@@ -94,7 +94,7 @@ func (c celare) available(ctx context.Context, profile savedProfile) error {
 
 // Read the saved endpoint, identity and permissions. A user-supplied SSH
 // alias is only a route to the host, never authority to replace a pairing.
-func (o options) update(ctx context.Context, c celare, core string, step func(int, string)) error {
+func (o options) update(ctx context.Context, c celare, gateways string, step func(int, string)) error {
 	profile, err := c.loadProfile(ctx, o.name)
 	if err != nil {
 		return err
@@ -129,7 +129,7 @@ func (o options) update(ctx context.Context, c celare, core string, step func(in
 	step(2, "Checking gateway version and pairing")
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	cmd, data, err := o.ssh(ctx, filepath.Join(filepath.Dir(core), "continuity-gateways.tar.gz"), req)
+	cmd, data, err := o.ssh(ctx, gateways, req)
 	if err != nil {
 		return err
 	}
@@ -145,9 +145,6 @@ func (o options) update(ctx context.Context, c celare, core string, step func(in
 		return err
 	}
 	prepare := func() error {
-		if err := ensureCore(ctx, core, o.app); err != nil {
-			return err
-		}
 		return c.available(ctx, profile)
 	}
 	verify := func() error {

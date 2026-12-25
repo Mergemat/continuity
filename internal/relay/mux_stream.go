@@ -47,6 +47,7 @@ type muxStream struct {
 	sendFIN     bool   // local caller called CloseWrite
 	finSent     bool   // FIN frame has been packetized
 	sendReset   bool   // local or peer stopped sending
+	resetSent   bool   // FRAME_RESET(finalSize) has been queued for our send side
 	sendErr     error
 	sendWake    chan struct{} // cap 1, woken when send buffer frees or peerMaxData grows
 
@@ -73,10 +74,11 @@ type muxStream struct {
 	dgramClosed bool
 
 	// Lifecycle.
-	maxRecvOffset      uint64
-	unconsumedCredited bool
-	closed             bool
-	cancelFn           func() // cancels server-side destination dial if client resets early
+	maxRecvOffset uint64
+	recvCredited  uint64 // exact bytes already credited to session.connConsumed
+	recvFinalized bool   // peer FIN or RESET(finalSize) received and fully credited
+	closed        bool
+	cancelFn      func() // cancels server-side destination dial if client resets early
 }
 
 func newMuxStream(session *muxSession, id uint32, udp bool) *muxStream {
@@ -109,15 +111,25 @@ func (st *muxStream) Read(p []byte) (int, error) {
 		return st.readDatagram(p)
 	}
 	var windowUpdate uint64
-	var consumed int
+	var consumed uint64
 	for {
 		st.mu.Lock()
 		if st.recvLen > 0 {
 			n := st.copyFromRecvLocked(p)
 			st.readOffset += uint64(n)
-			consumed = n
+			if st.readOffset > st.recvCredited {
+				consumed = st.readOffset - st.recvCredited
+				st.recvCredited = st.readOffset
+			}
 			// Drain any OOO chunks that now fit into the freed recvBuf.
 			st.drainOOOLocked()
+			if st.finRecv && st.readOffset >= st.finOffset {
+				if st.finOffset > st.recvCredited {
+					consumed += st.finOffset - st.recvCredited
+					st.recvCredited = st.finOffset
+				}
+				st.recvFinalized = true
+			}
 			// Auto-tune per-stream receive window every 25% consumed.
 			if !st.finRecv && !st.recvReset && st.localMaxData-st.readOffset <= muxStreamRecvWindow*3/4 {
 				st.localMaxData = st.readOffset + muxStreamRecvWindow
@@ -127,11 +139,21 @@ func (st *muxStream) Read(p []byte) (int, error) {
 			if windowUpdate > 0 {
 				st.session.sendStreamWindowUpdate(st.id, windowUpdate)
 			}
-			st.session.onAppConsumed(consumed)
+			if consumed > 0 {
+				st.session.onAppConsumed(consumed)
+			}
 			return n, nil
 		}
 		if st.finRecv && st.readOffset >= st.finOffset {
+			if st.finOffset > st.recvCredited {
+				consumed = st.finOffset - st.recvCredited
+				st.recvCredited = st.finOffset
+			}
+			st.recvFinalized = true
 			st.mu.Unlock()
+			if consumed > 0 {
+				st.session.onAppConsumed(consumed)
+			}
 			return 0, io.EOF
 		}
 		if st.recvReset || st.closed {
@@ -262,29 +284,50 @@ func (st *muxStream) Close() error {
 	st.closed = true
 	// If CloseWrite was already called, allow remaining buffered bytes and FIN
 	// to finish draining and retransmitting cleanly (TCP FIN-linger semantics).
-	sendReset := !st.sendReset && !st.sendFIN
-	sendStop := !st.finRecv && !st.recvReset
+	sendReset := !st.sendReset && !st.sendFIN && !st.resetSent
+	sendStop := !st.udp && !st.finRecv && !st.recvReset && !st.recvFinalized
+	var finalSize uint64
 	if sendReset {
 		st.sendReset = true
+		st.resetSent = true
+		finalSize = st.sendOffset
+		st.sendBuf = nil
+		st.sendLen = 0
 	}
 	st.recvReset = true
+	st.recvBuf = nil
+	st.recvLen = 0
+	st.ooo = nil
+	st.oooBytes = 0
 	if st.udp && !st.dgramClosed {
 		st.dgramClosed = true
 		close(st.dgramIn)
 	}
-	unconsumed := st.takeUnconsumedLocked()
+	var credit uint64
+	if !st.udp && !st.recvFinalized {
+		if st.finRecv {
+			if st.finOffset > st.recvCredited {
+				credit = st.finOffset - st.recvCredited
+				st.recvCredited = st.finOffset
+			}
+			st.recvFinalized = true
+		} else if st.maxRecvOffset > st.recvCredited {
+			credit = st.maxRecvOffset - st.recvCredited
+			st.recvCredited = st.maxRecvOffset
+		}
+	}
 	cancel := st.cancelFn
 	st.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
-	if unconsumed > 0 {
-		st.session.onAppConsumed(unconsumed)
+	if credit > 0 {
+		st.session.onAppConsumed(credit)
 	}
 	signalCh(st.sendWake)
 	signalCh(st.recvWake)
-	st.session.onStreamLocalClose(st.id, sendReset, sendStop)
+	st.session.onStreamLocalClose(st.id, sendReset, finalSize, sendStop)
 	return nil
 }
 
@@ -294,18 +337,67 @@ func (st *muxStream) canReap() bool {
 	if !st.closed {
 		return false
 	}
-	return st.sendReset || st.udp || (st.finSent && st.sendLen == 0)
+	if st.udp {
+		return true
+	}
+	sendDone := st.resetSent || (st.finSent && st.sendLen == 0)
+	return sendDone && st.recvFinalized
 }
 
-func (st *muxStream) takeUnconsumedLocked() int {
-	if st.udp || st.unconsumedCredited {
-		return 0
+func (st *muxStream) isSendReset() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.sendReset
+}
+
+func (st *muxStream) denyOnOpen() {
+	st.mu.Lock()
+	st.closed = true
+	st.sendReset = true
+	st.resetSent = true
+	st.sendErr = ErrDenied
+	st.recvReset = true
+	st.recvErr = ErrDenied
+	if st.udp {
+		st.recvFinalized = true
+		if !st.dgramClosed {
+			st.dgramClosed = true
+			close(st.dgramIn)
+		}
 	}
-	st.unconsumedCredited = true
-	if st.maxRecvOffset > st.readOffset {
-		return int(st.maxRecvOffset - st.readOffset)
+	st.mu.Unlock()
+	signalCh(st.sendWake)
+	signalCh(st.recvWake)
+}
+
+func (st *muxStream) abortOnSessionClose(err error) {
+	if err == nil {
+		err = errMuxClosed
 	}
-	return 0
+	st.mu.Lock()
+	st.recvReset = true
+	st.recvErr = err
+	st.sendReset = true
+	st.sendErr = err
+	st.recvFinalized = true
+	st.resetSent = true
+	st.recvBuf = nil
+	st.recvLen = 0
+	st.ooo = nil
+	st.oooBytes = 0
+	st.sendBuf = nil
+	st.sendLen = 0
+	if st.udp && !st.dgramClosed {
+		st.dgramClosed = true
+		close(st.dgramIn)
+	}
+	cancel := st.cancelFn
+	st.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	signalCh(st.recvWake)
+	signalCh(st.sendWake)
 }
 
 // Buffer helpers (called with st.mu held).
@@ -449,15 +541,29 @@ func (st *muxStream) hasSendWork(connBudget uint64) bool {
 }
 
 // onPeerData delivers an incoming FRAME_DATA / FRAME_DATA|FIN to the stream.
-// Returns the number of newly buffered bytes (for connection flow control)
-// and whether the peer violated flow control.
-func (st *muxStream) onPeerData(offset uint64, data []byte, fin bool) (newBytes int, protoErr error) {
+// Returns any connection-window credit to release immediately (when the stream
+// is already closed/reset locally) and whether the peer violated flow control.
+func (st *muxStream) onPeerData(offset uint64, data []byte, fin bool) (credit uint64, protoErr error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if st.recvReset || st.closed {
-		return 0, nil
-	}
 	end := offset + uint64(len(data))
+	if st.recvReset || st.closed {
+		if end > st.maxRecvOffset {
+			st.maxRecvOffset = end
+		}
+		if !st.recvFinalized {
+			if end > st.recvCredited {
+				credit = end - st.recvCredited
+				st.recvCredited = end
+			}
+			if fin {
+				st.finRecv = true
+				st.finOffset = end
+				st.recvFinalized = true
+			}
+		}
+		return credit, nil
+	}
 	if end > st.localMaxData {
 		return 0, errMuxFrame
 	}
@@ -492,23 +598,21 @@ func (st *muxStream) onPeerData(offset uint64, data []byte, fin bool) (newBytes 
 	if offset == st.contigOffset && len(data) > 0 {
 		if st.appendToRecvLocked(data) {
 			st.contigOffset += uint64(len(data))
-			newBytes += len(data)
 			st.drainOOOLocked()
 			signalCh(st.recvWake)
-			return newBytes, nil
+			return 0, nil
 		}
 	}
 
 	// Out-of-order path: insert non-overlapping slice into sorted ooo list.
 	if len(data) > 0 {
-		added := st.insertOOOLocked(offset, data)
-		newBytes += added
+		st.insertOOOLocked(offset, data)
 		st.drainOOOLocked()
 	}
 	if st.recvLen > 0 || (st.finRecv && st.contigOffset >= st.finOffset) {
 		signalCh(st.recvWake)
 	}
-	return newBytes, nil
+	return 0, nil
 }
 
 func (st *muxStream) insertOOOLocked(offset uint64, data []byte) int {
@@ -648,36 +752,78 @@ func (st *muxStream) onPeerMaxStreamData(limit uint64) {
 	}
 }
 
-func (st *muxStream) onPeerReset(err error) {
+// onPeerReset handles an incoming FRAME_RESET(finalSize), which resets only the
+// peer's send direction (our receive direction) per QUIC RESET_STREAM semantics.
+// Our own send direction remains independent until local Close/CloseWrite or
+// an incoming FRAME_STOP_SENDING.
+func (st *muxStream) onPeerReset(err error, finalSize uint64) {
 	if err == nil {
 		err = errors.New("stream reset by peer")
 	}
+	var credit uint64
 	st.mu.Lock()
-	st.recvReset = true
-	st.recvErr = err
-	st.sendReset = true
-	st.sendErr = err
-	if st.udp && !st.dgramClosed {
-		st.dgramClosed = true
-		close(st.dgramIn)
+	if !st.udp && !st.recvFinalized {
+		if finalSize > st.recvCredited {
+			credit = finalSize - st.recvCredited
+			st.recvCredited = finalSize
+		}
+		st.recvFinalized = true
 	}
-	unconsumed := st.takeUnconsumedLocked()
+	st.recvReset = true
+	if st.recvErr == nil {
+		st.recvErr = err
+	}
+	st.recvBuf = nil
+	st.recvLen = 0
+	st.ooo = nil
+	st.oooBytes = 0
+	if st.udp {
+		st.recvFinalized = true
+		st.sendReset = true
+		st.resetSent = true
+		if st.sendErr == nil {
+			st.sendErr = err
+		}
+		if !st.dgramClosed {
+			st.dgramClosed = true
+			close(st.dgramIn)
+		}
+	}
 	cancel := st.cancelFn
 	st.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	if unconsumed > 0 {
-		st.session.onAppConsumed(unconsumed)
+	if credit > 0 {
+		st.session.onAppConsumed(credit)
 	}
 	signalCh(st.recvWake)
-	signalCh(st.sendWake)
+	if st.udp {
+		signalCh(st.sendWake)
+	}
 }
 
 func (st *muxStream) onPeerStopSending() {
+	var sendResetBack bool
+	var myFinalSize uint64
 	st.mu.Lock()
-	st.sendReset = true
-	st.sendErr = io.ErrClosedPipe
+	if !st.udp && !st.finSent && !st.resetSent {
+		st.sendReset = true
+		st.resetSent = true
+		st.sendErr = io.ErrClosedPipe
+		st.sendBuf = nil
+		st.sendLen = 0
+		sendResetBack = true
+		myFinalSize = st.sendOffset
+	} else {
+		st.sendReset = true
+		if st.sendErr == nil {
+			st.sendErr = io.ErrClosedPipe
+		}
+	}
 	st.mu.Unlock()
 	signalCh(st.sendWake)
+	if sendResetBack {
+		st.session.queueStreamReset(st.id, 0, myFinalSize)
+	}
 }

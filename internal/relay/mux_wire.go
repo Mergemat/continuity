@@ -12,7 +12,7 @@ import (
 
 const (
 	muxHeader  = "Continuity-Flow-Mux"
-	muxVersion = "v1"
+	muxVersion = "v2"
 
 	// Wire header: 8B session ID + 8B packet number. Trailer: 16B AES-GCM tag.
 	muxHdrSize  = 16
@@ -43,7 +43,7 @@ const (
 	muxReplayWords = muxReplayBits / 64
 
 	// Max SACK ranges encoded in one ACK frame.
-	muxMaxAckRanges = 64
+	muxMaxAckRanges = 128
 )
 
 var (
@@ -241,10 +241,11 @@ func dataFrameHeaderSize(streamID uint32, offset uint64, dataLen int) int {
 		binary.PutUvarint(tmp[:], uint64(dataLen))
 }
 
-func appendResetFrame(dst []byte, streamID uint32, errCode uint64) []byte {
+func appendResetFrame(dst []byte, streamID uint32, errCode, finalSize uint64) []byte {
 	dst = append(dst, frameReset)
 	dst = binary.AppendUvarint(dst, uint64(streamID))
-	return binary.AppendUvarint(dst, errCode)
+	dst = binary.AppendUvarint(dst, errCode)
+	return binary.AppendUvarint(dst, finalSize)
 }
 
 func appendStopSendingFrame(dst []byte, streamID uint32) []byte {

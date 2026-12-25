@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	randv2 "math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
@@ -443,4 +444,289 @@ func testMuxLossyThroughput(t *testing.T, state *tls.ConnectionState) {
 	if upMbps < 60 {
 		t.Fatalf("upload too slow under 3%% loss: %.1f Mbps", upMbps)
 	}
+}
+
+func TestMuxBytesInFlyNoLeakOnDuplicateAck(t *testing.T) {
+	now := time.Now()
+	cc := newMuxCC(muxTargetPayload, now)
+	var tr packetTracker
+	for pn := uint64(1); pn <= 5; pn++ {
+		delAt, delTime, firstAt, appLim := cc.onPacketSent(now, 1392, true)
+		tr.onSent(&sentPacket{
+			pktNum:              pn,
+			sentAt:              now,
+			size:                1392,
+			ackEliciting:        true,
+			deliveredAtSend:     delAt,
+			deliveredTimeAtSend: delTime,
+			firstSentAtSend:     firstAt,
+			isAppLimited:        appLim,
+		})
+	}
+	// ACK pkt 5: pkts 1 and 2 declared lost by pktThreshold=3; pkts 3 and 4 remain in flight.
+	tr.onAck(now.Add(70*time.Millisecond), parsedAck{largest: 5, ranges: []ackRange{{5, 5}}}, cc)
+	if len(tr.sent) != 2 || cc.bytesInFly != 2*1392 {
+		t.Fatalf("after first ack: sent=%d bytesInFly=%d", len(tr.sent), cc.bytesInFly)
+	}
+	// Duplicate ACK for pkt 5 after lossDelay: newlyAckedAny=false, pkts 3 and 4 time out.
+	lost := tr.onAck(now.Add(300*time.Millisecond), parsedAck{largest: 5, ranges: []ackRange{{5, 5}}}, cc)
+	if len(lost) != 2 {
+		t.Fatalf("expected 2 timed-out packets, got %d", len(lost))
+	}
+	if len(tr.sent) != 0 || cc.bytesInFly != 0 {
+		t.Fatalf("bytesInFly leaked on duplicate ACK: sent=%d bytesInFly=%d", len(tr.sent), cc.bytesInFly)
+	}
+
+	// Verify pktThreshold adapts on spurious loss and decays back toward 3 on clean ACKs.
+	tr.recordLost(10)
+	tr.checkSpurious(parsedAck{largest: 25, ranges: []ackRange{{10, 25}}})
+	if tr.pktThreshold <= 3 {
+		t.Fatalf("expected pktThreshold to increase on spurious loss, got %d", tr.pktThreshold)
+	}
+	high := tr.pktThreshold
+	tNow := now.Add(time.Second)
+	for pn := uint64(30); pn < 30+600; pn++ {
+		delAt, delTime, firstAt, appLim := cc.onPacketSent(tNow, 1392, true)
+		tr.onSent(&sentPacket{
+			pktNum:              pn,
+			sentAt:              tNow,
+			size:                1392,
+			ackEliciting:        true,
+			deliveredAtSend:     delAt,
+			deliveredTimeAtSend: delTime,
+			firstSentAtSend:     firstAt,
+			isAppLimited:        appLim,
+		})
+		tNow = tNow.Add(time.Millisecond)
+		tr.onAck(tNow, parsedAck{largest: pn, ranges: []ackRange{{30, pn}}}, cc)
+	}
+	if tr.pktThreshold >= high {
+		t.Fatalf("expected pktThreshold to decay below %d, got %d", high, tr.pktThreshold)
+	}
+}
+
+func TestMuxHardCongestionPerRoundCooldown(t *testing.T) {
+	now := time.Now()
+	cc := newMuxCC(muxTargetPayload, now)
+	cc.updateRTT(now, 70*time.Millisecond, 0)
+	cc.updateRTT(now.Add(10*time.Millisecond), 180*time.Millisecond, 0)
+	cc.srtt = 160 * time.Millisecond // qDelay = 90ms > 60ms
+	cc.resetBwTo(now, 20*1024*1024)  // 20 MB/s (160 Mbps)
+	for range 40 {
+		cc.recordOutcome(true)
+	}
+	// Simulate 30 ACKs arriving within the same RTT/round.
+	for i := range 30 {
+		cc.updateState(now.Add(time.Duration(i)*time.Millisecond), false, 15*1024*1024, true)
+	}
+	// Should have cut maxBw at most once (to ~15-18.4 MB/s), NOT collapsed to ccMinRate (2 MB/s).
+	if cc.maxBw < 14*1024*1024 {
+		t.Fatalf("maxBw collapsed within a single RTT: got %.2f MB/s", cc.maxBw/(1024*1024))
+	}
+}
+
+func TestMuxConnWindowNoLeakOnAbortedStreams(t *testing.T) {
+	state := muxTLS(t)
+	synctest.Test(t, func(t *testing.T) {
+		token := [16]byte{11, 22, 33, 44}
+		cliC, err := newMuxCipher(state, token, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srvC, err := newMuxCipher(state, token, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		const transferBytes = 8 << 20
+		payload := make([]byte, transferBytes)
+		rand.Read(payload)
+
+		srvSess := newMuxSession(ctx, srvC, true, func(_ context.Context, st *muxStream, _ netip.AddrPort, _ bool) bool {
+			go func() {
+				defer st.Close()
+				_, _ = st.Write(payload)
+				_ = st.CloseWrite()
+			}()
+			return true
+		})
+		cliSess := newMuxSession(ctx, cliC, false, nil)
+
+		type deliv struct {
+			at  time.Time
+			pkt []byte
+		}
+		var pipeWG sync.WaitGroup
+		simPipe := func(dst *muxSession, rateMbps float64, oneWay time.Duration, lossPct int, seed uint64) func([]byte) error {
+			var mu sync.Mutex
+			var nextSend time.Time
+			rng := randv2.New(randv2.NewPCG(seed, seed+1))
+			inCh := make(chan deliv, 8192)
+			pipeWG.Add(1)
+			go func() {
+				defer pipeWG.Done()
+				var scratch [muxMaxAckRanges]ackRange
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case d := <-inCh:
+						if w := time.Until(d.at); w > 0 {
+							timer := time.NewTimer(w)
+							select {
+							case <-timer.C:
+							case <-ctx.Done():
+								timer.Stop()
+								return
+							}
+						}
+						dst.handlePacket(d.pkt, netip.AddrPort{}, scratch[:])
+					}
+				}
+			}()
+			return func(b []byte) error {
+				cp := bytes.Clone(b)
+				mu.Lock()
+				drop := rng.IntN(100) < lossPct
+				ser := time.Duration(float64(len(cp)*8) / (rateMbps * 1e6) * float64(time.Second))
+				now := time.Now()
+				if nextSend.Before(now) {
+					nextSend = now
+				}
+				nextSend = nextSend.Add(ser)
+				at := nextSend.Add(oneWay)
+				mu.Unlock()
+				if drop {
+					return nil
+				}
+				select {
+				case inCh <- deliv{at: at, pkt: cp}:
+				default:
+				}
+				return nil
+			}
+		}
+
+		srvSess.sendRaw = simPipe(cliSess, 100, 38*time.Millisecond, 15, 101)
+		cliSess.sendRaw = simPipe(srvSess, 100, 38*time.Millisecond, 5, 202)
+		srvSess.markReady(muxTargetPayload)
+		cliSess.markReady(muxTargetPayload)
+		go srvSess.runTX()
+		go cliSess.runTX()
+		defer func() {
+			cliSess.Close()
+			srvSess.Close()
+			cancel()
+			pipeWG.Wait()
+		}()
+
+		// Abort 40 bulk download streams mid-transfer under 15% loss. Without
+		// final-size RESET accounting, this leaks >32 MiB and deadlocks the session.
+		buf := make([]byte, 32768)
+		for range 40 {
+			ab, err := cliSess.OpenStream(netip.MustParseAddrPort("1.1.1.1:443"), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = ab.Read(buf)
+			time.Sleep(100 * time.Millisecond)
+			ab.Close()
+		}
+
+		// A full 8 MiB download must still complete quickly without stalling.
+		st, err := cliSess.OpenStream(netip.MustParseAddrPort("1.1.1.1:443"), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t0 := time.Now()
+		n, err := io.Copy(io.Discard, st)
+		dur := time.Since(t0)
+		st.Close()
+		if err != nil || n != transferBytes {
+			t.Fatalf("post-abort download failed: n=%d err=%v", n, err)
+		}
+		mbps := float64(n*8) / dur.Seconds() / 1e6
+		t.Logf("after 40 aborted streams @ 15%% loss -> DOWNLOAD: %.1f Mbps (%v)", mbps, dur.Round(time.Millisecond))
+		if mbps < 30 {
+			t.Fatalf("post-abort download too slow: %.1f Mbps", mbps)
+		}
+
+		// Give final RESET/ACK frames a moment to settle, then verify zero window leak and zero stream leak.
+		time.Sleep(500 * time.Millisecond)
+		srvSess.mu.Lock()
+		sentData := srvSess.connSentData
+		srvStreams := len(srvSess.streams)
+		srvInFly := srvSess.cc.bytesInFly
+		srvSess.mu.Unlock()
+		cliSess.mu.Lock()
+		consumed := cliSess.connConsumed
+		cliStreams := len(cliSess.streams)
+		cliSess.mu.Unlock()
+		if consumed != sentData {
+			t.Fatalf("connection window leaked: srv connSentData=%d != cli connConsumed=%d (diff=%d)", sentData, consumed, int64(sentData)-int64(consumed))
+		}
+		if srvStreams != 0 || cliStreams != 0 {
+			t.Fatalf("streams not reaped: srv=%d cli=%d", srvStreams, cliStreams)
+		}
+		if srvInFly != 0 {
+			t.Fatalf("server bytesInFly did not return to 0: %d", srvInFly)
+		}
+	})
+}
+
+func TestMuxPTONoPingStormOnClosedStream(t *testing.T) {
+	state := muxTLS(t)
+	synctest.Test(t, func(t *testing.T) {
+		token := [16]byte{55, 66, 77, 88}
+		cliC, err := newMuxCipher(state, token, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var sentPkts atomic.Int64
+		sess := newMuxSession(ctx, cliC, false, nil)
+		sess.markReady(muxTargetPayload)
+		sess.sendRaw = func(_ []byte) error {
+			sentPkts.Add(1)
+			return nil
+		}
+		// Simulate an in-flight packet belonging to an already-deleted/reset stream.
+		now := time.Now()
+		delAt, delTime, firstAt, appLim := sess.cc.onPacketSent(now, 1392, true)
+		sess.tracker.onSent(&sentPacket{
+			pktNum:              1,
+			sentAt:              now,
+			size:                1392,
+			ackEliciting:        true,
+			deliveredAtSend:     delAt,
+			deliveredTimeAtSend: delTime,
+			firstSentAtSend:     firstAt,
+			isAppLimited:        appLim,
+			frames: []muxFrame{{
+				kind:     frameData,
+				streamID: 999,
+				offset:   0,
+				data:     make([]byte, 1200),
+			}},
+		})
+
+		go sess.runTX()
+		defer func() {
+			sess.Close()
+			cancel()
+		}()
+
+		// Over 1 second with no peer replies, PTO must back off cleanly (<10 packets),
+		// never spinning into a 75k pps ping storm.
+		time.Sleep(time.Second)
+		got := sentPkts.Load()
+		if got == 0 || got > 10 {
+			t.Fatalf("expected bounded PTO probes in 1s, got %d packets", got)
+		}
+	})
 }

@@ -334,13 +334,18 @@ func (n *Native) forwardFlow(ctx context.Context, c io.ReadWriteCloser, dst neti
 	defer c.Close()
 	start := time.Now()
 	var established bool
+	var usedMux bool
 	path, err := n.acquireFlow(ctx, false)
 	if err == nil {
-		err = n.runFlow(ctx, path, c, dst, udp, &established)
+		err = n.runFlow(ctx, path, c, dst, udp, &established, &usedMux)
 		n.flow.releasePath(path)
 	}
 	if n.config.Stats {
-		stats := map[string]any{"udp": udp, "durationMs": time.Since(start).Milliseconds(), "lastPath": "h2"}
+		lastPath := "h2"
+		if usedMux {
+			lastPath = "h3"
+		}
+		stats := map[string]any{"udp": udp, "durationMs": time.Since(start).Milliseconds(), "lastPath": lastPath}
 		if udp {
 			stats["established"] = established
 		} else {
@@ -373,7 +378,7 @@ func (n *Native) openMux(ctx context.Context, path *flowPathConn, res *http.Resp
 	})
 }
 
-func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWriteCloser, dst netip.AddrPort, udp bool, established *bool) error {
+func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWriteCloser, dst netip.AddrPort, udp bool, established, usedMux *bool) error {
 	if path.mux != nil {
 		path.mux.waitReady(ctx, 250*time.Millisecond)
 		if path.mux.isHealthy() {
@@ -383,6 +388,7 @@ func (n *Native) runFlow(ctx context.Context, path *flowPathConn, c io.ReadWrite
 				defer path.leaveStream()
 				path.activity(n, true)
 				*established = true
+				*usedMux = true
 				return bridgeMuxStream(ctx, st, c, udp)
 			}
 		}

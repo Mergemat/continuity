@@ -48,12 +48,14 @@ type muxCC struct {
 	cycleRound     uint64
 
 	// Loss tracking over recent packets (sliding window).
-	lossWindow  [128]bool // true = lost, false = acked
-	lossIdx     int
-	lossCount   int
-	lossFilled  int
-	lossRate    float64
-	inflightCap int // soft cap set only on severe congestive loss
+	lossWindow          [256]bool // true = lost, false = acked
+	lossIdx             int
+	lossCount           int
+	lossFilled          int
+	lossRate            float64
+	inflightCap         int // soft cap set only on severe congestive loss
+	lastCongestionRound uint64
+	lastCongestionAt    time.Time
 
 	// Token-bucket burst pacer.
 	pacingRate float64 // bytes/sec
@@ -144,6 +146,13 @@ func (c *muxCC) onPacketSent(now time.Time, size int, ackEliciting bool) (delive
 		c.tokens = -float64(32 * c.mtu)
 	}
 	return
+}
+
+func (c *muxCC) syncInFlight(bytes int) {
+	if bytes < 0 {
+		bytes = 0
+	}
+	c.bytesInFly = bytes
 }
 
 // markAppLimited notes that the sender has no more application data ready
@@ -328,25 +337,30 @@ func (c *muxCC) bdp() int {
 func (c *muxCC) updateState(now time.Time, roundStarted bool, currentRate float64, hadLoss bool) {
 	qDelay := c.queueDelay()
 	// Only treat loss as congestive when real queueing delay accompanies it, OR
-	// extreme loss (>55%) indicates a hard policer ceiling. Random low-qDelay
-	// ISP drops (<55% with qDelay < 45ms) must NEVER collapse throughput!
+	// extreme loss (>=60%) indicates a hard policer ceiling. Random low-qDelay
+	// ISP drops (<60% with qDelay < max(60ms, 3/4 minRTT)) must NEVER collapse throughput!
 	hardCongestion := hadLoss && c.lossFilled >= 32 &&
-		((c.lossRate >= 0.25 && qDelay > max(45*time.Millisecond, c.minRTT/2)) || c.lossRate >= 0.55)
+		((c.lossRate >= 0.25 && qDelay > max(60*time.Millisecond, c.minRTT*3/4)) || c.lossRate >= 0.60)
 
 	if hardCongestion {
-		// Lock onto observed delivered goodput (never collapsing below 0.5x maxBw
-		// in one step) and trim cwnd slightly to drain the real queue.
-		targetBw := currentRate
-		if targetBw <= 0 && c.maxBw > 0 {
-			targetBw = c.maxBw * 0.85
-		} else if c.maxBw > 0 {
-			targetBw = max(targetBw, c.maxBw*0.75)
-			targetBw = min(targetBw, c.maxBw*0.92)
+		// Gate congestion cuts to at most once per RTT/round so a burst of ACKs
+		// within one RTT cannot compound maxBw straight to the floor.
+		cooldown := max(c.minRTT, 50*time.Millisecond)
+		if c.lastCongestionAt.IsZero() || (c.roundCount > c.lastCongestionRound && now.Sub(c.lastCongestionAt) >= cooldown) {
+			c.lastCongestionRound = c.roundCount
+			c.lastCongestionAt = now
+			targetBw := currentRate
+			if targetBw <= 0 && c.maxBw > 0 {
+				targetBw = c.maxBw * 0.85
+			} else if c.maxBw > 0 {
+				targetBw = max(targetBw, c.maxBw*0.75)
+				targetBw = min(targetBw, c.maxBw*0.92)
+			}
+			if targetBw > 0 {
+				c.resetBwTo(now, targetBw)
+			}
+			c.inflightCap = max(c.minCwnd(), int(float64(c.bdp())*1.5))
 		}
-		if targetBw > 0 {
-			c.resetBwTo(now, targetBw)
-		}
-		c.inflightCap = max(c.minCwnd(), int(float64(c.bdp())*1.5))
 		if c.state == ccStartup || c.state == ccProbeUp {
 			c.state = ccProbeDown
 			c.cycleRound = c.roundCount
@@ -469,11 +483,11 @@ func (c *muxCC) updatePacingRate() {
 
 	// Hysteria-style Brutal loss compensation: when random ISP drops occur
 	// WITHOUT queue buildup (low qDelay), scale wire rate by 1/(1-loss)
-	// (capped at 2.0x) so retransmissions never erode delivered goodput.
-	if c.lossRate > 0.005 && c.lossRate < 0.55 {
+	// (capped at 2.2x) so retransmissions never erode delivered goodput.
+	if c.lossRate > 0.005 && c.lossRate < 0.60 {
 		qDelay := c.queueDelay()
-		if !c.hasRTT || qDelay < max(35*time.Millisecond, c.minRTT/2) {
-			effLoss := min(c.lossRate, 0.50)
+		if !c.hasRTT || qDelay < max(50*time.Millisecond, c.minRTT*3/4) {
+			effLoss := min(c.lossRate, 0.55)
 			rate /= (1.0 - effLoss)
 		}
 	}
@@ -493,8 +507,8 @@ func (c *muxCC) cwnd() int {
 	gain := c.cwndGain()
 	// Under low-qDelay random loss, widen cwnd proportionally to 1/(1-loss) so
 	// retransmissions and in-flight packets coexist without stalling the pipe.
-	if c.lossRate > 0.02 && c.lossRate < 0.55 && c.queueDelay() < max(35*time.Millisecond, c.minRTT/2) {
-		gain /= (1.0 - min(c.lossRate, 0.50))
+	if c.lossRate > 0.02 && c.lossRate < 0.60 && c.queueDelay() < max(50*time.Millisecond, c.minRTT*3/4) {
+		gain /= (1.0 - min(c.lossRate, 0.55))
 	}
 	w := int(float64(c.bdp()) * gain)
 	if c.state == ccStartup {

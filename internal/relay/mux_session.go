@@ -191,12 +191,16 @@ func (s *muxSession) Close() {
 			s.socket.Close()
 		}
 		s.mu.Lock()
+		closing := make([]*muxStream, 0, len(s.streams))
 		for _, st := range s.streams {
-			st.onPeerReset(errMuxClosed)
+			closing = append(closing, st)
 		}
 		clear(s.streams)
 		s.streamOrder = nil
 		s.mu.Unlock()
+		for _, st := range closing {
+			st.abortOnSessionClose(errMuxClosed)
+		}
 		close(s.done)
 	})
 }
@@ -240,12 +244,12 @@ func (s *muxSession) sendStreamWindowUpdate(streamID uint32, limit uint64) {
 	s.wakeTX()
 }
 
-func (s *muxSession) onAppConsumed(n int) {
-	if n <= 0 {
+func (s *muxSession) onAppConsumed(n uint64) {
+	if n == 0 {
 		return
 	}
 	s.mu.Lock()
-	s.connConsumed += uint64(n)
+	s.connConsumed += n
 	var sendUpdate bool
 	if s.connLocalMaxData-s.connConsumed <= muxConnRecvWindow*3/4 {
 		s.connLocalMaxData = s.connConsumed + muxConnRecvWindow
@@ -263,15 +267,22 @@ func (s *muxSession) onAppConsumed(n int) {
 	}
 }
 
-func (s *muxSession) onStreamLocalClose(id uint32, sendReset, sendStop bool) {
+func (s *muxSession) queueStreamReset(id uint32, errCode, finalSize uint64) {
+	s.mu.Lock()
+	s.ctrlQueue = append(s.ctrlQueue, muxFrame{kind: frameReset, streamID: id, errCode: errCode, offset: finalSize})
+	s.mu.Unlock()
+	s.wakeTX()
+}
+
+func (s *muxSession) onStreamLocalClose(id uint32, sendReset bool, finalSize uint64, sendStop bool) {
 	s.mu.Lock()
 	if sendReset {
-		delete(s.streams, id)
-		s.ctrlQueue = append(s.ctrlQueue, muxFrame{kind: frameReset, streamID: id, errCode: 0})
+		s.ctrlQueue = append(s.ctrlQueue, muxFrame{kind: frameReset, streamID: id, errCode: 0, offset: finalSize})
 	}
 	if sendStop {
 		s.ctrlQueue = append(s.ctrlQueue, muxFrame{kind: frameStopSending, streamID: id})
 	}
+	s.reapClosedStreamsLocked()
 	s.mu.Unlock()
 	s.wakeTX()
 }
@@ -289,6 +300,11 @@ func (s *muxSession) reapClosedStreamsLocked() {
 }
 
 func (s *muxSession) hasInFlightStreamLocked(id uint32) bool {
+	for _, f := range s.ctrlQueue {
+		if f.streamID == id {
+			return true
+		}
+	}
 	for _, f := range s.retransmitQueue {
 		if f.streamID == id {
 			return true
@@ -488,6 +504,10 @@ func (s *muxSession) handlePacket(wire []byte, src netip.AddrPort, ackScratch []
 				s.cc.setMTU(muxTargetPayload)
 			}
 			s.mu.Unlock()
+			if s.ready.Load() {
+				ackEliciting = true
+				immediateAck = true
+			}
 			needWake = true
 
 		case framePong:
@@ -578,9 +598,13 @@ func (s *muxSession) handlePacket(wire []byte, src netip.AddrPort, ackScratch []
 				return
 			}
 			if st != nil && !st.udp {
-				if _, err := st.onPeerData(offset, payload, fin); err != nil {
-					st.onPeerReset(err)
-					s.onStreamLocalClose(uint32(sid), true, true)
+				credit, err := st.onPeerData(offset, payload, fin)
+				if credit > 0 {
+					s.onAppConsumed(credit)
+				}
+				if err != nil {
+					st.onPeerReset(err, offset+uint64(len(payload)))
+					st.Close()
 				}
 			}
 
@@ -595,13 +619,19 @@ func (s *muxSession) handlePacket(wire []byte, src netip.AddrPort, ackScratch []
 			if err != nil {
 				return
 			}
+			finalSize, rest, err := readUvarint(rest)
+			if err != nil {
+				return
+			}
 			b = rest
 			s.mu.Lock()
 			st := s.streams[uint32(sid)]
-			delete(s.streams, uint32(sid))
 			s.mu.Unlock()
 			if st != nil {
-				st.onPeerReset(io.ErrClosedPipe)
+				st.onPeerReset(io.ErrClosedPipe, finalSize)
+				s.mu.Lock()
+				s.reapClosedStreamsLocked()
+				s.mu.Unlock()
 			}
 
 		case frameStopSending:
@@ -723,11 +753,14 @@ func (s *muxSession) handleOpen(streamID uint32, dst netip.AddrPort, udp bool) {
 	s.mu.Unlock()
 
 	if s.accept == nil || !s.accept(s.ctx, st, dst, udp) {
+		st.denyOnOpen()
 		s.mu.Lock()
-		delete(s.streams, streamID)
-		s.ctrlQueue = append(s.ctrlQueue, muxFrame{kind: frameReset, streamID: streamID, errCode: 1})
+		s.ctrlQueue = append(s.ctrlQueue, muxFrame{kind: frameReset, streamID: streamID, errCode: 1, offset: 0})
+		if !udp {
+			s.ctrlQueue = append(s.ctrlQueue, muxFrame{kind: frameStopSending, streamID: streamID})
+		}
+		s.reapClosedStreamsLocked()
 		s.mu.Unlock()
-		st.onPeerReset(ErrDenied)
 		s.wakeTX()
 	}
 }
@@ -737,7 +770,8 @@ func (s *muxSession) requeueLostLocked(lost []*sentPacket) {
 		for _, f := range p.frames {
 			// Skip data/FIN for streams that have already been closed/reset.
 			if f.kind == frameData || f.kind == frameDataFin {
-				if _, alive := s.streams[f.streamID]; !alive {
+				st, alive := s.streams[f.streamID]
+				if !alive || st.isSendReset() {
 					continue
 				}
 			}
@@ -805,15 +839,20 @@ func (s *muxSession) drainTX(now time.Time, wire []byte) time.Time {
 		var ptoDue time.Time
 		if s.tracker.hasAckEliciting() {
 			lastSent := s.tracker.lastAckElicitingTime()
+			if s.tracker.lastPTO.After(lastSent) {
+				lastSent = s.tracker.lastPTO
+			}
 			ptoDue = lastSent.Add(s.cc.ptoDuration(s.tracker.ptoCount))
 			if !now.Before(ptoDue) {
 				s.tracker.ptoCount++
 				s.tracker.totalPTOs++
+				s.tracker.lastPTO = now
 				probes := s.tracker.oldestForPTO(2)
 				for _, p := range probes {
 					for _, f := range p.frames {
 						if f.kind == frameData || f.kind == frameDataFin {
-							if _, alive := s.streams[f.streamID]; !alive {
+							st, alive := s.streams[f.streamID]
+							if !alive || st.isSendReset() {
 								continue
 							}
 						}
@@ -890,13 +929,16 @@ func (s *muxSession) drainTX(now time.Time, wire []byte) time.Time {
 				}
 				plain = appendPingFrame(plain, s.pingChallenge, s.pingPadLen)
 				s.pendingPing = false
+				if s.ready.Load() && s.tracker.hasAckEliciting() {
+					ackEliciting = true
+				}
 			}
 		}
 
 		// Priority 2: ACK (coalesced into data packets whenever any packets are pending!).
 		if s.ackRx.hasPackets && (ackReady || s.ackRx.ackEliciting > 0) && len(plain)+16 < maxPlain {
 			before := len(plain)
-			plain = s.ackRx.appendFrame(plain, now, min(256, maxPlain-len(plain)))
+			plain = s.ackRx.appendFrame(plain, now, min(512, maxPlain-len(plain)))
 			if len(plain) > before {
 				s.ackDue = time.Time{}
 			}
@@ -943,6 +985,13 @@ func (s *muxSession) drainTX(now time.Time, wire []byte) time.Time {
 		if allowData {
 			for len(s.retransmitQueue) > 0 {
 				f := s.retransmitQueue[0]
+				if f.kind == frameData || f.kind == frameDataFin {
+					st, alive := s.streams[f.streamID]
+					if !alive || st.isSendReset() {
+						s.retransmitQueue = s.retransmitQueue[1:]
+						continue
+					}
+				}
 				need := muxFrameWireSize(f)
 				if len(plain)+need > maxPlain {
 					break
@@ -1137,7 +1186,7 @@ func muxFrameWireSize(f muxFrame) int {
 	case frameData, frameDataFin:
 		return dataFrameHeaderSize(f.streamID, f.offset, len(f.data)) + len(f.data)
 	case frameReset:
-		return 1 + 2*binary.MaxVarintLen64
+		return 1 + 3*binary.MaxVarintLen64
 	case frameStopSending:
 		return 1 + binary.MaxVarintLen64
 	case frameMaxData:
@@ -1160,7 +1209,7 @@ func appendMuxFrame(dst []byte, f muxFrame) []byte {
 	case frameDataFin:
 		return appendDataFrame(dst, f.streamID, f.offset, f.data, true)
 	case frameReset:
-		return appendResetFrame(dst, f.streamID, f.errCode)
+		return appendResetFrame(dst, f.streamID, f.errCode, f.offset)
 	case frameStopSending:
 		return appendStopSendingFrame(dst, f.streamID)
 	case frameMaxData:

@@ -43,11 +43,9 @@ for arch in amd64 arm64; do
     package "linux-$arch" continuity
 done
 tar -czf "$mac/continuity-gateways.tar.gz" -C "$tmp" continuity-amd64 continuity-arm64
-universal continuity-core continuity-flow-core
-flags+=" -X $pkg.MacCoreSHA256=$(digest "$mac/continuity-flow-core")"
 flags+=" -X $pkg.GatewaysSHA256=$(digest "$mac/continuity-gateways.tar.gz")"
 universal continuity continuity
-package macos-universal continuity continuity-flow-core continuity-gateways.tar.gz
+package macos-universal continuity continuity-gateways.tar.gz
 cd "$out"
 shasum -a 256 continuity-"$version"-*.tar.gz > checksums.txt
 shasum -a 256 -c checksums.txt

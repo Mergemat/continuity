@@ -3,6 +3,7 @@ package setup
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Mergemat/continuity/internal/identity"
@@ -267,4 +269,29 @@ func available(listen string) error {
 		return err
 	}
 	return udp.Close()
+}
+
+func fileDigest(file string) ([sha256.Size]byte, error) {
+	var result [sha256.Size]byte
+	f, err := os.Open(file)
+	if err != nil {
+		return result, err
+	}
+	defer f.Close()
+	hash := sha256.New()
+	if _, err = io.Copy(hash, f); err != nil {
+		return result, err
+	}
+	copy(result[:], hash.Sum(nil))
+	return result, nil
+}
+
+func matchesCore(path string, want [sha256.Size]byte) bool {
+	got, err := fileDigest(path)
+	return err == nil && got == want
+}
+
+func safeRootFile(info os.FileInfo) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && st.Uid == 0 && info.Mode()&(os.ModeSymlink|os.ModeSetuid|os.ModeSetgid|0022) == 0
 }

@@ -7,7 +7,6 @@ import "fmt"
 var (
 	Version        = "dev"
 	Commit         = "unknown"
-	MacCoreSHA256  string
 	GatewaysSHA256 string
 )
 

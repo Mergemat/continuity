@@ -31,7 +31,6 @@ type failure struct{ code, message string }
 func (e failure) Error() string { return e.message }
 
 var (
-	adminRequired = failure{"admin_required", "approve installation of the Mac helper and try again"}
 	profileTaken  = failure{"profile_taken", "choose another profile name or use the original gateway settings"}
 	expired       = failure{"pairing_expired", "the pairing has expired"}
 	gatewayFailed = failure{"gateway_failed", "check root SSH access and systemd on the VPS"}
@@ -108,16 +107,24 @@ func Run(ctx context.Context, args []string) error {
 
 func (o options) pair(ctx context.Context, step func(int, string)) error {
 	step(1, "Preparing this Mac")
-	core, err := locateCore(ctx)
+	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
+	exe, err = filepath.EvalSymlinks(exe)
+	if err != nil {
+		return err
+	}
+	binDir := filepath.Dir(exe)
+	gateways := filepath.Join(binDir, "continuity-gateways.tar.gz")
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
 	}
-	cli := celare{binary: filepath.Join(filepath.Dir(core), "celare"), dir: filepath.Join(home, ".config", "celare")}
-	if !o.app {
+	cli := celare{binary: filepath.Join(binDir, "celare"), dir: filepath.Join(home, ".config", "celare")}
+	if filepath.Base(exe) == "celare" {
+		cli.binary = exe
+	} else if !o.app {
 		if _, err := os.Stat(cli.binary); errors.Is(err, os.ErrNotExist) {
 			cli.binary, err = exec.LookPath("celare")
 			if err != nil {
@@ -143,7 +150,7 @@ func (o options) pair(ctx context.Context, step func(int, string)) error {
 	}
 	defer lock.Close()
 	if o.upgrade {
-		return o.update(ctx, cli, core, step)
+		return o.update(ctx, cli, gateways, step)
 	}
 	saved, err := cli.profile(ctx, o)
 	if err != nil {
@@ -155,7 +162,7 @@ func (o options) pair(ctx context.Context, step func(int, string)) error {
 		return err
 	}
 	step(2, "Installing the Flow gateway over SSH")
-	reply, err := o.send(ctx, filepath.Join(filepath.Dir(core), "continuity-gateways.tar.gz"), req)
+	reply, err := o.send(ctx, gateways, req)
 	if err != nil {
 		return err
 	}
@@ -164,9 +171,6 @@ func (o options) pair(ctx context.Context, step func(int, string)) error {
 		return profileTaken
 	}
 	if err := accept(dir, req, reply); err != nil {
-		return err
-	}
-	if err := ensureCore(ctx, core, o.app); err != nil {
 		return err
 	}
 	if saved == "" {

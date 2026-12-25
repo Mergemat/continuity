@@ -236,8 +236,10 @@ type packetTracker struct {
 	sent           []*sentPacket // ascending pktNum
 	largestAcked   uint64
 	lossTime       time.Time
+	lastPTO        time.Time
 	ptoCount       int
-	pktThreshold   uint64 // starts at 3, adapts upward on detected reordering
+	pktThreshold   uint64 // starts at 3, adapts upward on detected reordering and decays back
+	cleanAcked     uint64 // clean ACKed packets since last spurious loss
 	recentLost     [256]uint64
 	recentLostIdx  int
 	totalSent      uint64
@@ -265,8 +267,9 @@ func (t *packetTracker) checkSpurious(ack parsedAck) bool {
 				t.spuriousLosses++
 				delta := ack.largest - pn
 				if delta+2 > t.pktThreshold {
-					t.pktThreshold = min(64, delta+2)
+					t.pktThreshold = min(32, delta+2)
 				}
+				t.cleanAcked = 0
 				found = true
 				break
 			}
@@ -312,8 +315,9 @@ func (t *packetTracker) onAck(now time.Time, ack parsedAck, cc *muxCC) (lost []*
 	if t.pktThreshold < 3 {
 		t.pktThreshold = 3
 	}
-	t.checkSpurious(ack)
+	spurious := t.checkSpurious(ack)
 	if len(t.sent) == 0 {
+		cc.syncInFlight(0)
 		return nil
 	}
 
@@ -338,6 +342,7 @@ func (t *packetTracker) onAck(now time.Time, ack parsedAck, cc *muxCC) (lost []*
 	lostSendTime := now.Add(-lossDelay)
 	t.lossTime = time.Time{}
 
+	inFlight := 0
 	for _, p := range t.sent {
 		// Advance range cursor past ranges completely below p.pktNum.
 		for ri >= 0 && ack.ranges[ri].hi < p.pktNum {
@@ -380,6 +385,9 @@ func (t *packetTracker) onAck(now time.Time, ack parsedAck, cc *muxCC) (lost []*
 				t.lossTime = when
 			}
 		}
+		if p.ackEliciting {
+			inFlight += p.size
+		}
 		kept = append(kept, p)
 	}
 	// Clear trailing references so GC can collect freed packets.
@@ -388,8 +396,20 @@ func (t *packetTracker) onAck(now time.Time, ack parsedAck, cc *muxCC) (lost []*
 
 	if newlyAckedAny {
 		t.ptoCount = 0
+		t.lastPTO = time.Time{}
+		if !spurious && ackedCount > 0 && t.pktThreshold > 3 {
+			t.cleanAcked += uint64(ackedCount)
+			if t.cleanAcked >= 128 {
+				step := max(uint64(1), (t.pktThreshold-3)/2)
+				t.pktThreshold = max(uint64(3), t.pktThreshold-step)
+				t.cleanAcked = 0
+			}
+		}
+	}
+	if newlyAckedAny || lostCount > 0 {
 		cc.onAckBatch(now, ackedBytes, ackedCount, lostBytes, lostCount, bestSample, rttSample, ack.delay)
 	}
+	cc.syncInFlight(inFlight)
 	return lost
 }
 
@@ -407,6 +427,7 @@ func (t *packetTracker) detectTimedOutLosses(now time.Time, cc *muxCC) (lost []*
 	t.lossTime = time.Time{}
 
 	var lostBytes, lostCount int
+	inFlight := 0
 	kept := t.sent[:0]
 	for _, p := range t.sent {
 		if p.pktNum < t.largestAcked {
@@ -425,6 +446,9 @@ func (t *packetTracker) detectTimedOutLosses(now time.Time, cc *muxCC) (lost []*
 				t.lossTime = when
 			}
 		}
+		if p.ackEliciting {
+			inFlight += p.size
+		}
 		kept = append(kept, p)
 	}
 	clear(t.sent[len(kept):])
@@ -432,6 +456,7 @@ func (t *packetTracker) detectTimedOutLosses(now time.Time, cc *muxCC) (lost []*
 	if lostCount > 0 {
 		cc.onAckBatch(now, 0, 0, lostBytes, lostCount, nil, 0, 0)
 	}
+	cc.syncInFlight(inFlight)
 	return lost
 }
 
