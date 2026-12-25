@@ -224,14 +224,14 @@ func TestMuxCIDRotation(t *testing.T) {
 func TestMuxColdStartHighLossHighRTT(t *testing.T) {
 	state := muxTLS(t)
 	cases := []struct {
-		name      string
-		rateMbps  float64
-		oneWay    time.Duration
-		jitter    time.Duration
-		downLoss  int
-		upLoss    int
-		queueCap  time.Duration
-		minMbps   float64
+		name     string
+		rateMbps float64
+		oneWay   time.Duration
+		jitter   time.Duration
+		downLoss int
+		upLoss   int
+		queueCap time.Duration
+		minMbps  float64
 	}{
 		{"clean-200M-40ms", 200, 20 * time.Millisecond, 0, 0, 0, 80 * time.Millisecond, 145},
 		{"isif-100M-140ms-12pct", 100, 70 * time.Millisecond, 0, 12, 3, 120 * time.Millisecond, 48},

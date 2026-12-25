@@ -95,7 +95,7 @@ const (
 )
 
 const (
-	ccInitialPackets = 384   // ~512 KiB smoothly paced initial flight saturates high-BDP paths in 1-2 RTTs
+	ccInitialPackets = 384 // ~512 KiB smoothly paced initial flight saturates high-BDP paths in 1-2 RTTs
 	ccMinPackets     = 48
 	ccMaxPackets     = 16384 // ~22 MiB at 1360B MTU -> 1+ Gbps @ 175ms RTT
 
