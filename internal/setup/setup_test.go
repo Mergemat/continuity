@@ -139,7 +139,7 @@ func TestCelareProfile(t *testing.T) {
 	t.Setenv("CELARE_SOCKET", filepath.Join(t.TempDir(), "unused"))
 	c := celare{binary, t.TempDir()}
 	ctx := t.Context()
-	o, err := parseOptions([]string{"192.0.2.1", "--name", "Test Home", "--alternate", "2001:db8::1", "--all-ports"})
+	o, err := parseOptions([]string{"192.0.2.1", "--name", "Test Home", "--alternate", "2001:db8::1", "--all-ports", "--prefer", "ipv6", "--cover", "example.org:8443", "--dns", "https://9.9.9.9/dns-query"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,6 +153,10 @@ func TestCelareProfile(t *testing.T) {
 	raw, _ := os.ReadFile(filepath.Join(c.dir, "config.toml"))
 	if !strings.Contains(string(raw), "flow=1") || strings.Contains(string(raw), "session=") {
 		t.Fatal("not a Flow link")
+	}
+	saved, err := c.loadProfile(ctx, o.name)
+	if err != nil || saved.Node.Packet.CoverPort != 8443 || saved.Node.Packet.Prefer != "ipv6" || saved.Node.Packet.DNS != o.dns {
+		t.Fatal("settings did not round-trip through Celare", err)
 	}
 	o.allPorts = false
 	if _, err = c.profile(ctx, o); !errors.Is(err, profileTaken) {

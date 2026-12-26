@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -61,6 +62,9 @@ func (c celare) profile(ctx context.Context, o options) (string, error) {
 	if !o.fullTunnel {
 		args = append(args, "--flow")
 	}
+	if !o.fullTunnel && o.dns != "" {
+		args = append(args, "--flow-dns", o.dns)
+	}
 	if err := c.run(ctx, nil, args...); err != nil {
 		return "", err
 	}
@@ -72,7 +76,11 @@ func (c celare) profile(ctx context.Context, o options) (string, error) {
 		return "", failure{"routing_mismatch", "use the saved profile's routing mode"}
 	}
 	p := saved.Node
-	if !p.Packet.Flow || p.Username != o.device || p.Port != o.port || o.address != "" && p.Address != o.address || p.Packet.Extended != o.allPorts || p.Packet.Alternate != o.altEndpoint() {
+	if !p.Packet.Flow || p.Username != o.device || p.Port != o.port ||
+		o.address != "" && p.Address != o.address || p.Packet.Extended != o.allPorts ||
+		p.Packet.Alternate != o.altEndpoint() || p.Packet.CoverSNI != o.coverHost() ||
+		p.Packet.Prefer != o.prefer || p.Packet.DNS != o.dns ||
+		p.Packet.CoverPort != 0 && p.Packet.CoverPort != o.coverPort() {
 		return "", profileTaken
 	}
 	return p.Address, nil
@@ -84,22 +92,11 @@ func (c celare) add(ctx context.Context, o options, ip string) error {
 			return err
 		}
 	}
-	q := url.Values{"flow": {"1"}, "udp": {"1"}}
-	if o.allPorts {
-		q.Set("ports", "1")
-	}
-	if o.alternate != "" {
-		q.Set("alt", o.altEndpoint())
-	}
-	if o.coverHost() != "" {
-		q.Set("cover", o.coverHost())
-	}
-	link := url.URL{Scheme: "continuity", User: url.User(o.device), Host: net.JoinHostPort(ip, strconv.Itoa(o.port)), RawQuery: q.Encode(), Fragment: o.name}
 	args := []string{"nodes", "add", "--name", o.name}
 	if o.fullTunnel {
 		args = append(args, "--full-tunnel")
 	}
-	return c.run(ctx, nil, append(args, link.String())...)
+	return c.run(ctx, nil, append(args, o.link(ip))...)
 }
 
 func (c celare) test(ctx context.Context, name string) error {
@@ -121,4 +118,38 @@ func (c celare) test(ctx context.Context, name string) error {
 		return failure{r.Reason, "profile saved. Reconnect to a network with a route to your VPS"}
 	}
 	return probeFailed
+}
+
+func (o options) coverPort() int {
+	_, port, _ := strings.Cut(o.coverDest(), ":")
+	p, _ := strconv.Atoi(port)
+	return p
+}
+
+func (o options) link(ip string) string {
+	q := url.Values{"flow": {"1"}, "udp": {"1"}}
+	if o.allPorts {
+		q.Set("ports", "1")
+	}
+	if o.alternate != "" {
+		q.Set("alt", o.altEndpoint())
+	}
+	if o.coverHost() != "" {
+		q.Set("cover", o.coverHost())
+		if !o.unknownCoverPort {
+			q.Set("cover_port", strconv.Itoa(o.coverPort()))
+		}
+	}
+	if o.dns != "" {
+		q.Set("dns", o.dns)
+	}
+	if o.prefer != "" {
+		q.Set("prefer", o.prefer)
+	}
+	if o.servicePort != 0 && o.servicePort != o.port {
+		q.Set("service_port", strconv.Itoa(o.servicePort))
+	}
+	link := url.URL{Scheme: "continuity", User: url.User(o.device), Host: net.JoinHostPort(ip, strconv.Itoa(o.port)), RawQuery: q.Encode(), Fragment: o.name}
+
+	return link.String()
 }

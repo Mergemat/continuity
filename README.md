@@ -16,6 +16,12 @@ The app leaves existing gateways and firewall rules in place. Each new pairing u
 
 [Pairing, routing and recovery](https://github.com/Mergemat/celare/blob/main/docs/continuity.md)
 
+## Edit a Flow profile
+
+Switch away from the profile, right-click it and choose **Edit Flow Settings…**. You can change the gateway IPs and port, preferred IP family, cover domain and port, destination access, routing and DNS over HTTPS. The bundled CLI accepts the same settings. Use `celare continuity edit --help` for the options.
+
+Changing routing, DNS or IP preference runs a local test through the gateway. Server changes use root SSH and can restart the selected service. Allow both TCP and UDP on a new port first. The service retains its original name. When the certificate needs a new IP address, the VPS reissues it using the existing key and expiry.
+
 ## Update an existing gateway
 
 Install the latest Celare, then choose **Update** in the Celare menu if the Mac service needs it. Disconnect from the VPN you want to update or switch to another one. Right-click its profile and choose **Update Gateway…**. Confirm the SSH destination and click **Update Gateway**.

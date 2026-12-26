@@ -46,6 +46,8 @@ type request struct {
 	Device                        []byte
 	Pin                           []byte
 	Upgrade, Check                bool
+	ServicePort                   int
+	Edit                          *gatewayEdit
 	DeviceID                      string
 }
 type response struct {
@@ -56,19 +58,44 @@ type response struct {
 // Only stable status codes cross the app boundary. SSH, paths, certificates
 // and CLI diagnostics stay out of the app's output.
 func Run(ctx context.Context, args []string) error {
-	o, err := parseOptions(args)
+	return RunWithEditor(ctx, args, nil)
+}
+
+func RunWithEditor(ctx context.Context, args []string, editor *Editor) error {
+	o, err := parseArgs(args, editor)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Println("continuity setup HOST [--name NAME] [--port 8444] [--alternate IP] [--all-ports] [--full-tunnel] [--yes]\ncontinuity setup HOST --name NAME --upgrade-gateway [--check] [--yes]\nUse a VPS IP or root SSH alias. Full tunnel skips your global rules and blocks.")
+		if editor != nil {
+			fmt.Println("celare continuity edit SSH_HOST --name NAME [--address IP] [settings] [--yes]\nOnly supplied settings change. Use --alternate none to remove the second IP, --all-ports=false for web only or --full-tunnel=false for My rules.")
+		} else {
+			fmt.Println("continuity setup HOST [--name NAME] [settings] [--yes]\ncontinuity setup HOST --name NAME --upgrade-gateway [--check] [--yes]")
+		}
+		fmt.Println(`Settings:
+  --port PORT           Gateway TCP and UDP port (1024–65535, default 8444)
+  --alternate IP        Second public IP on the same VPS
+  --prefer FAMILY       auto (primary first), ipv4 or ipv6 with fallback
+  --cover HOST[:PORT]   Cover domain and port, or default (www.apple.com:443)
+  --all-ports           All public destination ports except 53 (default web only)
+  --full-tunnel         Skip global rules, including blocks
+  --dns URL             Public https://IP/dns-query or default (My rules inherits global DNS)
+Use the VPS IP or a root SSH alias. Gateway changes may restart the service.`)
 		return nil
 	}
 	if err != nil {
+		if o.app {
+			var f failure
+			if errors.As(err, &f) {
+				fmt.Printf("[error:%s]\n", f.code)
+			}
+		}
 		return err
 	}
 	if runtime.GOOS != "darwin" || os.Geteuid() == 0 {
 		return errors.New("run setup as your regular Mac user")
 	}
 	if !o.yes && !o.check {
-		if o.upgrade {
+		if editor != nil {
+			fmt.Printf("Edit %q on %s and test HTTPS? Gateway changes may restart the service. [y/N] ", o.name, o.target)
+		} else if o.upgrade {
 			fmt.Printf("Update %q on %s to Flow? This may restart the gateway. [y/N] ", o.name, o.target)
 		} else {
 			fmt.Printf("Install Flow on %s (port %d) and save %q in Celare? [y/N] ", o.target, o.port, o.name)
@@ -100,6 +127,9 @@ func Run(ctx context.Context, args []string) error {
 	var f failure
 	if !errors.As(err, &f) {
 		f.code = "setup_failed"
+		if editor != nil {
+			f.code = "edit_failed"
+		}
 	}
 	fmt.Printf("[error:%s]\n", f.code)
 	return errors.New("setup did not finish")
@@ -133,7 +163,7 @@ func (o options) pair(ctx context.Context, step func(int, string)) error {
 		}
 	}
 	parent := filepath.Join(cli.dir, "continuity")
-	if !o.upgrade {
+	if !o.upgrade && o.editor == nil {
 		if err := os.MkdirAll(parent, 0700); err != nil {
 			return err
 		}
@@ -149,7 +179,10 @@ func (o options) pair(ctx context.Context, step func(int, string)) error {
 		return err
 	}
 	defer lock.Close()
-	if o.upgrade {
+	if o.upgrade || o.editor != nil {
+		if o.editor != nil && filepath.Clean(o.editor.Dir) != cli.dir {
+			return errors.New("edit requires the standard Celare configuration directory")
+		}
 		return o.update(ctx, cli, gateways, step)
 	}
 	saved, err := cli.profile(ctx, o)

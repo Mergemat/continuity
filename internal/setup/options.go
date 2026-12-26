@@ -18,6 +18,12 @@ type options struct {
 	port                                            int
 	yes, allPorts, fullTunnel, app                  bool
 	upgrade, check                                  bool
+	prefer, dns, newAddress                         string
+	set                                             map[string]bool
+	editor                                          *Editor
+	trial                                           *updateEvent
+	servicePort                                     int
+	unknownCoverPort                                bool
 }
 
 var (
@@ -28,12 +34,20 @@ var (
 )
 
 func parseOptions(args []string) (options, error) {
-	var o options
+	return parseArgs(args, nil)
+}
+
+func parseArgs(args []string, editor *Editor) (options, error) {
+	o := options{editor: editor, set: make(map[string]bool)}
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&o.name, "name", "My VPS", "")
 	fs.IntVar(&o.port, "port", 8444, "")
 	fs.Func("alternate", "", func(value string) error {
+		if value == "none" && editor != nil && o.alternate == "" {
+			o.alternate = "none"
+			return nil
+		}
 		ip, err := gatewayIP(value)
 		if err != nil || o.alternate != "" {
 			return errors.New("provide one alternate IP")
@@ -44,6 +58,11 @@ func parseOptions(args []string) (options, error) {
 	fs.BoolVar(&o.allPorts, "all-ports", false, "")
 	fs.BoolVar(&o.fullTunnel, "full-tunnel", false, "")
 	fs.StringVar(&o.cover, "cover", "", "")
+	fs.StringVar(&o.prefer, "prefer", "auto", "")
+	fs.StringVar(&o.dns, "dns", "", "")
+	if editor != nil {
+		fs.StringVar(&o.newAddress, "address", "", "")
+	}
 	fs.BoolVar(&o.upgrade, "upgrade-gateway", false, "")
 	fs.BoolVar(&o.check, "check", false, "")
 	fs.BoolVar(&o.yes, "yes", false, "")
@@ -69,11 +88,15 @@ func parseOptions(args []string) (options, error) {
 	}
 	var overrides bool
 	fs.Visit(func(f *flag.Flag) {
+		o.set[f.Name] = true
 		switch f.Name {
-		case "port", "alternate", "all-ports", "full-tunnel", "cover":
+		case "port", "alternate", "all-ports", "full-tunnel", "cover", "prefer", "dns", "address":
 			overrides = true
 		}
 	})
+	if editor != nil && (!o.set["name"] || !overrides || o.upgrade || o.check) {
+		return o, errors.New("specify --name and at least one Flow setting to edit")
+	}
 	if o.check && !o.upgrade || o.upgrade && overrides {
 		return o, errors.New("use --upgrade-gateway with the saved profile name and SSH host only")
 	}
@@ -83,20 +106,33 @@ func parseOptions(args []string) (options, error) {
 	if !profileName.MatchString(o.name) || strings.TrimSpace(o.name) != o.name {
 		return o, errors.New("use a profile name of 1–48 characters with letters, digits, spaces, periods, underscores or hyphens")
 	}
-	if o.cover != "" {
-		host, portText, hasPort := strings.Cut(o.cover, ":")
-		if len(host) > 253 || !coverDomain.MatchString(host) || numericHost.MatchString(host) {
-			return o, errors.New("cover must be a valid domain name (for example www.icloud.com or mydomain.example:443)")
+	if o.cover == "default" {
+		o.cover = ""
+	}
+	if err := validateCover(o.cover); err != nil {
+		return o, err
+	}
+	if o.dns == "default" {
+		o.dns = ""
+	}
+	if o.dns != "" {
+		if _, err := ResolverIP(o.dns); err != nil {
+			return o, failure{"invalid_dns", err.Error()}
 		}
-		if hasPort && (portText == "" || len(portText) > 5) {
-			return o, errors.New("invalid cover port")
+	}
+	switch o.prefer {
+	case "auto":
+		o.prefer = ""
+	case "ipv4", "ipv6":
+	default:
+		return o, errors.New("use --prefer auto, ipv4 or ipv6")
+	}
+	if o.set["address"] {
+		ip, err := gatewayIP(o.newAddress)
+		if err != nil {
+			return o, err
 		}
-		if hasPort {
-			var p int
-			if _, err := fmt.Sscanf(portText, "%d", &p); err != nil || p < 1 || p > 65535 || fmt.Sprint(p) != portText {
-				return o, errors.New("invalid cover port")
-			}
-		}
+		o.newAddress = ip.String()
 	}
 	return o, o.destination()
 }
@@ -185,8 +221,10 @@ func (o *options) destination() error {
 	} else if !sshName.MatchString(host) || numericHost.MatchString(host) {
 		return errors.New("enter an SSH alias, IP or root@hostname. Configure custom ports in your SSH alias")
 	}
-	if err := checkAlternate(o.address, o.alternate); err != nil {
-		return err
+	if o.editor == nil {
+		if err := o.validateNetwork(); err != nil {
+			return err
+		}
 	}
 	o.target = host
 	if user != "" {

@@ -199,3 +199,37 @@ func checkLifetime(leaf *x509.Certificate, now time.Time) error {
 	}
 	return nil
 }
+
+// Readdress issues a replacement leaf for a managed gateway without
+// changing its private key or extending the original pairing lifetime.
+func Readdress(id string, addresses ...string) ([]byte, error) {
+	pair, err := tls.LoadX509KeyPair(id+".pem", id+".key")
+	if err != nil {
+		return nil, err
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return nil, err
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return nil, err
+	}
+	next := &x509.Certificate{SerialNumber: serial, NotBefore: leaf.NotBefore, NotAfter: leaf.NotAfter,
+		KeyUsage: leaf.KeyUsage, ExtKeyUsage: leaf.ExtKeyUsage}
+	for _, address := range addresses {
+		if address == "" {
+			continue
+		}
+		ip, err := LiteralIP(address)
+		if err != nil {
+			return nil, err
+		}
+		next.IPAddresses = append(next.IPAddresses, net.IP(ip.AsSlice()))
+	}
+	der, err := x509.CreateCertificate(rand.Reader, next, next, leaf.PublicKey, pair.PrivateKey)
+	if err != nil {
+		return nil, err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), nil
+}

@@ -97,7 +97,7 @@ WantedBy=multi-user.target
 
 func (r request) install(base, units string, ctl func(...string) error) (response, error) {
 	var result response
-	ip, err := gatewayIP(r.Address)
+	_, err := gatewayIP(r.Address)
 	if err != nil || r.Port < 1024 || r.Port > 65535 || checkAlternate(r.Address, r.Alternate) != nil {
 		return result, gatewayFailed
 	}
@@ -106,31 +106,18 @@ func (r request) install(base, units string, ctl func(...string) error) (respons
 	}
 	ips := r.Address
 	if r.Alternate != "" {
-		addresses, err := net.InterfaceAddrs()
-		if err != nil {
+		if err := assignedPair(r.Address, r.Alternate); err != nil {
 			return result, err
-		}
-		found := map[string]bool{}
-		for _, a := range addresses {
-			addr, _, _ := strings.Cut(a.String(), "/")
-			found[addr] = true
-		}
-		if !found[r.Address] || !found[r.Alternate] {
-			return result, errors.New("both IPs must be assigned to this VPS")
 		}
 		ips += "," + r.Alternate
 	}
 	port := strconv.Itoa(r.Port)
-	host := "0.0.0.0"
-	if ip.Is6() || r.Alternate != "" {
-		host = "::"
-	}
 	grant := relay.Device{Certificate: "device.pem", UDP: true}
 	if r.AllPorts {
 		grant.TCPPorts = "1-52,54-65535"
 		grant.UDPPorts = grant.TCPPorts
 	}
-	cfg := relay.ServerConfig{Identity: "gateway", Listen: net.JoinHostPort(host, port), CoverDest: r.CoverDest, Devices: []relay.Device{grant}, Datagrams: true}
+	cfg := relay.ServerConfig{Identity: "gateway", Listen: listenFor(r.Address, r.Alternate, r.Port), CoverDest: r.CoverDest, Devices: []relay.Device{grant}, Datagrams: true}
 	config, err := json.Marshal(cfg)
 	if err != nil {
 		return result, err

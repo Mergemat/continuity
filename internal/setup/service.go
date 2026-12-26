@@ -128,6 +128,7 @@ func (i installation) replacement(r request, raw []byte) ([]byte, error) {
 	var cfg struct {
 		Listen, Identity     string
 		Alternate            string `json:"alternate_listen"`
+		CoverDest            string `json:"cover_dest"`
 		Downloads, Datagrams bool
 		Devices              []struct {
 			relay.Device
@@ -156,7 +157,34 @@ func (i installation) replacement(r request, raw []byte) ([]byte, error) {
 		if !cfg.Datagrams && !cfg.Downloads || r.Alternate != "" && !endpoint.Addr().IsUnspecified() {
 			return nil, notManaged
 		}
+		if r.Edit != nil {
+			e := r.Edit
+			if !e.valid() {
+				return nil, notManaged
+			}
+			if e.Port != r.Port || e.Address != r.Address || e.Alternate != r.Alternate {
+				if endpoint.Addr().IsUnspecified() {
+					cfg.Listen = listenFor(e.Address, e.Alternate, e.Port)
+				} else if e.Alternate == "" {
+					cfg.Listen = netip.AddrPortFrom(netip.MustParseAddr(e.Address), uint16(e.Port)).String()
+				} else {
+					return nil, notManaged
+				}
+			}
+			if e.CoverDest != nil {
+				cfg.CoverDest = *e.CoverDest
+			}
+			d.TCPPorts, d.UDPPorts = "", ""
+			if e.AllPorts {
+				d.TCPPorts = "1-52,54-65535"
+				d.UDPPorts = d.TCPPorts
+			}
+			return json.Marshal(relay.ServerConfig{Listen: cfg.Listen, Identity: cfg.Identity, CoverDest: cfg.CoverDest, Downloads: cfg.Downloads, Datagrams: cfg.Datagrams, Devices: []relay.Device{d.Device}})
+		}
 		return nil, nil
+	}
+	if r.Edit != nil || cfg.CoverDest != "" {
+		return nil, notManaged
 	}
 	if filepath.Base(i.unit) != "continuity-gateway.service" || !d.Auto || !d.Web || d.Limit != 0 || cfg.Downloads || cfg.Datagrams {
 		return nil, notManaged
@@ -238,6 +266,19 @@ func (i installation) inspect(ctx context.Context, src string, r request) (updat
 	if cmp > 0 {
 		return updateEvent{Phase: "newer"}, nil, nil
 	}
+	if r.Edit != nil {
+		if minVersion, err := compareVersions(parts[1], "0.4.0"); err != nil || minVersion < 0 {
+			return plan, nil, notManaged
+		}
+		var target relay.ServerConfig
+		if json.Unmarshal(replacement, &target) != nil {
+			return plan, nil, notManaged
+		}
+		if r.Edit.Port != r.Port && available(target.Listen) != nil {
+			return updateEvent{Phase: "occupied"}, nil, nil
+		}
+		return updateEvent{Phase: "inspect", From: parts[1], To: buildinfo.Version, CoverDest: target.CoverDest}, replacement, nil
+	}
 	hash, err := fileDigest(src)
 	if err != nil {
 		return plan, nil, err
@@ -272,7 +313,14 @@ func (r request) serveUpdate(ctx context.Context, input io.Reader, output io.Wri
 	if err != nil {
 		return fail()
 	}
-	for _, i := range layouts("/opt", "/etc/systemd/system", r.Port) {
+	servicePort := r.ServicePort
+	if servicePort == 0 {
+		servicePort = r.Port
+	}
+	if servicePort < 1024 || servicePort > 65535 {
+		return fail()
+	}
+	for _, i := range layouts("/opt", "/etc/systemd/system", servicePort) {
 		plan, config, err := i.inspect(ctx, src, r)
 		if err != nil {
 			continue
@@ -287,14 +335,20 @@ func (r request) serveUpdate(ctx context.Context, input io.Reader, output io.Wri
 		if err != nil || next != plan || !bytes.Equal(config, updated) {
 			return fail()
 		}
+		pin, err := i.editPin(r)
+		if err != nil {
+			return fail()
+		}
 		test := func() bool {
-			return enc.Encode(updateEvent{Phase: "test"}) == nil && approve(ctx, input, 75*time.Second)
+			return enc.Encode(updateEvent{Phase: "test", Gateway: string(pin), CoverDest: plan.CoverDest}) == nil && approve(ctx, input, 75*time.Second)
 		}
 		state := "done"
 		if plan.Current {
 			if !test() {
 				state = "unchanged"
 			}
+		} else if r.Edit != nil {
+			state = i.apply("", config, pin, i.restart, test)
 		} else {
 			state = i.replace(src, config, i.restart, test)
 		}
@@ -323,6 +377,10 @@ func approve(ctx context.Context, input io.Reader, timeout time.Duration) bool {
 // Stage on the destination filesystem. The old files remain linked until
 // the client's positive verification, even if the service cannot start.
 func (i installation) replace(src string, config []byte, restart func() error, test func() bool) string {
+	return i.apply(src, config, nil, restart, test)
+}
+
+func (i installation) apply(src string, config, pin []byte, restart func() error, test func() bool) string {
 	work, err := os.MkdirTemp(filepath.Dir(i.binary), ".update-")
 	if err != nil {
 		return "unmanaged"
@@ -333,24 +391,44 @@ func (i installation) replace(src string, config []byte, restart func() error, t
 			os.RemoveAll(work)
 		}
 	}()
-	old := filepath.Join(work, "original")
-	candidate := filepath.Join(work, "next")
-	if copyExecutable(src, candidate) != nil || os.Link(i.binary, old) != nil {
-		return "unmanaged"
-	}
-	previous := filepath.Join(work, "server.json")
-	if config != nil {
-		staged := filepath.Join(work, "new.json")
-		if os.WriteFile(staged, config, 0600) != nil || os.Link(i.config, previous) != nil || os.Rename(staged, i.config) != nil {
+	type change struct{ path, backup, staged string }
+	var changes []change
+	for _, f := range []struct {
+		name, path string
+		data       []byte
+	}{
+		{"binary", i.binary, nil}, {"config", i.config, config}, {"gateway", filepath.Join(filepath.Dir(i.config), "gateway.pem"), pin},
+	} {
+		if f.data == nil && (f.name != "binary" || src == "") {
+			continue
+		}
+		c := change{f.path, filepath.Join(work, f.name+".old"), filepath.Join(work, f.name+".new")}
+		if os.Link(c.path, c.backup) != nil {
 			return "unmanaged"
 		}
+		if f.data != nil {
+			err = os.WriteFile(c.staged, f.data, 0600)
+		} else {
+			err = copyExecutable(src, c.staged)
+		}
+		if err != nil {
+			return "unmanaged"
+		}
+		changes = append(changes, c)
 	}
-	if os.Rename(candidate, i.binary) == nil && restart() == nil && test() {
+	applied := 0
+	for _, c := range changes {
+		if os.Rename(c.staged, c.path) != nil {
+			break
+		}
+		applied++
+	}
+	if applied == len(changes) && restart() == nil && test() {
 		return "done"
 	}
-	restore := os.Rename(old, i.binary)
-	if config != nil {
-		restore = errors.Join(restore, os.Rename(previous, i.config))
+	var restore error
+	for _, c := range changes[:applied] {
+		restore = errors.Join(restore, os.Rename(c.backup, c.path))
 	}
 	if restore != nil || restart() != nil {
 		retain = true
