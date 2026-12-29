@@ -392,3 +392,227 @@ func TestMuxColdStartHighLossHighRTT(t *testing.T) {
 		})
 	}
 }
+
+// TestMuxThrottledLinkInteractiveLatency verifies that on a slow/policed link
+// (1.6-2 Mbps, 70ms RTT, shallow buffer — typical of ISP UDP throttling),
+// bulk downloads do not trigger a congestion-collapse death spiral or starve
+// concurrent interactive streams (DoH DNS / TLS handshakes).
+func TestMuxThrottledLinkInteractiveLatency(t *testing.T) {
+	state := muxTLS(t)
+	cases := []struct {
+		name     string
+		rateMbps float64
+		oneWay   time.Duration
+		queueCap time.Duration
+		lossPct  int
+	}{
+		{"policed-1.6M-70ms-shallow", 1.6, 35 * time.Millisecond, 60 * time.Millisecond, 2},
+		{"policed-2.0M-70ms-tinybuf", 2.0, 35 * time.Millisecond, 25 * time.Millisecond, 3},
+	}
+
+	bulkPayload := make([]byte, 400*1024) // 400 KiB per bulk stream
+	rand.Read(bulkPayload)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				token := [16]byte{9, 8, 7, 6, 5, 4, 3, 2}
+				cliC, err := newMuxCipher(state, token, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				srvC, err := newMuxCipher(state, token, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+
+				// Port 443 -> bulk download; Port 853 -> interactive echo (simulates DoH/DNS).
+				srvSess := newMuxSession(ctx, srvC, true, func(_ context.Context, st *muxStream, dst netip.AddrPort, _ bool) bool {
+					go func() {
+						defer st.Close()
+						if dst.Port() == 853 {
+							var buf [512]byte
+							for {
+								n, err := st.Read(buf[:])
+								if n > 0 {
+									if _, we := st.Write(buf[:n]); we != nil {
+										return
+									}
+								}
+								if err != nil {
+									return
+								}
+							}
+						}
+						_, _ = st.Write(bulkPayload)
+						_ = st.CloseWrite()
+					}()
+					return true
+				})
+				cliSess := newMuxSession(ctx, cliC, false, nil)
+
+				type deliv struct {
+					at  time.Time
+					pkt []byte
+				}
+				var pipeWG sync.WaitGroup
+				var qDrops, randDrops int64
+				simPipe := func(dst *muxSession, rateMbps float64, oneWay, queueCap time.Duration, lossPct int, seed uint64, count bool) func([]byte) error {
+					var mu sync.Mutex
+					var nextSend, lastAt time.Time
+					rng := randv2.New(randv2.NewPCG(seed, seed+1))
+					inCh := make(chan deliv, 16384)
+					pipeWG.Add(1)
+					go func() {
+						defer pipeWG.Done()
+						var scratch [muxMaxAckRanges]ackRange
+						for {
+							select {
+							case <-ctx.Done():
+								return
+							case d := <-inCh:
+								if w := time.Until(d.at); w > 0 {
+									timer := time.NewTimer(w)
+									select {
+									case <-timer.C:
+									case <-ctx.Done():
+										timer.Stop()
+										return
+									}
+								}
+								dst.handlePacket(d.pkt, netip.AddrPort{}, scratch[:])
+							}
+						}
+					}()
+					return func(b []byte) error {
+						cp := bytes.Clone(b)
+						mu.Lock()
+						now := time.Now()
+						if nextSend.Before(now) {
+							nextSend = now
+						}
+						ser := time.Duration(float64(len(cp)*8) / (rateMbps * 1e6) * float64(time.Second))
+						if nextSend.Add(ser).Sub(now) > queueCap {
+							if count {
+								qDrops++
+							}
+							mu.Unlock()
+							return nil
+						}
+						nextSend = nextSend.Add(ser)
+						if lossPct > 0 && rng.IntN(100) < lossPct {
+							if count {
+								randDrops++
+							}
+							mu.Unlock()
+							return nil
+						}
+						at := nextSend.Add(oneWay)
+						if at.Before(lastAt) {
+							at = lastAt
+						}
+						lastAt = at
+						mu.Unlock()
+						select {
+						case inCh <- deliv{at: at, pkt: cp}:
+						default:
+						}
+						return nil
+					}
+				}
+
+				srvSess.sendRaw = simPipe(cliSess, tc.rateMbps, tc.oneWay, tc.queueCap, tc.lossPct, 101, true)
+				cliSess.sendRaw = simPipe(srvSess, tc.rateMbps, tc.oneWay, tc.queueCap, tc.lossPct, 202, false)
+
+				go srvSess.runTX()
+				go cliSess.runTX()
+				go cliSess.runClientHandshake()
+				defer func() {
+					cliSess.Close()
+					srvSess.Close()
+					cancel()
+					pipeWG.Wait()
+				}()
+
+				if !cliSess.waitReady(ctx, 2*time.Second) {
+					t.Fatal("handshake did not complete")
+				}
+
+				// Open persistent interactive DoH-like stream.
+				doh, err := cliSess.OpenStream(netip.MustParseAddrPort("1.1.1.1:853"), false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer doh.Close()
+
+				// Start 2 concurrent bulk downloads.
+				var bulkWG sync.WaitGroup
+				bulkDone := make(chan struct{})
+				for range 2 {
+					bulkWG.Add(1)
+					go func() {
+						defer bulkWG.Done()
+						st, err := cliSess.OpenStream(netip.MustParseAddrPort("1.1.1.1:443"), false)
+						if err != nil {
+							return
+						}
+						defer st.Close()
+						_, _ = io.Copy(io.Discard, st)
+					}()
+				}
+				go func() {
+					bulkWG.Wait()
+					close(bulkDone)
+				}()
+
+				// Probe interactive DoH RTT every 250ms while bulk downloads run.
+				req := bytes.Repeat([]byte("Q"), 96)
+				var resp [96]byte
+				var maxRTT time.Duration
+				probes := 0
+				tStart := time.Now()
+				for probes < 12 {
+					select {
+					case <-bulkDone:
+						goto finished
+					default:
+					}
+					p0 := time.Now()
+					if _, err := doh.Write(req); err != nil {
+						t.Fatalf("doh write: %v", err)
+					}
+					if _, err := io.ReadFull(doh, resp[:]); err != nil {
+						t.Fatalf("doh read: %v", err)
+					}
+					rtt := time.Since(p0)
+					if rtt > maxRTT {
+						maxRTT = rtt
+					}
+					probes++
+					time.Sleep(250 * time.Millisecond)
+				}
+			finished:
+				<-bulkDone
+				dur := time.Since(tStart)
+				mbps := float64(2*len(bulkPayload)*8) / dur.Seconds() / 1e6
+				srvSess.mu.Lock()
+				sent := srvSess.tracker.totalSent
+				lost := srvSess.tracker.totalLost
+				wire := srvSess.nextPktNum
+				maxBw := srvSess.cc.maxBw * 8 / 1e6
+				pace := srvSess.cc.pacingRate * 8 / 1e6
+				srvSess.mu.Unlock()
+				t.Logf("%s -> %.2f Mbps (%v) | probes=%d maxInteractiveRTT=%v | data=%d wire=%d lost=%d qDrop=%d randDrop=%d maxBw=%.2fM pace=%.2fM",
+					tc.name, mbps, dur.Round(time.Millisecond), probes, maxRTT.Round(time.Millisecond), sent, wire, lost, qDrops, randDrops, maxBw, pace)
+				if maxRTT > 1200*time.Millisecond {
+					t.Errorf("interactive latency collapsed under bulk load: maxRTT=%v > 1.2s", maxRTT.Round(time.Millisecond))
+				}
+				if mbps < tc.rateMbps*0.55 {
+					t.Errorf("goodput too low: %.2f Mbps < %.2f Mbps", mbps, tc.rateMbps*0.55)
+				}
+			})
+		})
+	}
+}

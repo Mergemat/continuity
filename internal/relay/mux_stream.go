@@ -540,6 +540,27 @@ func (st *muxStream) hasSendWork(connBudget uint64) bool {
 	return st.sendFIN && st.sendLen == 0
 }
 
+// isInteractiveWork reports whether the stream has small latency-sensitive work
+// ready to send (TLS handshakes, DoH DNS queries/responses, short HTTP/RPC
+// requests, or FINs) that should jump ahead of bulk transfers.
+func (st *muxStream) isInteractiveWork(connBudget uint64) bool {
+	if st.udp {
+		return len(st.dgramOut) > 0
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.sendReset || st.finSent {
+		return false
+	}
+	if st.sendFIN && st.sendLen == 0 {
+		return true
+	}
+	if st.sendLen > 0 && st.peerMaxData > st.sendOffset && connBudget > 0 {
+		return st.sendOffset < 16<<10 || st.sendLen <= 2048
+	}
+	return false
+}
+
 // onPeerData delivers an incoming FRAME_DATA / FRAME_DATA|FIN to the stream.
 // Returns any connection-window credit to release immediately (when the stream
 // is already closed/reset locally) and whether the peer violated flow control.

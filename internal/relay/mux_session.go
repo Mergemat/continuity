@@ -1314,87 +1314,95 @@ func (s *muxSession) packStreamDataLocked(plain []byte, maxPlain int, tracked []
 	}
 
 	earlyStream := false
-	for tried := 0; tried < live && maxPlain-len(plain) >= 24; tried++ {
-		idx := (s.rrCursor + tried) % live
-		st := s.streams[s.streamOrder[idx]]
-		if st == nil {
-			continue
-		}
-		if st.udp {
-			// Pull one UDP datagram if available.
-			select {
-			case dg := <-st.dgramOut:
-				hdr := datagramFrameHeaderSize(st.id, len(dg.data))
-				avail := maxPlain - len(plain)
-				if hdr+len(dg.data) <= avail {
-					plain = appendDatagramFrame(plain, st.id, dg.id, 0, dg.data)
-					s.rrCursor = (idx + 1) % live
-					return plain, tracked, ackEliciting, earlyStream
-				}
-				// Fragment large UDP datagram (> ~1300B, up to 2048B) across 2 packets.
-				if len(plain) == 0 && len(dg.data) <= flowwire.MaxPacket {
-					half := min(len(dg.data), maxPlain-datagramFrameHeaderSize(st.id, maxPlain))
-					if half > 0 && half < len(dg.data) {
-						plain = appendDatagramFrame(plain, st.id, dg.id, 1, dg.data[:half])
-						tail := dg.data[half:]
-						s.ptoProbeQueue = append(s.ptoProbeQueue, muxFrame{
-							kind:     frameDatagram,
-							streamID: st.id,
-							offset:   uint64(dg.id),
-							errCode:  2, // frag=2
-							data:     tail,
-						})
+	// Pass 0: prioritize small interactive streams (DoH DNS, TLS handshakes,
+	// short RPCs, UDP datagrams) so bulk transfers never stall latency-sensitive flows.
+	for pass := range 2 {
+		interactiveOnly := pass == 0
+		for tried := 0; tried < live && maxPlain-len(plain) >= 24; tried++ {
+			idx := (s.rrCursor + tried) % live
+			st := s.streams[s.streamOrder[idx]]
+			if st == nil {
+				continue
+			}
+			var connBudget uint64
+			if s.connPeerMaxData > s.connSentData {
+				connBudget = s.connPeerMaxData - s.connSentData
+			}
+			if interactiveOnly && !st.isInteractiveWork(connBudget) {
+				continue
+			}
+			if st.udp {
+				// Pull one UDP datagram if available.
+				select {
+				case dg := <-st.dgramOut:
+					hdr := datagramFrameHeaderSize(st.id, len(dg.data))
+					avail := maxPlain - len(plain)
+					if hdr+len(dg.data) <= avail {
+						plain = appendDatagramFrame(plain, st.id, dg.id, 0, dg.data)
 						s.rrCursor = (idx + 1) % live
 						return plain, tracked, ackEliciting, earlyStream
 					}
-				}
-				// Doesn't fit alongside existing frames; leave for next packet.
-				select {
-				case st.dgramOut <- dg:
+					// Fragment large UDP datagram (> ~1300B, up to 2048B) across 2 packets.
+					if len(plain) == 0 && len(dg.data) <= flowwire.MaxPacket {
+						half := min(len(dg.data), maxPlain-datagramFrameHeaderSize(st.id, maxPlain))
+						if half > 0 && half < len(dg.data) {
+							plain = appendDatagramFrame(plain, st.id, dg.id, 1, dg.data[:half])
+							tail := dg.data[half:]
+							s.ptoProbeQueue = append(s.ptoProbeQueue, muxFrame{
+								kind:     frameDatagram,
+								streamID: st.id,
+								offset:   uint64(dg.id),
+								errCode:  2, // frag=2
+								data:     tail,
+							})
+							s.rrCursor = (idx + 1) % live
+							return plain, tracked, ackEliciting, earlyStream
+						}
+					}
+					// Doesn't fit alongside existing frames; leave for next packet.
+					select {
+					case st.dgramOut <- dg:
+					default:
+					}
+					return plain, tracked, ackEliciting, earlyStream
 				default:
+					continue
 				}
-				return plain, tracked, ackEliciting, earlyStream
-			default:
+			}
+
+			// Reserve worst-case varint header (~18 bytes) before computing payload budget.
+			avail := maxPlain - len(plain)
+			hdrEstimate := 20
+			if avail <= hdrEstimate {
+				break
+			}
+			maxPayload := avail - hdrEstimate
+			off, chunk, fin, ok := st.popSendChunk(maxPayload, connBudget)
+			if !ok {
 				continue
 			}
-		}
-
-		var connBudget uint64
-		if s.connPeerMaxData > s.connSentData {
-			connBudget = s.connPeerMaxData - s.connSentData
-		}
-		// Reserve worst-case varint header (~18 bytes) before computing payload budget.
-		avail := maxPlain - len(plain)
-		hdrEstimate := 20
-		if avail <= hdrEstimate {
-			break
-		}
-		maxPayload := avail - hdrEstimate
-		off, chunk, fin, ok := st.popSendChunk(maxPayload, connBudget)
-		if !ok {
-			continue
-		}
-		if off < muxEarlyStreamBytes {
-			earlyStream = true
-		}
-		kind := frameData
-		if fin {
-			kind = frameDataFin
-		}
-		plain = appendDataFrame(plain, st.id, off, chunk, fin)
-		s.connSentData += uint64(len(chunk))
-		tracked = append(tracked, muxFrame{
-			kind:     kind,
-			streamID: st.id,
-			offset:   off,
-			data:     chunk,
-			fin:      fin,
-		})
-		ackEliciting = true
-		s.rrCursor = (idx + 1) % live
-		// If this stream produced a full chunk, packet is full; otherwise keep coalescing!
-		if maxPlain-len(plain) < 32 {
-			break
+			if off < muxEarlyStreamBytes {
+				earlyStream = true
+			}
+			kind := frameData
+			if fin {
+				kind = frameDataFin
+			}
+			plain = appendDataFrame(plain, st.id, off, chunk, fin)
+			s.connSentData += uint64(len(chunk))
+			tracked = append(tracked, muxFrame{
+				kind:     kind,
+				streamID: st.id,
+				offset:   off,
+				data:     chunk,
+				fin:      fin,
+			})
+			ackEliciting = true
+			s.rrCursor = (idx + 1) % live
+			// If this stream produced a full chunk, packet is full; otherwise keep coalescing!
+			if maxPlain-len(plain) < 32 {
+				return plain, tracked, ackEliciting, earlyStream
+			}
 		}
 	}
 	return plain, tracked, ackEliciting, earlyStream

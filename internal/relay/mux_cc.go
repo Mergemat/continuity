@@ -95,8 +95,8 @@ const (
 )
 
 const (
-	ccInitialPackets = 384 // ~512 KiB smoothly paced initial flight saturates high-BDP paths in 1-2 RTTs
-	ccMinPackets     = 48
+	ccInitialPackets = 128   // ~174 KiB initial flight: fast ramp on 100-200+ Mbps without flooding slow/policed links
+	ccMinPackets     = 8     // ~11 KiB floor lets slow/policed links (1-5 Mbps) avoid multi-second bufferbloat
 	ccMaxPackets     = 16384 // ~22 MiB at 1360B MTU -> 1+ Gbps @ 175ms RTT
 
 	ccStartupGainLow  = 2.25 // fast ramp at low measured bw
@@ -107,8 +107,8 @@ const (
 	ccDrainGain       = 0.85 // gentle drain trims Startup queue in 1 RTT without starving throughput
 	ccProbeDownGain   = 0.88
 
-	ccInitialRate = 16 * 1024 * 1024  // 16 MB/s (128 Mbps) smooth initial pacing rate (zero micro-burst)
-	ccMinRate     = 2 * 1024 * 1024   // 2 MB/s (16 Mbps) floor prevents collapse under random ISP drops
+	ccInitialRate = 12 * 1024 * 1024  // 12 MB/s (96 Mbps) initial pacing rate
+	ccMinRate     = 64 * 1024         // 64 KB/s (512 Kbps) floor adapts cleanly to throttled/policed ISP links
 	ccMaxRate     = 250 * 1024 * 1024 // 250 MB/s (2 Gbps) ceiling
 )
 
@@ -432,11 +432,11 @@ func (c *muxCC) bdp() int {
 func (c *muxCC) updateState(now time.Time, roundStarted bool, currentRate float64, hadUnrecLoss bool) {
 	qDelay := c.queueDelay()
 	// Only treat loss as congestive when real unrecovered loss (past FEC) AND
-	// substantial queueing delay occur together, or unrecovered loss exceeds 55%
-	// (a hard policer ceiling). Random ISP drops recovered by FEC or low-qDelay
-	// jitter must NEVER collapse throughput or abort Startup!
-	hardCongestion := hadUnrecLoss && c.unrecFilled >= 32 &&
-		((c.unrecLossRate >= 0.30 && qDelay > max(80*time.Millisecond, c.minRTT)) || c.unrecLossRate >= 0.55)
+	// queue delay occur together, or unrecovered loss exceeds 35% (a policer or
+	// shallow-buffer bottleneck drop). Random ISP drops recovered by FEC or
+	// low-qDelay jitter must NEVER collapse throughput or abort Startup!
+	hardCongestion := hadUnrecLoss && c.unrecFilled >= 16 &&
+		((c.unrecLossRate >= 0.25 && qDelay > max(40*time.Millisecond, c.minRTT/2)) || c.unrecLossRate >= 0.35)
 
 	if hardCongestion {
 		// Gate congestion cuts to at most once per RTT/round so a burst of ACKs
@@ -447,21 +447,23 @@ func (c *muxCC) updateState(now time.Time, roundStarted bool, currentRate float6
 			c.lastCongestionAt = now
 			targetBw := currentRate
 			if targetBw <= 0 && c.maxBw > 0 {
-				targetBw = c.maxBw * 0.85
+				targetBw = c.maxBw * 0.75
 			} else if c.maxBw > 0 {
-				targetBw = max(targetBw, c.maxBw*0.80)
-				targetBw = min(targetBw, c.maxBw*0.92)
+				// Converge quickly when a policer caps delivery far below maxBw,
+				// without collapsing on a brief jitter dip.
+				targetBw = max(targetBw, c.maxBw*0.50)
+				targetBw = min(targetBw, c.maxBw*0.85)
 			}
 			if targetBw > 0 {
 				c.resetBwTo(now, targetBw)
 			}
 			c.inflightCap = max(c.minCwnd(), int(float64(c.bdp())*1.5))
 		}
-		if (c.state == ccStartup && c.roundCount >= 3) || c.state == ccProbeUp {
+		if (c.state == ccStartup && (c.roundCount >= 2 || c.unrecLossRate >= 0.35)) || c.state == ccProbeUp {
 			c.state = ccProbeDown
 			c.cycleRound = c.roundCount
 			c.cycleStamp = now
-			c.probeUpGain = 1.35
+			c.probeUpGain = 1.25
 		}
 		return
 	}
@@ -620,15 +622,14 @@ func (c *muxCC) updatePacingRate() {
 	// maxBw * pacingGain directly targets the exact physical bottleneck rate.
 	rate := c.maxBw * c.pacingGain()
 
-	// Loss-compensated pacing for unrecovered drops in steady-state: when random
-	// ISP drops escape FEC WITHOUT queue buildup, scale wire rate by 1/(1-unrecLoss)
-	// so retransmissions never erode delivered goodput. Skip during Startup where
-	// pacingGain already provides headroom (avoiding queue-overflow cliff drops).
-	if c.state != ccStartup && c.unrecLossRate > 0.005 && c.unrecLossRate < 0.60 {
+	// Loss-compensated pacing for modest unrecovered random drops in steady-state:
+	// when random ISP drops escape FEC WITHOUT queue buildup or policer congestion,
+	// scale wire rate by 1/(1-unrecLoss) so retransmissions never erode delivered
+	// goodput. Never amplify rate when unrecovered loss signals a policer/queue drop!
+	if c.state != ccStartup && c.inflightCap == 0 && c.unrecLossRate > 0.005 && c.unrecLossRate < 0.25 {
 		qDelay := c.queueDelay()
 		if !c.hasRTT || qDelay < max(40*time.Millisecond, c.minRTT/2) {
-			effLoss := min(c.unrecLossRate, 0.55)
-			rate /= (1.0 - effLoss)
+			rate /= (1.0 - c.unrecLossRate)
 		}
 	}
 	if rate < ccMinRate {
@@ -645,14 +646,14 @@ func (c *muxCC) cwnd() int {
 		return c.initialCwnd()
 	}
 	gain := c.cwndGain()
-	// Under low-qDelay random loss, widen cwnd proportionally to 1/(1-loss) so
-	// FEC blocks, retransmissions, and in-flight packets coexist without stalling.
+	// Under low-qDelay random loss (not policer congestion), widen cwnd
+	// proportionally to 1/(1-loss) so FEC blocks and retransmissions fit cleanly.
 	effLoss := max(c.unrecLossRate, c.lossRate*0.5)
-	if effLoss > 0.02 && effLoss < 0.60 && c.queueDelay() < max(60*time.Millisecond, c.minRTT*3/4) {
-		gain /= (1.0 - min(effLoss, 0.50))
+	if c.inflightCap == 0 && c.unrecLossRate < 0.25 && effLoss > 0.02 && effLoss < 0.40 && c.queueDelay() < max(60*time.Millisecond, c.minRTT*3/4) {
+		gain /= (1.0 - min(effLoss, 0.35))
 	}
 	w := int(float64(c.bdp()) * gain)
-	if c.state == ccStartup {
+	if c.state == ccStartup && c.inflightCap == 0 {
 		w = max(w, c.initialCwnd())
 	}
 	if c.inflightCap > 0 && w > c.inflightCap {
@@ -669,9 +670,9 @@ func (c *muxCC) refill(now time.Time) {
 	if now.After(c.lastRefill) {
 		dt := now.Sub(c.lastRefill).Seconds()
 		c.tokens += dt * c.pacingRate
-		// Allow a 1ms burst (at least 16 packets, at most 64 packets) so Go
-		// timer granularity never caps throughput at 100-1000 Mbps.
-		maxBurst := max(float64(16*c.mtu), min(float64(64*c.mtu), c.pacingRate*0.001))
+		// Scale burst allowance to ~2ms of pacingRate (min 4 packets for slow/shallow
+		// policed links, max 64 packets so Go timer granularity never caps 100-1000 Mbps).
+		maxBurst := max(float64(4*c.mtu), min(float64(64*c.mtu), c.pacingRate*0.002))
 		if c.tokens > maxBurst {
 			c.tokens = maxBurst
 		}
